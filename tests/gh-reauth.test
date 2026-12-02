@@ -90,4 +90,30 @@ else
     pass_case 'no reauthable handle: no retry'
 fi
 
+printf '\n=== behavioral: gh login flags + hosts.yml fallback ===\n'
+gh_stub="${tmpdir}/gh"
+cat >"$gh_stub" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"--help"* ]]; then echo "  --expiring"; exit 0; fi
+printf 'BROWSER=%s ARGS=%s\n' "${GH_BROWSER:-}" "$*"
+STUB
+chmod +x "$gh_stub"
+# shellcheck disable=SC1091
+source "${root}/lib/cli_auth_check"
+out="$(OSTYPE=linux-gnu init_files_gh_login "$gh_stub" -p https)"
+assert_contains 'linux: browser suppressed' "$out" 'BROWSER=true'
+assert_contains 'linux: clipboard off' "$out" '--clipboard=false'
+assert_contains 'linux: expiring when supported' "$out" '--expiring'
+out="$(OSTYPE=darwin25 SSH_CONNECTION='' init_files_gh_login "$gh_stub")"
+assert_not_contains 'darwin: browser untouched' "$out" 'BROWSER=true'
+# shellcheck disable=SC1090
+eval "$(sed -n '/^_init_files_gh_hosts_file_accounts()$/,/^}$/p' "$bashrc")"
+cfg="${tmpdir}/ghcfg"
+mkdir -p "$cfg"
+printf 'github.com:\n    users:\n        thehcma: {}\n    git_protocol: https\n    user: thehcma\n' >"$cfg/hosts.yml"
+# shellcheck disable=SC2218
+accts="$(GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_contains 'hosts.yml: account listed' "$accts" 'thehcma'
+assert_not_contains 'hosts.yml: git_protocol not an account' "$accts" 'git_protocol'
+
 test_summary

@@ -8104,14 +8104,10 @@ _init_files_offer_gh_reauth()
         env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
         env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
     else
-        # --expiring: auto-refreshing token. Off macOS (headless/SSH hosts) gh would
-        # launch a text browser (links); GH_BROWSER=true suppresses it so the user
-        # opens the printed URL elsewhere, and the clipboard copy is skipped.
-        local -a login_flags=(-h github.com -p https -w --expiring)
-        if [[ "$(uname -s)" == Darwin ]]; then
-            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login "${login_flags[@]}" || return 1
+        if declare -F init_files_gh_login > /dev/null 2>&1; then
+            init_files_gh_login "$gh_bin" -p https || return 1
         else
-            env -u GH_TOKEN -u GITHUB_TOKEN GH_BROWSER=true "$gh_bin" auth login "${login_flags[@]}" --clipboard=false || return 1
+            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login -h github.com -p https -w || return 1
         fi
     fi
     env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
@@ -12274,9 +12270,10 @@ _init_files_gh_accounts_detailed()
 }
 
 # Accounts recorded in gh's hosts.yml for github.com (token validity unknown,
-# reported as needing reauth), same "<login>\t<valid>\t<active>" shape.
+# reported valid=1 so nothing is wrongly flagged as invalid), same "<login>\t<valid>\t<active>" shape.
 _init_files_gh_hosts_file_accounts()
 {
+    command -v gh > /dev/null 2>&1 || return 1
     local file="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
     local line in_host=0 in_users=0 active='' acct hosts_logins=()
     [[ -r "$file" ]] || return 1
@@ -12298,9 +12295,9 @@ _init_files_gh_hosts_file_accounts()
     [[ ${#hosts_logins[@]} -gt 0 ]] || return 1
     for acct in "${hosts_logins[@]}"; do
         if [[ "$acct" == "$active" ]]; then
-            printf '%s\t0\t1\n' "$acct"
+            printf '%s\t1\t1\n' "$acct"
         else
-            printf '%s\t0\t0\n' "$acct"
+            printf '%s\t1\t0\n' "$acct"
         fi
     done
     return 0

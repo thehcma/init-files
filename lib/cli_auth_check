@@ -82,6 +82,27 @@ init_files_cli_auth_problems()
     return 0
 }
 
+# Runs `gh auth login` for github.com with browser-safe flags: --web, plus
+# --expiring when this gh supports it (older gh rejects unknown flags). Off macOS
+# or over ssh gh would launch a text browser (links), so GH_BROWSER=true
+# suppresses it and the clipboard copy is skipped; the URL + code are printed.
+# $1 = gh binary; extra args (e.g. -p https) follow.
+init_files_gh_login()
+{
+    local gh_bin="${1:?}"; shift
+    local -a flags=(--hostname github.com --web)
+    local -a pre=(env -u GH_TOKEN -u GITHUB_TOKEN)
+
+    local help_text
+    help_text="$("$gh_bin" auth login --help 2>&1 || true)"
+    [[ "$help_text" == *--expiring* ]] && flags+=(--expiring)
+    if [[ "${OSTYPE:-}" != darwin* || -n "${SSH_CONNECTION:-}" ]]; then
+        pre+=(GH_BROWSER=true)
+        [[ "$help_text" == *--clipboard* ]] && flags+=(--clipboard=false)
+    fi
+    "${pre[@]}" "$gh_bin" auth login "${flags[@]}" "$@"
+}
+
 # Runs the renewal for <tool> (gh | gh-env | coderabbit). Returns its status.
 # gh refuses to manage stored credentials while GH_TOKEN/GITHUB_TOKEN is
 # exported, so its login runs with them removed; gh-env unsets them here.
@@ -92,14 +113,7 @@ init_files_cli_auth_login()
     case "${1:-}" in
         gh)
             gh_bin="$(init_files_cli_auth_gh_bin)" || return 1
-            # --expiring: auto-refreshing token. Off macOS gh would open a text
-            # browser (links); GH_BROWSER=true suppresses it and the URL + code
-            # are printed for use on another machine.
-            if [[ "$(uname -s)" == Darwin ]]; then
-                env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login --hostname github.com --web --expiring
-            else
-                env -u GH_TOKEN -u GITHUB_TOKEN GH_BROWSER=true "$gh_bin" auth login --hostname github.com --web --expiring --clipboard=false
-            fi
+            init_files_gh_login "$gh_bin"
             ;;
         gh-env)
             unset GH_TOKEN GITHUB_TOKEN
