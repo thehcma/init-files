@@ -12245,7 +12245,7 @@ _init_files_gh_active_account()
 # offer them in a menu and prompt to reauthenticate on selection.
 _init_files_gh_accounts_detailed()
 {
-    local text line login='' valid='' have_acct=0
+    local text line login='' valid='' seen='' extra row
     text="$(_init_files_gh_auth_status_text 2>/dev/null || true)"
     while IFS= read -r line; do
         if [[ "$line" =~ Logged\ in\ to\ [^[:space:]]+\ account\ ([^[:space:]]+) ]]; then
@@ -12256,17 +12256,24 @@ _init_files_gh_accounts_detailed()
             valid=0
         elif [[ "$line" == *'Active account: true'* && -n "$login" ]]; then
             printf '%s\t%s\t1\n' "$login" "$valid"
-            login='' have_acct=1
+            seen+="$login "; login=''
         elif [[ "$line" == *'Active account: false'* && -n "$login" ]]; then
             printf '%s\t%s\t0\n' "$login" "$valid"
-            login='' have_acct=1
+            seen+="$login "; login=''
         fi
     done <<< "$text"
-    [[ $have_acct -eq 1 ]] && return 0
-    # `gh auth status` output can be empty or unparseable when a stored token has
-    # expired; hosts.yml still lists every stored account, so a known handle is
-    # reauthenticated (gh auth refresh) instead of misreported as "no login".
-    _init_files_gh_hosts_file_accounts
+    # `gh auth status` output can be empty, unparseable, or (e.g. a per-account
+    # timeout entry) omit some stored accounts; hosts.yml still lists every one,
+    # so merge in the missing handles as validity-unknown instead of misreporting
+    # "no login". Parsed rows (validity, active flag) always win.
+    extra="$(_init_files_gh_hosts_file_accounts 2>/dev/null || true)"
+    while IFS=$'\t' read -r login valid row; do
+        [[ -n "$login" && " $seen " != *" $login "* ]] || continue
+        # Only the hosts.yml active user stays active when nothing parsed.
+        [[ -n "$seen" ]] && row=0
+        printf '%s\t%s\t%s\n' "$login" "$valid" "$row"
+    done <<< "$extra"
+    [[ -n "$seen$extra" ]]
 }
 
 # Accounts recorded in gh's hosts.yml for github.com (token validity unknown,
