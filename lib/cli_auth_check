@@ -92,7 +92,14 @@ init_files_cli_auth_login()
     case "${1:-}" in
         gh)
             gh_bin="$(init_files_cli_auth_gh_bin)" || return 1
-            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login --hostname github.com
+            # --expiring: auto-refreshing token. Off macOS gh would open a text
+            # browser (links); GH_BROWSER=true suppresses it and the URL + code
+            # are printed for use on another machine.
+            if [[ "$(uname -s)" == Darwin ]]; then
+                env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login --hostname github.com --web --expiring
+            else
+                env -u GH_TOKEN -u GITHUB_TOKEN GH_BROWSER=true "$gh_bin" auth login --hostname github.com --web --expiring --clipboard=false
+            fi
             ;;
         gh-env)
             unset GH_TOKEN GITHUB_TOKEN

@@ -8104,7 +8104,15 @@ _init_files_offer_gh_reauth()
         env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
         env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
     else
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login -h github.com -p https -w || return 1
+        # --expiring: auto-refreshing token. Off macOS (headless/SSH hosts) gh would
+        # launch a text browser (links); GH_BROWSER=true suppresses it so the user
+        # opens the printed URL elsewhere, and the clipboard copy is skipped.
+        local -a login_flags=(-h github.com -p https -w --expiring)
+        if [[ "$(uname -s)" == Darwin ]]; then
+            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login "${login_flags[@]}" || return 1
+        else
+            env -u GH_TOKEN -u GITHUB_TOKEN GH_BROWSER=true "$gh_bin" auth login "${login_flags[@]}" --clipboard=false || return 1
+        fi
     fi
     env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
     if [[ $shadowed -eq 1 ]]; then
@@ -12241,9 +12249,8 @@ _init_files_gh_active_account()
 # offer them in a menu and prompt to reauthenticate on selection.
 _init_files_gh_accounts_detailed()
 {
-    local text line login='' valid=''
+    local text line login='' valid='' have_acct=0
     text="$(_init_files_gh_auth_status_text 2>/dev/null || true)"
-    [[ -n "$text" ]] || return 1
     while IFS= read -r line; do
         if [[ "$line" =~ Logged\ in\ to\ [^[:space:]]+\ account\ ([^[:space:]]+) ]]; then
             login="${BASH_REMATCH[1]}"
@@ -12253,12 +12260,49 @@ _init_files_gh_accounts_detailed()
             valid=0
         elif [[ "$line" == *'Active account: true'* && -n "$login" ]]; then
             printf '%s\t%s\t1\n' "$login" "$valid"
-            login=''
+            login='' have_acct=1
         elif [[ "$line" == *'Active account: false'* && -n "$login" ]]; then
             printf '%s\t%s\t0\n' "$login" "$valid"
-            login=''
+            login='' have_acct=1
         fi
     done <<< "$text"
+    [[ $have_acct -eq 1 ]] && return 0
+    # `gh auth status` output can be empty or unparseable when a stored token has
+    # expired; hosts.yml still lists every stored account, so a known handle is
+    # reauthenticated (gh auth refresh) instead of misreported as "no login".
+    _init_files_gh_hosts_file_accounts
+}
+
+# Accounts recorded in gh's hosts.yml for github.com (token validity unknown,
+# reported as needing reauth), same "<login>\t<valid>\t<active>" shape.
+_init_files_gh_hosts_file_accounts()
+{
+    local file="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
+    local line in_host=0 in_users=0 active='' acct hosts_logins=()
+    [[ -r "$file" ]] || return 1
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^github\.com: ]]; then
+            in_host=1; in_users=0
+        elif [[ "$line" =~ ^[^[:space:]] ]]; then
+            in_host=0; in_users=0
+        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]+users:[[:space:]]*$ ]]; then
+            in_users=1
+        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}user:[[:space:]]*([^[:space:]]+) ]]; then
+            active="${BASH_REMATCH[1]}"; in_users=0
+        elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{8}([^[:space:]:]+): ]]; then
+            hosts_logins+=("${BASH_REMATCH[1]}")
+        elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{0,4}[^[:space:]] ]]; then
+            in_users=0
+        fi
+    done < "$file"
+    [[ ${#hosts_logins[@]} -gt 0 ]] || return 1
+    for acct in "${hosts_logins[@]}"; do
+        if [[ "$acct" == "$active" ]]; then
+            printf '%s\t0\t1\n' "$acct"
+        else
+            printf '%s\t0\t0\n' "$acct"
+        fi
+    done
     return 0
 }
 
