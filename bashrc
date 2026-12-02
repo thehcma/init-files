@@ -2777,7 +2777,7 @@ function copilot()
         for i in "${!logins[@]}"; do
             [[ "${logins[$i]}" == "$login" ]] && idx=$i && break
         done
-        if (( idx >= 0 )) && [[ "${valids[$idx]}" == 0 ]]; then
+        if (( idx >= 0 )) && [[ "${valids[$idx]}" != 1 ]]; then
             local probe_token probe_status reset_epoch reset_human
             probe_token="$(gh auth token --hostname github.com --user "$login" 2>/dev/null || true)"
             probe_status="unknown"
@@ -12270,7 +12270,7 @@ _init_files_gh_accounts_detailed()
 }
 
 # Accounts recorded in gh's hosts.yml for github.com (token validity unknown,
-# reported valid=1 so nothing is wrongly flagged as invalid), same "<login>\t<valid>\t<active>" shape.
+# reported valid=2 = unknown: probed before use, never called invalid), same "<login>\t<valid>\t<active>" shape.
 _init_files_gh_hosts_file_accounts()
 {
     command -v gh > /dev/null 2>&1 || return 1
@@ -12295,9 +12295,9 @@ _init_files_gh_hosts_file_accounts()
     [[ ${#hosts_logins[@]} -gt 0 ]] || return 1
     for acct in "${hosts_logins[@]}"; do
         if [[ "$acct" == "$active" ]]; then
-            printf '%s\t1\t1\n' "$acct"
+            printf '%s\t2\t1\n' "$acct"
         else
-            printf '%s\t1\t0\n' "$acct"
+            printf '%s\t2\t0\n' "$acct"
         fi
     done
     return 0
