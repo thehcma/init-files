@@ -115,5 +115,8 @@ printf 'github.com:\n    users:\n        thehcma: {}\n    git_protocol: https\n 
 accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
 assert_contains 'hosts.yml: account listed' "$accts" 'thehcma'
 assert_not_contains 'hosts.yml: git_protocol not an account' "$accts" 'git_protocol'
+printf 'github.com:\n    users:\n        "12345": {}\n    user: "12345"\n' >"$cfg/hosts.yml"
+accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_eq 'hosts.yml: quoted numeric login is unquoted' "$accts" "$(printf '12345\t2\t1')"
 
 test_summary

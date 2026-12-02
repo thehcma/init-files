@@ -12276,6 +12276,7 @@ _init_files_gh_hosts_file_accounts()
     command -v gh > /dev/null 2>&1 || return 1
     local file="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
     local line in_host=0 in_users=0 active='' acct hosts_logins=()
+    local quotes=$'"\''  # YAML quotes numeric keys ("12345"); strip them
     [[ -r "$file" ]] || return 1
     while IFS= read -r line; do
         if [[ "$line" =~ ^github\.com: ]]; then
@@ -12285,9 +12286,9 @@ _init_files_gh_hosts_file_accounts()
         elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]+users:[[:space:]]*$ ]]; then
             in_users=1
         elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}user:[[:space:]]*([^[:space:]]+) ]]; then
-            active="${BASH_REMATCH[1]}"; in_users=0
+            active="${BASH_REMATCH[1]//[$quotes]/}"; in_users=0
         elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{8}([^[:space:]:]+): ]]; then
-            hosts_logins+=("${BASH_REMATCH[1]}")
+            hosts_logins+=("${BASH_REMATCH[1]//[$quotes]/}")
         elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{0,4}[^[:space:]] ]]; then
             in_users=0
         fi
