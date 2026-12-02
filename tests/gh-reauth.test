@@ -94,7 +94,7 @@ printf '\n=== behavioral: gh login flags + hosts.yml fallback ===\n'
 gh_stub="${tmpdir}/gh"
 cat >"$gh_stub" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$*" == *"--help"* ]]; then echo "  --expiring"; exit 0; fi
+if [[ "$*" == *"--help"* ]]; then echo "  --expiring --clipboard"; exit 0; fi
 printf 'BROWSER=%s ARGS=%s\n' "${GH_BROWSER:-}" "$*"
 STUB
 chmod +x "$gh_stub"
