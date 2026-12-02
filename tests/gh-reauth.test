@@ -129,4 +129,15 @@ merged="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_accounts_deta
 assert_contains 'merge: parsed account kept valid+active' "$merged" "$(printf 'thehcma\t1\t1')"
 assert_contains 'merge: missing account added as unknown' "$merged" "$(printf 'other\t2\t0')"
 
+printf 'github.com:\n    users:\n        A: {}\n        B: {}\n    user: B\n' >"$cfg/hosts.yml"
+cat >"$tmpdir/gh" <<'STUB'
+#!/usr/bin/env bash
+printf 'github.com\n  \xe2\x9c\x93 Logged in to github.com account A (keyring)\n  - Active account: false\n'
+STUB
+merged="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_accounts_detailed)"
+assert_contains 'no parsed active: configured active flag kept' "$merged" "$(printf 'B\t2\t1')"
+assert_contains 'parsed inactive row unchanged' "$merged" "$(printf 'A\t1\t0')"
+# shellcheck disable=SC2016  # literal source text, not an expansion
+assert_contains 'failed switch aborts reauth' "$text" '--user "$handle" >/dev/null 2>&1 || return 1'
+
 test_summary

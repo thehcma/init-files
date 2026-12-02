@@ -8101,7 +8101,9 @@ _init_files_offer_gh_reauth()
     # gh refuses to manage stored credentials while GH_TOKEN is exported.
     if [[ $known -eq 1 ]]; then
         # This gh's refresh has no --user; it refreshes the active account.
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
+        # A failed switch must not fall through: refresh would renew the still-active
+        # (wrong) account and we would record $handle as recovered.
+        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || return 1
         env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
     else
         if declare -F init_files_gh_login > /dev/null 2>&1; then
@@ -12245,7 +12247,7 @@ _init_files_gh_active_account()
 # offer them in a menu and prompt to reauthenticate on selection.
 _init_files_gh_accounts_detailed()
 {
-    local text line login='' valid='' seen='' extra row
+    local text line login='' valid='' seen='' active_seen=0 extra row
     text="$(_init_files_gh_auth_status_text 2>/dev/null || true)"
     while IFS= read -r line; do
         if [[ "$line" =~ Logged\ in\ to\ [^[:space:]]+\ account\ ([^[:space:]]+) ]]; then
@@ -12256,7 +12258,7 @@ _init_files_gh_accounts_detailed()
             valid=0
         elif [[ "$line" == *'Active account: true'* && -n "$login" ]]; then
             printf '%s\t%s\t1\n' "$login" "$valid"
-            seen+="$login "; login=''
+            seen+="$login "; active_seen=1; login=''
         elif [[ "$line" == *'Active account: false'* && -n "$login" ]]; then
             printf '%s\t%s\t0\n' "$login" "$valid"
             seen+="$login "; login=''
@@ -12269,8 +12271,8 @@ _init_files_gh_accounts_detailed()
     extra="$(_init_files_gh_hosts_file_accounts 2>/dev/null || true)"
     while IFS=$'\t' read -r login valid row; do
         [[ -n "$login" && " $seen " != *" $login "* ]] || continue
-        # Only the hosts.yml active user stays active when nothing parsed.
-        [[ -n "$seen" ]] && row=0
+        # A parsed active row is authoritative; otherwise keep hosts.yml's flag.
+        [[ $active_seen -eq 1 ]] && row=0
         printf '%s\t%s\t%s\n' "$login" "$valid" "$row"
     done <<< "$extra"
     [[ -n "$seen$extra" ]]
