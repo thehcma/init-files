@@ -138,7 +138,9 @@ merged="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_accounts_deta
 assert_contains 'no parsed active: configured active flag kept' "$merged" "$(printf 'B\t2\t1')"
 assert_contains 'parsed inactive row unchanged' "$merged" "$(printf 'A\t1\t0')"
 # shellcheck disable=SC2016  # literal source text, not an expansion
-assert_contains 'failed switch aborts reauth' "$text" '--user "$handle" >/dev/null 2>&1 || return 1'
+assert_contains 'failed switch falls back to login' "$text" 'need_login=1 active='
+# shellcheck disable=SC2016  # literal source text, not an expansion
+assert_contains 'handle recorded only when active' "$text" '[[ -z "$active" || "$active" == "$handle" ]] || return 1'
 
 printf 'github.com:\n    users:\n        users:\n            oauth_token: x\n        thehcma: {}\n    user: users\n' >"$cfg/hosts.yml"
 accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"

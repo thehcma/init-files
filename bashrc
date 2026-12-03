@@ -8099,13 +8099,18 @@ _init_files_offer_gh_reauth()
         *) return 1 ;;
     esac
     # gh refuses to manage stored credentials while GH_TOKEN is exported.
+    local need_login=1 active=''
     if [[ $known -eq 1 ]]; then
-        # This gh's refresh has no --user; it refreshes the active account.
-        # A failed switch must not fall through: refresh would renew the still-active
-        # (wrong) account and we would record $handle as recovered.
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || return 1
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
-    else
+        # This gh's refresh has no --user; it refreshes the active account. Only
+        # refresh after the switch succeeded, or it would renew the still-active
+        # (wrong) account. A failed switch (no stored token for $handle) means a
+        # fresh login is the right recovery instead.
+        if env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1; then
+            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
+            need_login=0
+        fi
+    fi
+    if [[ $need_login -eq 1 ]]; then
         if declare -F init_files_gh_login > /dev/null 2>&1; then
             init_files_gh_login "$gh_bin" -p https || return 1
         else
@@ -8120,6 +8125,9 @@ _init_files_offer_gh_reauth()
             ''|y|Y|yes|YES) unset GH_TOKEN GITHUB_TOKEN ;;
         esac
     fi
+    # Record $handle only when it is really the active account now.
+    active="$(env -u GH_TOKEN -u GITHUB_TOKEN _init_files_gh_active_account 2>/dev/null || true)"
+    [[ -z "$active" || "$active" == "$handle" ]] || return 1
     _init_files_remember_gh_handle "$label" "$handle"
     return 0
 }
