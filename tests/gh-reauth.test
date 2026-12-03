@@ -90,4 +90,60 @@ else
     pass_case 'no reauthable handle: no retry'
 fi
 
+printf '\n=== behavioral: gh login flags + hosts.yml fallback ===\n'
+gh_stub="${tmpdir}/gh"
+cat >"$gh_stub" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"--help"* ]]; then echo "  --expiring --clipboard"; exit 0; fi
+printf 'BROWSER=%s ARGS=%s\n' "${GH_BROWSER:-}" "$*"
+STUB
+chmod +x "$gh_stub"
+# shellcheck disable=SC1091
+source "${root}/lib/cli_auth_check"
+out="$(OSTYPE=linux-gnu init_files_gh_login "$gh_stub" -p https)"
+assert_contains 'linux: browser suppressed' "$out" 'BROWSER=true'
+assert_contains 'linux: clipboard off' "$out" '--clipboard=false'
+assert_contains 'linux: expiring when supported' "$out" '--expiring'
+out="$(OSTYPE=darwin25 SSH_CONNECTION='' GH_BROWSER='' init_files_gh_login "$gh_stub")"
+assert_not_contains 'darwin: browser untouched' "$out" 'BROWSER=true'
+# shellcheck disable=SC1090
+eval "$(sed -n '/^_init_files_gh_hosts_file_accounts()$/,/^}$/p' "$bashrc")"
+cfg="${tmpdir}/ghcfg"
+mkdir -p "$cfg"
+printf 'github.com:\n    users:\n        thehcma: {}\n    git_protocol: https\n    user: thehcma\n' >"$cfg/hosts.yml"
+# shellcheck disable=SC2218
+accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_contains 'hosts.yml: account listed' "$accts" 'thehcma'
+assert_not_contains 'hosts.yml: git_protocol not an account' "$accts" 'git_protocol'
+printf 'github.com:\n    users:\n        "12345": {}\n    user: "12345"\n' >"$cfg/hosts.yml"
+accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_eq 'hosts.yml: quoted numeric login is unquoted' "$accts" "$(printf '12345\t2\t1')"
+
+printf 'github.com:\n    users:\n        thehcma: {}\n        other: {}\n    user: thehcma\n' >"$cfg/hosts.yml"
+cat >"$tmpdir/gh" <<'STUB'
+#!/usr/bin/env bash
+printf 'github.com\n  \xe2\x9c\x93 Logged in to github.com account thehcma (keyring)\n  - Active account: true\n'
+STUB
+eval "$(sed -n '/^_init_files_gh_auth_status_text()$/,/^}$/p; /^_init_files_gh_accounts_detailed()$/,/^}$/p' "$bashrc")"
+merged="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_accounts_detailed)"
+assert_contains 'merge: parsed account kept valid+active' "$merged" "$(printf 'thehcma\t1\t1')"
+assert_contains 'merge: missing account added as unknown' "$merged" "$(printf 'other\t2\t0')"
+
+printf 'github.com:\n    users:\n        A: {}\n        B: {}\n    user: B\n' >"$cfg/hosts.yml"
+cat >"$tmpdir/gh" <<'STUB'
+#!/usr/bin/env bash
+printf 'github.com\n  \xe2\x9c\x93 Logged in to github.com account A (keyring)\n  - Active account: false\n'
+STUB
+merged="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_accounts_detailed)"
+assert_contains 'no parsed active: configured active flag kept' "$merged" "$(printf 'B\t2\t1')"
+assert_contains 'parsed inactive row unchanged' "$merged" "$(printf 'A\t1\t0')"
+# shellcheck disable=SC2016  # literal source text, not an expansion
+assert_contains 'failed switch falls back to login' "$text" 'need_login=1 active='
+# shellcheck disable=SC2016  # literal source text, not an expansion
+assert_contains 'handle recorded only when active' "$text" '[[ -z "$active" || "$active" == "$handle" ]] || return 1'
+
+printf 'github.com:\n    users:\n        users:\n            oauth_token: x\n        thehcma: {}\n    user: users\n' >"$cfg/hosts.yml"
+accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_contains 'hosts.yml: account named users is listed and active' "$accts" "$(printf 'users\t2\t1')"
+
 test_summary

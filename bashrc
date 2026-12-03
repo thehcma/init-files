@@ -2777,7 +2777,7 @@ function copilot()
         for i in "${!logins[@]}"; do
             [[ "${logins[$i]}" == "$login" ]] && idx=$i && break
         done
-        if (( idx >= 0 )) && [[ "${valids[$idx]}" == 0 ]]; then
+        if (( idx >= 0 )) && [[ "${valids[$idx]}" != 1 ]]; then
             local probe_token probe_status reset_epoch reset_human
             probe_token="$(gh auth token --hostname github.com --user "$login" 2>/dev/null || true)"
             probe_status="unknown"
@@ -8099,12 +8099,23 @@ _init_files_offer_gh_reauth()
         *) return 1 ;;
     esac
     # gh refuses to manage stored credentials while GH_TOKEN is exported.
+    local need_login=1 active=''
     if [[ $known -eq 1 ]]; then
-        # This gh's refresh has no --user; it refreshes the active account.
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
-    else
-        env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login -h github.com -p https -w || return 1
+        # This gh's refresh has no --user; it refreshes the active account. Only
+        # refresh after the switch succeeded, or it would renew the still-active
+        # (wrong) account. A failed switch (no stored token for $handle) means a
+        # fresh login is the right recovery instead.
+        if env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1; then
+            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth refresh -h github.com || return 1
+            need_login=0
+        fi
+    fi
+    if [[ $need_login -eq 1 ]]; then
+        if declare -F init_files_gh_login > /dev/null 2>&1; then
+            init_files_gh_login "$gh_bin" -p https || return 1
+        else
+            env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth login -h github.com -p https -w || return 1
+        fi
     fi
     env -u GH_TOKEN -u GITHUB_TOKEN "$gh_bin" auth switch --hostname github.com --user "$handle" >/dev/null 2>&1 || true
     if [[ $shadowed -eq 1 ]]; then
@@ -8114,6 +8125,9 @@ _init_files_offer_gh_reauth()
             ''|y|Y|yes|YES) unset GH_TOKEN GITHUB_TOKEN ;;
         esac
     fi
+    # Record $handle only when it is really the active account now.
+    active="$(env -u GH_TOKEN -u GITHUB_TOKEN _init_files_gh_active_account 2>/dev/null || true)"
+    [[ -z "$active" || "$active" == "$handle" ]] || return 1
     _init_files_remember_gh_handle "$label" "$handle"
     return 0
 }
@@ -12241,9 +12255,8 @@ _init_files_gh_active_account()
 # offer them in a menu and prompt to reauthenticate on selection.
 _init_files_gh_accounts_detailed()
 {
-    local text line login='' valid=''
+    local text line login='' valid='' seen='' active_seen=0 extra row
     text="$(_init_files_gh_auth_status_text 2>/dev/null || true)"
-    [[ -n "$text" ]] || return 1
     while IFS= read -r line; do
         if [[ "$line" =~ Logged\ in\ to\ [^[:space:]]+\ account\ ([^[:space:]]+) ]]; then
             login="${BASH_REMATCH[1]}"
@@ -12253,12 +12266,58 @@ _init_files_gh_accounts_detailed()
             valid=0
         elif [[ "$line" == *'Active account: true'* && -n "$login" ]]; then
             printf '%s\t%s\t1\n' "$login" "$valid"
-            login=''
+            seen+="$login "; active_seen=1; login=''
         elif [[ "$line" == *'Active account: false'* && -n "$login" ]]; then
             printf '%s\t%s\t0\n' "$login" "$valid"
-            login=''
+            seen+="$login "; login=''
         fi
     done <<< "$text"
+    # `gh auth status` output can be empty, unparseable, or (e.g. a per-account
+    # timeout entry) omit some stored accounts; hosts.yml still lists every one,
+    # so merge in the missing handles as validity-unknown instead of misreporting
+    # "no login". Parsed rows (validity, active flag) always win.
+    extra="$(_init_files_gh_hosts_file_accounts 2>/dev/null || true)"
+    while IFS=$'\t' read -r login valid row; do
+        [[ -n "$login" && " $seen " != *" $login "* ]] || continue
+        # A parsed active row is authoritative; otherwise keep hosts.yml's flag.
+        [[ $active_seen -eq 1 ]] && row=0
+        printf '%s\t%s\t%s\n' "$login" "$valid" "$row"
+    done <<< "$extra"
+    [[ -n "$seen$extra" ]]
+}
+
+# Accounts recorded in gh's hosts.yml for github.com (token validity unknown,
+# reported valid=2 = unknown: probed before use, never called invalid), same "<login>\t<valid>\t<active>" shape.
+_init_files_gh_hosts_file_accounts()
+{
+    command -v gh > /dev/null 2>&1 || return 1
+    local file="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
+    local line in_host=0 in_users=0 active='' acct hosts_logins=()
+    local quotes=$'"\''  # YAML quotes numeric keys ("12345"); strip them
+    [[ -r "$file" ]] || return 1
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^github\.com: ]]; then
+            in_host=1; in_users=0
+        elif [[ "$line" =~ ^[^[:space:]] ]]; then
+            in_host=0; in_users=0
+        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}users:[[:space:]]*$ ]]; then
+            in_users=1
+        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}user:[[:space:]]*([^[:space:]]+) ]]; then
+            active="${BASH_REMATCH[1]//[$quotes]/}"; in_users=0
+        elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{8}([^[:space:]:]+): ]]; then
+            hosts_logins+=("${BASH_REMATCH[1]//[$quotes]/}")
+        elif [[ $in_users -eq 1 && "$line" =~ ^[[:space:]]{0,4}[^[:space:]] ]]; then
+            in_users=0
+        fi
+    done < "$file"
+    [[ ${#hosts_logins[@]} -gt 0 ]] || return 1
+    for acct in "${hosts_logins[@]}"; do
+        if [[ "$acct" == "$active" ]]; then
+            printf '%s\t2\t1\n' "$acct"
+        else
+            printf '%s\t2\t0\n' "$acct"
+        fi
+    done
     return 0
 }
 
