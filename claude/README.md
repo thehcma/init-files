@@ -5,14 +5,14 @@ no secrets, no session/runtime state) and `~/.claude/CLAUDE.md` (personal
 guidelines that apply to every project, e.g. how to report times). The rest of
 `~/.claude/` (history, sessions, cache, projects, stats, plugins) is local
 runtime state and is **not** tracked here — only these two files are configs
-worth sharing across hosts.
+worth sharing across hosts. `settings.json` lives in this repo; `CLAUDE.md` is personal, so its canonical copy lives in the private config overlay (`claude/CLAUDE.md` there).
 
 | Path | Role |
 | --- | --- |
 | `claude/settings.json` | Canonical config, deployed via symlink. |
 | `~/.claude/settings.json` | Symlink → this file (created by `./provision_init_files` or `refresh_claude_settings`). |
-| `claude/CLAUDE.md` | Canonical personal guidelines, deployed via symlink. Optional: linked only when this file exists in the clone. |
-| `~/.claude/CLAUDE.md` | Symlink → this file (same provisioning and repair path as `settings.json`). |
+| `claude/CLAUDE.md` in the private config overlay (`~/.local/share/config`) | Canonical personal guidelines, so they travel with the rest of the personal config. Optional: linked only when the overlay has this file; a copy in this clone is used as a fallback. |
+| `~/.claude/CLAUDE.md` | Symlink → the overlay file (same provisioning and repair path as `settings.json`). |
 
 ## Deploy
 

@@ -16,6 +16,9 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# shellcheck disable=SC1091
+source "${root}/lib/config_paths"
+
 # Pull just the function out of bashrc so the test never sources the whole file.
 eval "$(sed -n '/^function refresh_claude_settings()/,/^}/p' "${root}/bashrc")"
 
@@ -28,6 +31,10 @@ new_home()
     mkdir -p "${HOME}/.claude" "${init_files_dir}/claude"
     printf '{}\n' > "${init_files_dir}/claude/settings.json"
     export XDG_STATE_HOME="${HOME}/.state"
+    # Private config overlay: empty by default, never the real ~/.local/share/config.
+    INIT_FILES_PRIVATE_CONFIG_DIR="${tmp}/overlay.$1"
+    export INIT_FILES_PRIVATE_CONFIG_DIR
+    mkdir -p "$INIT_FILES_PRIVATE_CONFIG_DIR"
 }
 
 printf '\n=== settings.json only: CLAUDE.md is optional ===\n'
@@ -63,5 +70,30 @@ printf '# guidelines\n' > "${init_files_dir}/claude/CLAUDE.md"
 ln -s /nonexistent "${HOME}/.claude/CLAUDE.md"
 refresh_claude_settings > /dev/null
 assert_eq 'CLAUDE.md retargeted' "$(readlink "${HOME}/.claude/CLAUDE.md")" "${init_files_dir}/claude/CLAUDE.md"
+
+printf '\n=== overlay CLAUDE.md wins over the clone copy ===\n'
+new_home e
+printf '# clone\n' > "${init_files_dir}/claude/CLAUDE.md"
+mkdir -p "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude"
+printf '# overlay\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
+refresh_claude_settings > /dev/null
+assert_eq 'CLAUDE.md links to the overlay' "$(readlink "${HOME}/.claude/CLAUDE.md")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
+assert_eq 'settings.json still links to the clone' "$(readlink "${HOME}/.claude/settings.json")" "${init_files_dir}/claude/settings.json"
+
+printf '\n=== overlay-only CLAUDE.md (none in the clone) ===\n'
+new_home f
+mkdir -p "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude"
+printf '# overlay\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
+refresh_claude_settings > /dev/null
+assert_eq 'CLAUDE.md linked from the overlay alone' "$(readlink "${HOME}/.claude/CLAUDE.md")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
+
+printf '\n=== old link into the clone is retargeted to the overlay ===\n'
+new_home g
+printf '# clone\n' > "${init_files_dir}/claude/CLAUDE.md"
+ln -s "${init_files_dir}/claude/CLAUDE.md" "${HOME}/.claude/CLAUDE.md"
+mkdir -p "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude"
+printf '# overlay\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
+refresh_claude_settings > /dev/null
+assert_eq 'CLAUDE.md retargeted to the overlay' "$(readlink "${HOME}/.claude/CLAUDE.md")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/claude/CLAUDE.md"
 
 test_summary

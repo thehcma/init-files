@@ -13,6 +13,25 @@ init_files_private_config_dir()
     printf '%s\n' "${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"
 }
 
+# Source file for a tracked ~/.claude file. The personal CLAUDE.md guidelines
+# live in the private config overlay (claude/CLAUDE.md there) so they travel
+# with the rest of the user's config; fall back to the copy in this clone when
+# the overlay has none. settings.json always comes from this clone.
+# Usage: init_files_claude_source <name> <clone_dir>
+init_files_claude_source()
+{
+    local name="$1" clone_dir="$2" overlay
+
+    if [[ "$name" == "CLAUDE.md" ]]; then
+        overlay="$(init_files_private_config_dir)/claude/CLAUDE.md"
+        if [[ -f "$overlay" ]]; then
+            printf '%s\n' "$overlay"
+            return 0
+        fi
+    fi
+    printf '%s\n' "${clone_dir}/claude/${name}"
+}
+
 # Remembered private-config git URL (one line). Not hostname-scoped (shared home).
 init_files_config_repo_pref_file()
 {
