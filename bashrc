@@ -6404,7 +6404,15 @@ function init_files_doctor()
     local claude_src
     for claude_name in settings.json CLAUDE.md; do
         claude_src=$(init_files_claude_source "$claude_name" "$clone_dir" 2>/dev/null) || claude_src="${clone_dir}/claude/${claude_name}"
-        [[ -f "$claude_src" ]] || continue
+        if [[ ! -f "$claude_src" ]]; then
+            # Optional file with no source: stay quiet on a fresh home, but report an
+            # old link that now dangles (nothing can repair it until a source exists).
+            if [[ -L "${HOME}/.claude/${claude_name}" && ! -e "${HOME}/.claude/${claude_name}" ]]; then
+                link_target=$(readlink "${HOME}/.claude/${claude_name}" 2>/dev/null || true)
+                _doc_warn "claude ${claude_name} symlink is dangling -> ${link_target} (no ${claude_name} in the private config overlay or this clone); clone the overlay or remove the link"
+            fi
+            continue
+        fi
         if [[ -L "${HOME}/.claude/${claude_name}" ]]; then
             link_target=$(readlink "${HOME}/.claude/${claude_name}" 2>/dev/null || true)
             if [[ "$link_target" == "$claude_src" ]]; then

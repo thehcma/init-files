@@ -17,7 +17,7 @@ worth sharing across hosts. `settings.json` lives in this repo; `CLAUDE.md` is p
 ## Deploy
 
 ```bash
-./provision_init_files          # symlinks ~/.claude/settings.json and CLAUDE.md -> this dir
+./provision_init_files          # symlinks ~/.claude/settings.json -> this dir, CLAUDE.md -> the private config overlay (this dir as a fallback)
 # later, to repair drift:
 refresh_claude_settings
 ```
@@ -97,6 +97,4 @@ it is for interactive sessions.
 
 ## Editing
 
-Edit `claude/settings.json` / `claude/CLAUDE.md` in the clone (not the
-`~/.claude/` paths directly — it's a symlink into the clone, so editing either path edits the
-same file). Commit/push when asked, per [AGENTS.md](../AGENTS.md).
+Edit `claude/settings.json` in the clone and `claude/CLAUDE.md` in the private config overlay (`~/.local/share/config/claude/CLAUDE.md`, committed in that repo; edit the clone's copy only on a host without the overlay). Not the `~/.claude/` paths directly — they are symlinks, so editing either path edits the same file. Commit/push when asked, per [AGENTS.md](../AGENTS.md).
