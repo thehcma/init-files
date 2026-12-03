@@ -140,4 +140,8 @@ assert_contains 'parsed inactive row unchanged' "$merged" "$(printf 'A\t1\t0')"
 # shellcheck disable=SC2016  # literal source text, not an expansion
 assert_contains 'failed switch aborts reauth' "$text" '--user "$handle" >/dev/null 2>&1 || return 1'
 
+printf 'github.com:\n    users:\n        users:\n            oauth_token: x\n        thehcma: {}\n    user: users\n' >"$cfg/hosts.yml"
+accts="$(PATH="$tmpdir:$PATH" GH_CONFIG_DIR="$cfg" _init_files_gh_hosts_file_accounts)"
+assert_contains 'hosts.yml: account named users is listed and active' "$accts" "$(printf 'users\t2\t1')"
+
 test_summary

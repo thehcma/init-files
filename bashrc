@@ -12292,7 +12292,7 @@ _init_files_gh_hosts_file_accounts()
             in_host=1; in_users=0
         elif [[ "$line" =~ ^[^[:space:]] ]]; then
             in_host=0; in_users=0
-        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]+users:[[:space:]]*$ ]]; then
+        elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}users:[[:space:]]*$ ]]; then
             in_users=1
         elif [[ $in_host -eq 1 && "$line" =~ ^[[:space:]]{4}user:[[:space:]]*([^[:space:]]+) ]]; then
             active="${BASH_REMATCH[1]//[$quotes]/}"; in_users=0
