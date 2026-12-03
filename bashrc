@@ -6401,14 +6401,24 @@ function init_files_doctor()
 
     # 9) claude settings.json + CLAUDE.md
     local claude_name
+    local claude_src
     for claude_name in settings.json CLAUDE.md; do
-        [[ -f "${clone_dir}/claude/${claude_name}" ]] || continue
+        claude_src=$(init_files_claude_source "$claude_name" "$clone_dir" 2>/dev/null) || claude_src="${clone_dir}/claude/${claude_name}"
+        if [[ ! -f "$claude_src" ]]; then
+            # Optional file with no source: stay quiet on a fresh home, but report an
+            # old link that now dangles (nothing can repair it until a source exists).
+            if [[ -L "${HOME}/.claude/${claude_name}" && ! -e "${HOME}/.claude/${claude_name}" ]]; then
+                link_target=$(readlink "${HOME}/.claude/${claude_name}" 2>/dev/null || true)
+                _doc_warn "claude ${claude_name} symlink is dangling -> ${link_target} (no ${claude_name} in the private config overlay or this clone); clone the overlay or remove the link"
+            fi
+            continue
+        fi
         if [[ -L "${HOME}/.claude/${claude_name}" ]]; then
             link_target=$(readlink "${HOME}/.claude/${claude_name}" 2>/dev/null || true)
-            if [[ "$link_target" == "${clone_dir}/claude/${claude_name}" ]]; then
+            if [[ "$link_target" == "$claude_src" ]]; then
                 _doc_ok "claude ${claude_name} -> $link_target"
             else
-                _doc_warn "claude ${claude_name} symlink is $link_target (expected ${clone_dir}/claude/${claude_name}); run: refresh_claude_settings"
+                _doc_warn "claude ${claude_name} symlink is $link_target (expected ${claude_src}); run: refresh_claude_settings"
             fi
         else
             _doc_warn "$HOME/.claude/${claude_name} not a symlink to clone; run: refresh_claude_settings"
@@ -7927,8 +7937,8 @@ _init_files_deploy_drift_reasons()
 
     local claude_name
     for claude_name in settings.json CLAUDE.md; do
-        [[ -f "${clone_dir}/claude/${claude_name}" ]] || continue
-        expected="${clone_dir}/claude/${claude_name}"
+        expected=$(init_files_claude_source "$claude_name" "$clone_dir" 2>/dev/null) || expected="${clone_dir}/claude/${claude_name}"
+        [[ -f "$expected" ]] || continue
         if [[ -L "${HOME}/.claude/${claude_name}" ]]; then
             link_target=$(readlink "${HOME}/.claude/${claude_name}" 2>/dev/null || true)
             if [[ "$link_target" != "$expected" ]]; then
@@ -9845,8 +9855,9 @@ function refresh_claude_settings()
 Usage: refresh_claude_settings
 
 Repair the ~/.claude/settings.json and ~/.claude/CLAUDE.md symlinks into
-init-files (claude/settings.json, claude/CLAUDE.md; CLAUDE.md only when the
-clone has it). Backs up a non-canonical file to ~/.claude/<name>.bak.<timestamp>
+init-files (claude/settings.json) and the private config overlay
+(claude/CLAUDE.md there, or in the clone as a fallback; CLAUDE.md only when
+one of them has it). Backs up a non-canonical file to ~/.claude/<name>.bak.<timestamp>
 and ~/.local/state/init-files/claude-backup/. Does not touch any other file
 under ~/.claude/ (history, sessions, cache, projects, plugins are local
 runtime state, not tracked here).
@@ -9869,7 +9880,7 @@ EOF
     fi
 
     for name in settings.json CLAUDE.md; do
-        src="$repo_dir/claude/$name"
+        src=$(init_files_claude_source "$name" "$repo_dir" 2>/dev/null) || src="$repo_dir/claude/$name"
         dest="${HOME}/.claude/$name"
         [[ -f "$src" ]] || continue
 

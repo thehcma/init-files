@@ -2663,7 +2663,8 @@ _init_files_vim_font_hint
 # ~/.claude/{settings.json,CLAUDE.md} symlinks (Claude Code CLI config:
 # model/theme/editor mode/attribution in settings.json, personal cross-project
 # guidelines in CLAUDE.md — no secrets, no runtime state). CLAUDE.md is
-# optional: it is linked only when claude/CLAUDE.md exists in the clone.
+# optional: it is linked only when claude/CLAUDE.md exists in the private config
+# overlay (or, failing that, this clone).
 # Preserves any pre-existing regular file as ~/.claude/<name>.bak.<timestamp>
 # (and a copy under ~/.local/state/init-files/claude-backup/). Does not touch
 # anything else under ~/.claude/ (history, sessions, cache, projects, plugins
@@ -2674,7 +2675,8 @@ claude_backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-backu
 backup_existing_claude_file()
 {
     local name="$1"
-    local src="$repo_dir/claude/$name"
+    local src
+    src="$(init_files_claude_source "$name" "$repo_dir")"
     local dest="${HOME}/.claude/$name"
     local backup stamp state_copy current
 
@@ -2718,7 +2720,7 @@ link_claude_files_to_repo()
     local name src dest current
 
     for name in "${claude_tracked_files[@]}"; do
-        src="$repo_dir/claude/$name"
+        src="$(init_files_claude_source "$name" "$repo_dir")"
         dest="${HOME}/.claude/$name"
 
         if [[ ! -f "$src" ]]; then
