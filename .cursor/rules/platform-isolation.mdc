@@ -24,6 +24,13 @@ For long-term management (layout, provision vs refresh, validation matrix, anti-
 - Distro package upgrades (`apt`/`dnf`/`yum`) are not the same as upstream releases — if repos are already current, report **manual / upstream-only** and do **not** suggest a no-op `update_git`.
 - Prefer nvm/fnm (or `~/.local`) for Node/npm when not already provided by the intended toolchain; same nvm-first policy as macOS.
 
+## Termux (Android)
+
+- Gate with `_init_is_termux` (bashrc) / `is_termux` (provision): `OSTYPE=linux-android*`. `uname -s` is `Linux` there, so test Termux **before** generic Linux branches.
+- No root or `sudo`: hints/upgrades use `pkg` (`_init_apt_cmd`), never `sudo apt` and never an admin handoff.
+- Bionic libc: no glibc GitHub-release binaries and no nvm/fnm Node — use `pkg install` / `pkg install nodejs`.
+- Host scope key is `termux-<device model>` (hostname is always `localhost`).
+
 ## Cross-cutting rules
 
 - Gate with `_init_is_darwin`, `_init_is_modern_macos`, `_init_is_rocky_8_1` (or explicit `OSTYPE` / `/etc/os-release` checks) — never “detect brew and assume macOS-only logic is fine on Linux” or the reverse.

@@ -20,6 +20,7 @@ Canonical interactive **bash** init for macOS (Darwin 21.6+) and Linux (Ubuntu, 
 - [Process: refreshing from GitHub](#process-refreshing-from-github)
 - [When to re-run `provision_init_files` vs `refresh_init_files`](#when-to-re-run-provision_init_files-vs-refresh_init_files)
 - [Process: migrate an existing host](#process-migrate-an-existing-host-old-copy--symlink)
+- [Termux (Android phone)](#termux-android-phone)
 - [Platform notes](#platform-notes)
 - [Private config overlay (SSH)](#private-config-overlay-ssh)
 
@@ -492,8 +493,28 @@ orphan cleanup. `arm64_chroot` records every chroot hostname it uses (including 
 overrides) in `~/.config/init-files/chroot-hosts`; both sides' orphan cleanup treat those names as live,
 whether they are registered, retired or never registered.
 
+## Termux (Android phone)
+
+init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a few specializations,
+gated on `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`):
+
+| Difference | What init-files does |
+| --- | --- |
+| No root, no usable `sudo` | Hints and upgrades use `pkg` (apt-based, runs as the app user); no "ask an admin" handoff. |
+| Bionic libc | glibc GitHub-release binaries and nvm/fnm Node do not run: provision skips the local release installs and offers `pkg install` instead; Node is `pkg install nodejs`. |
+| Hostname is always `localhost` | The per-host scope key is `termux-<device model>` (from `getprop ro.product.model`). |
+| `$PREFIX` instead of `/usr` | Tools resolve from `PATH`; `bash-completion` is also found under `$PREFIX/share`. |
+| One font file | Termux ignores fontconfig and draws with `~/.termux/font.ttf`: `iterm2/install_meslo_nerd_font` installs the Meslo **Mono Regular** face there (a different existing font is kept once as `font.ttf.before-init-files`) and runs `termux-reload-settings`. Provision offers it, and only counts a font the helper marked (`font.ttf.init-files`), never one you chose. |
+| mosh scrolling | `cmsh` adds `--no-init` (when this mosh supports it) on Termux exactly as on the Mac, so the alternate screen is not entered and a wheel/swipe at a prompt scrolls scrollback instead of sending arrow-up. Verified against Termux's mosh 1.4.0; needs `mosh-server` on the remote end. |
+
+Bootstrap by hand first: `pkg install git curl`. Then follow the normal install; `pkg install fzf bat lsd ripgrep`
+is what provision offers for the optional tools.
+
+---
+
 ## Platform notes
 
+- **Termux (Android)**: see [Termux (Android phone)](#termux-android-phone) — `pkg` instead of `sudo apt`, no glibc release binaries, device-model host key.
 - **Rocky Linux 8.1**: skips development tool version checks and omits the git commit id from the prompt.
 - **macOS 26+ (Darwin 25+)**: Homebrew is supported (GNU userland via `*/libexec/gnubin`, brew tool paths in `provision_init_files`). Install with `brew install coreutils gnu-sed grep` (and optionally `findutils gawk gnu-tar`).
 - **Older macOS**: system/BSD userland only — Homebrew paths are not used or recommended. Brew is often infeasible here (unsupported formulae, multi-hour from-source dependency builds); prefer Xcode CLT, MacGPG2, app bundles, or `~/.local` GitHub releases.

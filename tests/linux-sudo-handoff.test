@@ -33,6 +33,12 @@ eval "$(
     ' "$bashrc"
 )"
 
+# The helpers short-circuit on Termux (no sudo there; see tests/termux.test). This slice of
+# bashrc does not define the gate, so stub it as plain Linux.
+# shellcheck disable=SC2317
+# shellcheck disable=SC2329 # test stub, invoked by the sourced code under test
+_init_is_termux() { return 1; }
+
 # Stubs override helpers loaded from bashrc; invoked indirectly via eval (SC2317).
 # shellcheck disable=SC2317
 # shellcheck disable=SC2329 # test stub, invoked by the sourced code under test

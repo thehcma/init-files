@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Termux (Android) specializations in bashrc / provision_init_files: OSTYPE=linux-android gate,
+# `pkg` instead of `sudo apt`, no sudo handoff, per-device host label, no glibc release installs.
+# Functions are extracted and eval'd (as tests/linux-sudo-handoff.test does) with OSTYPE forced,
+# so this runs on any host — no Android needed.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+bashrc="${root}/bashrc"
+provision="${root}/provision_init_files"
+
+# Print the definition of function $2 from file $1 (a "function name()" or bare "name()" header
+# through its closing brace in column 0).
+extract_fn()
+{
+    awk -v name="$2" '
+        $0 ~ "^(function )?" name "\\(\\)" { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$1"
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+for fn in _init_is_termux _init_apt_cmd _init_linux_sudo_or_handoff _init_linux_can_sudo_upgrade \
+    _init_files_raw_host_label _init_files_sanitize_host; do
+    body="$(extract_fn "$bashrc" "$fn")"
+    [[ -n "$body" ]] || { printf '[FAIL] bashrc defines %s\n' "$fn"; exit 1; }
+    # shellcheck disable=SC1090
+    source <(printf '%s\n' "$body")
+done
+body="$(extract_fn "$provision" is_termux)"
+[[ -n "$body" ]] || { printf '[FAIL] provision defines is_termux\n'; exit 1; }
+# shellcheck disable=SC1090
+source <(printf '%s\n' "$body")
+
+# Elevation checks are stubbed to "cannot sudo" so only the Termux branch can make these pass.
+# shellcheck disable=SC2329 # test stubs, invoked by the eval'd code under test
+_init_is_darwin() { return 1; }
+# shellcheck disable=SC2329
+_init_can_sudo_nopasswd() { return 1; }
+# shellcheck disable=SC2329
+_init_user_in_sudo_group() { return 1; }
+
+printf '\n=== gate ===\n'
+OSTYPE=linux-android
+_init_is_termux && is_termux; assert_exit_0 'Termux is detected from OSTYPE=linux-android' "$?"
+OSTYPE=linux-android13
+_init_is_termux; assert_exit_0 'a versioned linux-android OSTYPE is detected' "$?"
+OSTYPE=linux-gnu
+rc=0; _init_is_termux || rc=$?; assert_exit_nonzero 'linux-gnu is not Termux' "$rc"
+rc=0; is_termux || rc=$?; assert_exit_nonzero 'provision: linux-gnu is not Termux' "$rc"
+OSTYPE=darwin25.0
+rc=0; _init_is_termux || rc=$?; assert_exit_nonzero 'darwin is not Termux' "$rc"
+
+printf '\n=== package manager command ===\n'
+OSTYPE=linux-android
+assert_eq 'Termux uses pkg (no sudo)' "$(_init_apt_cmd)" 'pkg'
+OSTYPE=linux-gnu
+assert_eq 'Linux keeps sudo apt' "$(_init_apt_cmd)" 'sudo apt'
+
+printf '\n=== no sudo handoff on Termux ===\n'
+OSTYPE=linux-android
+rc=0; out="$(_init_linux_sudo_or_handoff 'pkg install x' update_git 2>&1)" || rc=$?
+assert_exit_0 'Termux upgrades proceed (nothing to hand off)' "$rc"
+assert_not_contains 'Termux never says to ask an admin' "$out" 'admin'
+rc=0; _init_linux_can_sudo_upgrade || rc=$?
+assert_exit_0 'Termux counts as able to upgrade' "$rc"
+OSTYPE=linux-gnu
+rc=0; out="$(_init_linux_sudo_or_handoff 'sudo apt install x' update_git 2>&1)" || rc=$?
+assert_exit_nonzero 'plain Linux without sudo still hands off' "$rc"
+assert_contains 'plain Linux still names an admin' "$out" 'admin'
+
+printf '\n=== host label (every Termux hostname is "localhost") ===\n'
+mkdir -p "${work}/bin"
+printf '#!/usr/bin/env bash\nprintf "Pixel 7 Pro\\n"\n' > "${work}/bin/getprop"
+printf '#!/usr/bin/env bash\nprintf "localhost\\n"\n' > "${work}/bin/hostname"
+chmod +x "${work}/bin/getprop" "${work}/bin/hostname"
+OSTYPE=linux-android
+label="$(PATH="${work}/bin:${PATH}" _init_files_raw_host_label)"
+assert_eq 'Termux label is the device model' "$label" 'termux-Pixel 7 Pro'
+assert_eq 'the label sanitizes to a safe scope key' "$(_init_files_sanitize_host "$label")" 'termux-Pixel_7_Pro'
+OSTYPE=linux-gnu
+label="$(PATH="${work}/bin:${PATH}" _init_files_raw_host_label)"
+assert_eq 'Linux label still comes from hostname' "$label" 'localhost'
+
+printf '\n=== host key parity: bashrc, provision and bootstrap_host must agree ===\n'
+# Each has its own copy (bootstrap_host must stay standalone). If they disagree, provision writes
+# tools.<A> while bashrc looks for tools.<B>.
+host_key_from()
+{
+    (
+        # shellcheck disable=SC1090
+        source <(extract_fn "$1" _init_files_raw_host_label)
+        # shellcheck disable=SC1090
+        source <(extract_fn "$1" _init_files_sanitize_host)
+        OSTYPE=linux-android
+        PATH="${work}/bin:${PATH}"
+        _init_files_sanitize_host "$(_init_files_raw_host_label)"
+    )
+}
+assert_eq 'bashrc host key on Termux' "$(host_key_from "$bashrc")" 'termux-Pixel_7_Pro'
+assert_eq 'provision host key matches bashrc' "$(host_key_from "$provision")" "$(host_key_from "$bashrc")"
+assert_eq 'bootstrap_host host key matches bashrc' "$(host_key_from "${root}/bootstrap_host")" "$(host_key_from "$bashrc")"
+
+printf '\n=== Nerd font: Termux draws with one file, ~/.termux/font.ttf ===\n'
+installer="${root}/iterm2/install_meslo_nerd_font"
+for fn in platform_kind termux_pick_font termux_install_font; do
+    body="$(extract_fn "$installer" "$fn")"
+    [[ -n "$body" ]] || { printf '[FAIL] installer defines %s\n' "$fn"; exit 1; }
+    # shellcheck disable=SC1090
+    source <(printf '%s\n' "$body")
+done
+body="$(extract_fn "$provision" meslo_nerd_font_installed)"
+[[ -n "$body" ]] || { printf '[FAIL] provision defines meslo_nerd_font_installed\n'; exit 1; }
+# shellcheck disable=SC1090
+source <(printf '%s\n' "$body")
+
+OSTYPE=linux-android; assert_eq 'installer: Termux is told apart from Linux' "$(platform_kind)" 'termux'
+OSTYPE=linux-gnu;     assert_eq 'installer: Linux stays Linux' "$(platform_kind)" 'linux'
+OSTYPE=darwin25.0;    assert_eq 'installer: macOS stays macOS' "$(platform_kind)" 'darwin'
+
+zipdir="${work}/zip/extract/nested"
+mkdir -p "$zipdir"
+for f in MesloLGSNerdFont-Regular.ttf MesloLGSNerdFontPropo-Regular.ttf MesloLGSNerdFontMono-Bold.ttf \
+    MesloLGSNerdFontMono-Regular.ttf; do
+    printf '%s' "$f" > "${zipdir}/${f}"
+done
+picked="$(termux_pick_font "${work}/zip/extract")"
+assert_eq 'picks the Mono Regular face, not proportional or bold' "${picked##*/}" 'MesloLGSNerdFontMono-Regular.ttf'
+rm "${zipdir}/MesloLGSNerdFontMono-Regular.ttf"
+picked="$(termux_pick_font "${work}/zip/extract")"
+assert_eq 'falls back to the next regular face' "${picked##*/}" 'MesloLGSNerdFont-Regular.ttf'
+rc=0; termux_pick_font "${work}/empty-nowhere" > /dev/null || rc=$?
+assert_exit_nonzero 'no Meslo face in the zip is an error' "$rc"
+
+tdir="${work}/termux-home/.termux"
+mkdir -p "$tdir"
+printf 'USER-CHOSEN-FONT' > "${tdir}/font.ttf"
+termux_install_font "$picked" "$tdir"
+assert_eq 'font.ttf is the Meslo face' "$(cat "${tdir}/font.ttf")" 'MesloLGSNerdFont-Regular.ttf'
+assert_eq 'the user-chosen font was kept once as a backup' "$(cat "${tdir}/font.ttf.before-init-files")" 'USER-CHOSEN-FONT'
+assert_eq 'the marker names the installed face' "$(cat "${tdir}/font.ttf.init-files")" 'MesloLGSNerdFont-Regular.ttf'
+printf 'SOMETHING-ELSE' > "${tdir}/font.ttf"
+termux_install_font "$picked" "$tdir"
+assert_eq 'the first backup is never overwritten' "$(cat "${tdir}/font.ttf.before-init-files")" 'USER-CHOSEN-FONT'
+
+# Provision's "already installed?" check: only our marked font counts, never one the user picked.
+OSTYPE=linux-android
+# shellcheck disable=SC2329 # invoked by the eval'd code under test
+is_termux() { return 0; }
+fresh="${work}/fresh-home"
+mkdir -p "${fresh}/.termux"
+rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
+assert_exit_nonzero 'no font.ttf: not installed' "$rc"
+printf 'x' > "${fresh}/.termux/font.ttf"
+rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
+assert_exit_nonzero "a font.ttf the user chose does not count as ours" "$rc"
+printf 'MesloLGSNerdFontMono-Regular.ttf\n' > "${fresh}/.termux/font.ttf.init-files"
+rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
+assert_exit_0 'our marked font counts as installed' "$rc"
+
+printf '\n=== static: no sudo / glibc downloads on the Termux paths ===\n'
+btext="$(<"$bashrc")"
+ptext="$(<"$provision")"
+assert_contains 'provision: Termux hints use pkg install' "$ptext" 'hint_git="pkg install git"'
+assert_contains 'provision: Termux skips glibc release installs' "$ptext" 'is_termux && return 0'
+# shellcheck disable=SC2016 # matching literal source text, not expanding
+assert_contains 'provision: Termux installs optional tools with pkg, not sudo' "$ptext" 'pkg install -y "${pkgs[@]}"'
+assert_contains "provision: finds Termux's bash-completion under \$PREFIX" "$ptext" 'PREFIX/share/bash-completion/bash_completion'
+assert_contains 'provision: Termux records the Meslo font (not only macOS)' "$ptext" 'flag (and offer) the Meslo Nerd Font like macOS does'
+assert_contains 'bashrc: Node on Termux is pkg nodejs, not nvm' "$btext" 'pkg install nodejs'
+# shellcheck disable=SC2016 # matching literal source text, not expanding
+assert_contains 'bashrc: start_agent creates ~/.ssh/agent first' "$btext" 'mkdir -p "$HOME/.ssh/agent"'
+assert_contains 'bashrc: update_bash on Termux uses pkg' "$btext" 'pkg update && pkg install -y --only-upgrade'
+
+test_summary

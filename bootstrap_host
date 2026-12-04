@@ -218,6 +218,14 @@ _init_files_raw_host_label()
             fi
         fi
     fi
+    if [[ "${OSTYPE:-}" == linux-android* ]]; then
+        # Termux: every device's hostname is "localhost", so key per-host state on the model.
+        name="$(getprop ro.product.model 2>/dev/null || true)"
+        if [[ -n "$name" ]]; then
+            printf 'termux-%s\n' "$name"
+            return 0
+        fi
+    fi
     hostname -s 2>/dev/null || hostname 2>/dev/null || echo host
 }
 
