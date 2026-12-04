@@ -36,12 +36,12 @@ for fn in _init_is_termux _init_apt_cmd _init_linux_sudo_or_handoff _init_linux_
     body="$(extract_fn "$bashrc" "$fn")"
     [[ -n "$body" ]] || { printf '[FAIL] bashrc defines %s\n' "$fn"; exit 1; }
     # shellcheck disable=SC1090
-    source <(printf '%s\n' "$body")
+    eval "$body"
 done
 body="$(extract_fn "$provision" is_termux)"
 [[ -n "$body" ]] || { printf '[FAIL] provision defines is_termux\n'; exit 1; }
 # shellcheck disable=SC1090
-source <(printf '%s\n' "$body")
+eval "$body"
 
 # Elevation checks are stubbed to "cannot sudo" so only the Termux branch can make these pass.
 # shellcheck disable=SC2329 # test stubs, invoked by the eval'd code under test
@@ -100,9 +100,9 @@ host_key_from()
 {
     (
         # shellcheck disable=SC1090
-        source <(extract_fn "$1" _init_files_raw_host_label)
+        eval "$(extract_fn "$1" _init_files_raw_host_label)"
         # shellcheck disable=SC1090
-        source <(extract_fn "$1" _init_files_sanitize_host)
+        eval "$(extract_fn "$1" _init_files_sanitize_host)"
         OSTYPE=linux-android
         PATH="${work}/bin:${PATH}"
         _init_files_sanitize_host "$(_init_files_raw_host_label)"
@@ -118,12 +118,12 @@ for fn in platform_kind termux_pick_font termux_install_font; do
     body="$(extract_fn "$installer" "$fn")"
     [[ -n "$body" ]] || { printf '[FAIL] installer defines %s\n' "$fn"; exit 1; }
     # shellcheck disable=SC1090
-    source <(printf '%s\n' "$body")
+    eval "$body"
 done
 body="$(extract_fn "$provision" meslo_nerd_font_installed)"
 [[ -n "$body" ]] || { printf '[FAIL] provision defines meslo_nerd_font_installed\n'; exit 1; }
 # shellcheck disable=SC1090
-source <(printf '%s\n' "$body")
+eval "$body"
 
 OSTYPE=linux-android; assert_eq 'installer: Termux is told apart from Linux' "$(platform_kind)" 'termux'
 OSTYPE=linux-gnu;     assert_eq 'installer: Linux stays Linux' "$(platform_kind)" 'linux'
@@ -149,10 +149,16 @@ printf 'USER-CHOSEN-FONT' > "${tdir}/font.ttf"
 termux_install_font "$picked" "$tdir"
 assert_eq 'font.ttf is the Meslo face' "$(cat "${tdir}/font.ttf")" 'MesloLGSNerdFont-Regular.ttf'
 assert_eq 'the user-chosen font was kept once as a backup' "$(cat "${tdir}/font.ttf.before-init-files")" 'USER-CHOSEN-FONT'
-assert_eq 'the marker names the installed face' "$(cat "${tdir}/font.ttf.init-files")" 'MesloLGSNerdFont-Regular.ttf'
+assert_eq 'the marker names the installed face' "$(sed -n 1p "${tdir}/font.ttf.init-files")" 'MesloLGSNerdFont-Regular.ttf'
+assert_eq 'the marker binds the installed bytes' "$(sed -n 2p "${tdir}/font.ttf.init-files")" "$(cksum < "${tdir}/font.ttf")"
 printf 'SOMETHING-ELSE' > "${tdir}/font.ttf"
 termux_install_font "$picked" "$tdir"
 assert_eq 'the first backup is never overwritten' "$(cat "${tdir}/font.ttf.before-init-files")" 'USER-CHOSEN-FONT'
+assert_eq 'a second replaced font gets its own backup' "$(cat "${tdir}/font.ttf.before-init-files.2")" 'SOMETHING-ELSE'
+before="$(cat "${tdir}/font.ttf.before-init-files.2")"
+termux_install_font "$picked" "$tdir"
+assert_eq 'reinstalling the same font makes no new backup' "$([[ -e "${tdir}/font.ttf.before-init-files.3" ]] && echo yes || echo no)" 'no'
+assert_eq 'and leaves the earlier backup alone' "$(cat "${tdir}/font.ttf.before-init-files.2")" "$before"
 
 # Provision's "already installed?" check: only our marked font counts, never one the user picked.
 OSTYPE=linux-android
@@ -167,7 +173,13 @@ rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
 assert_exit_nonzero "a font.ttf the user chose does not count as ours" "$rc"
 printf 'MesloLGSNerdFontMono-Regular.ttf\n' > "${fresh}/.termux/font.ttf.init-files"
 rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
-assert_exit_0 'our marked font counts as installed' "$rc"
+assert_exit_nonzero 'a marker without a checksum does not count' "$rc"
+printf 'MesloLGSNerdFontMono-Regular.ttf\n%s\n' "$(cksum < "${fresh}/.termux/font.ttf")" > "${fresh}/.termux/font.ttf.init-files"
+rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
+assert_exit_0 'our marked, unchanged font counts as installed' "$rc"
+printf 'replaced' > "${fresh}/.termux/font.ttf"
+rc=0; HOME="$fresh" meslo_nerd_font_installed || rc=$?
+assert_exit_nonzero 'a font replaced after install no longer counts' "$rc"
 
 printf '\n=== static: no sudo / glibc downloads on the Termux paths ===\n'
 btext="$(<"$bashrc")"

@@ -63,19 +63,29 @@ termux_pick_font()
     return 1
 }
 
-# Install FONT as DEST_DIR/font.ttf. A different existing font.ttf is kept once as
-# font.ttf.before-init-files; font.ttf.init-files records which face we installed (provision uses
+# Install FONT as DEST_DIR/font.ttf. A different existing font.ttf is kept first as
+# font.ttf.before-init-files (or the next unused .N name); font.ttf.init-files records which face we installed (provision uses
 # it to tell our font from one the user chose).
 termux_install_font()
 {
-    local font="$1" dest_dir="$2" target backup
+    local font="$1" dest_dir="$2" target backup n=1
     target="${dest_dir}/font.ttf"
     backup="${dest_dir}/font.ttf.before-init-files"
-    if [[ -e "$target" && ! -e "$backup" ]] && ! cmp -s "$font" "$target"; then
+    if [[ -e "$target" ]] && ! cmp -s "$font" "$target"; then
+        # Never overwrite a font the backup cannot restore: take the next unused backup name.
+        while [[ -e "$backup" ]]; do
+            n=$((n + 1))
+            backup="${dest_dir}/font.ttf.before-init-files.${n}"
+        done
         cp -f "$target" "$backup"
     fi
     cp -f "$font" "$target"
-    printf '%s\n' "$(basename "$font")" > "${dest_dir}/font.ttf.init-files"
+    # Line 1: the face; line 2: cksum of the installed bytes, so provision can tell that
+    # font.ttf is still ours (a replaced font changes the checksum).
+    {
+        basename "$font"
+        cksum < "$target"
+    } > "${dest_dir}/font.ttf.init-files"
 }
 
 prompt_yn()

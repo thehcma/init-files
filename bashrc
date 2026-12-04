@@ -6597,6 +6597,14 @@ function _init_offer_install_starship()
 {
     local brew_bin
 
+    # Termux cannot run the glibc upstream binary: go straight to pkg (no installer download).
+    if _init_is_termux; then
+        printf 'prompt_fancy: installing starship with pkg…\n' >&2
+        pkg update && pkg install -y starship || return 1
+        hash -r 2>/dev/null || true
+        return 0
+    fi
+
     printf 'prompt_fancy: installing starship to ~/.local/bin (upstream install.sh)…\n' >&2
     if install_starship; then
         return 0
@@ -6617,11 +6625,7 @@ function _init_offer_install_starship()
     if ! _init_is_darwin && command -v apt-get > /dev/null 2>&1; then
         if apt-cache show starship > /dev/null 2>&1; then
             printf 'prompt_fancy: local install failed — falling back to apt…\n' >&2
-            if _init_is_termux; then
-                pkg update && pkg install -y starship || return 1
-            else
-                sudo apt-get update && sudo apt-get install -y starship || return 1
-            fi
+            sudo apt-get update && sudo apt-get install -y starship || return 1
             hash -r 2>/dev/null || true
             return 0
         fi

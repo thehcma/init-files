@@ -8,8 +8,12 @@
 # shellcheck disable=SC2034
 phone_tunnel_default_port=8022
 # shellcheck disable=SC2034
-phone_tunnel_default_socket="${HOME}/.ssh/cm-termux"
-phone_tunnel_state_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/phone-tunnel"
+phone_tunnel_host_key="$(hostname -s 2> /dev/null | tr -c 'A-Za-z0-9\n' '_')"
+phone_tunnel_host_key="${phone_tunnel_host_key:-host}"
+# Homes may be NFS-shared, but a control socket only works on the machine that made it: scope the
+# socket and the remembered state per host (same reason tools.<hostname> is).
+phone_tunnel_default_socket="${HOME}/.ssh/cm-termux-${phone_tunnel_host_key}"
+phone_tunnel_state_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/phone-tunnel.${phone_tunnel_host_key}"
 
 # Foot-gun checks (see .cursor/rules/interactive-input.mdc): these values end up on an ssh
 # command line. Hosts and users may not start with "-", so they cannot be read as ssh options.
@@ -25,7 +29,11 @@ phone_tunnel_valid_user()
 
 phone_tunnel_valid_port()
 {
-    [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 ))
+    local digits
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    # Drop leading zeros: bash would read 08022 as octal, ssh reads it as decimal.
+    digits="${1#"${1%%[!0]*}"}"
+    [[ -n "$digits" && ${#digits} -le 5 ]] && (( 10#$digits >= 1 && 10#$digits <= 65535 ))
 }
 
 # Value of KEY from the remembered-phone state file; empty when unset.

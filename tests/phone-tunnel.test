@@ -30,6 +30,9 @@ home="${work}/home"
 stubs="${work}/stubs"
 mkdir -p "${home}/.ssh" "$stubs"
 unset XDG_CONFIG_HOME
+# State and socket are scoped per host (shared NFS homes), same derivation as lib/phone_tunnel.
+hkey="$(hostname -s 2> /dev/null | tr -c 'A-Za-z0-9\n' '_')"
+hkey="${hkey:-host}"
 
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"
@@ -98,6 +101,12 @@ assert_contains 'the invalid host is named' "$out" 'invalid host'
 run_tool -n -u 'bad user' 127.0.0.1 start; out="$run_out"
 assert_exit_nonzero 'a user with a space is rejected' "$last_status"
 
+run_tool -P 08022 -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_0 'a zero-padded port is read as decimal' "$last_status"
+run_tool -P 0177777 -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a zero-padded out-of-range port is rejected' "$last_status"
+run_tool -P 65536 -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'port 65536 is rejected' "$last_status"
 run_tool -P 99999 -n -u u0_a1 127.0.0.1 start; out="$run_out"
 assert_exit_nonzero 'an out-of-range port is rejected' "$last_status"
 
@@ -112,7 +121,7 @@ run_tool -n -u u0_a123 192.0.2.10 start; out="$run_out"
 assert_exit_0 '--print with an explicit host succeeds' "$last_status"
 assert_contains 'targets USER@HOST' "$out" 'u0_a123@192.0.2.10'
 assert_contains 'uses the default Termux port' "$out" '-p 8022'
-assert_contains 'multiplexes over the default socket' "$out" "-S ${home}/.ssh/cm-termux"
+assert_contains 'multiplexes over the default socket' "$out" "-S ${home}/.ssh/cm-termux-${hkey}"
 assert_contains 'is a master with a persist window' "$out" 'ControlPersist=8h'
 
 run_tool -n -u u0_a123 -P 2222 -t 90m -S "${work}/s" 192.0.2.10; out="$run_out"
@@ -133,7 +142,7 @@ run_tool -u u0_a5 127.0.0.1 start; out="$run_out"
 assert_exit_0 'start succeeds against the stub ssh' "$last_status"
 assert_contains 'start reports the tunnel up' "$out" 'phone tunnel up'
 assert_contains 'start prints the reuse command' "$out" 'ssh_phone_via_tunnel'
-state="${home}/.config/init-files/phone-tunnel"
+state="${home}/.config/init-files/phone-tunnel.${hkey}"
 assert_contains 'the user is remembered' "$(cat "$state")" 'user=u0_a5'
 assert_contains 'the host is remembered' "$(cat "$state")" 'host=127.0.0.1'
 
@@ -144,6 +153,10 @@ run_tool start; out="$run_out"
 assert_contains 'a second start reuses the master' "$out" 'already up'
 mcount="$(grep -c -- '^-M ' "${work}/ssh.log" || true)"
 assert_eq 'the second start did not open another master' "$mcount" '1'
+
+run_tool -u u0_other 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a different explicit target is not silently reused' "$last_status"
+assert_contains 'the mismatch says to stop first' "$out" 'phone_tunnel stop'
 
 run_tool stop; out="$run_out"
 assert_exit_0 'stop succeeds' "$last_status"
@@ -176,7 +189,7 @@ printf '3072 %s test (ED25519)\n' "$fp" > "${work}/agent.list"
 run_tool -u u0_a1 -i "$key" 127.0.0.1 start; out="$run_out"
 assert_exit_0 'start succeeds once the key is in the agent' "$last_status"
 assert_contains 'the identity is remembered' "$(cat "$state")" "identity=${key}"
-assert_contains 'the socket is remembered' "$(cat "$state")" "socket=${home}/.ssh/cm-termux"
+assert_contains 'the socket is remembered' "$(cat "$state")" "socket=${home}/.ssh/cm-termux-${hkey}"
 
 run_tool stop
 run_tool -n 127.0.0.1 start; out="$run_out"
@@ -215,7 +228,7 @@ assert_eq 'no remembered phone exits 3' "$last_status" '3'
 assert_contains 'it says to run phone_tunnel first' "$out" 'run phone_tunnel first'
 
 mkdir -p "${home}/.config/init-files"
-printf 'user=u0_a5\nhost=127.0.0.1\nport=8022\nidentity=\nsocket=%s\n' "${home}/.ssh/cm-termux" > "$state"
+printf 'user=u0_a5\nhost=127.0.0.1\nport=8022\nidentity=\nsocket=%s\n' "${home}/.ssh/cm-termux-${hkey}" > "$state"
 : > "${work}/ssh.log"
 run_via echo hi; out="$run_out"
 assert_eq 'a down tunnel exits 3' "$last_status" '3'
@@ -227,9 +240,11 @@ assert_eq 'it did not try to connect anyway' "$(grep -c 'echo hi' "${work}/ssh.l
 run_via uname -a; out="$run_out"
 assert_exit_0 'a command runs over the open tunnel' "$last_status"
 log="$(cat "${work}/ssh.log")"
-assert_contains 'it rides the remembered socket' "$log" "-S ${home}/.ssh/cm-termux"
+assert_contains 'it rides the remembered socket' "$log" "-S ${home}/.ssh/cm-termux-${hkey}"
 assert_contains 'it never becomes a master' "$log" 'ControlMaster=no'
 assert_contains 'a direct fallback could not authenticate' "$log" 'PreferredAuthentications=none'
+assert_contains 'a direct fallback cannot even connect' "$log" 'ProxyCommand=false'
+assert_contains 'the destination follows -- so a command cannot be reparsed as an option' "$log" '-- u0_a5@127.0.0.1 uname -a'
 assert_contains 'it targets the remembered user@host and passes the command' "$log" 'u0_a5@127.0.0.1 uname -a'
 assert_not_contains 'it did not force a tty' "$log" ' -t '
 
@@ -245,7 +260,7 @@ assert_eq 'the shell request has no trailing command' "$(tail -n 1 "${work}/ssh.
 : > "${work}/ssh.log"
 run_via -S "${work}/other.sock" -- -x
 assert_contains '--socket overrides the remembered socket' "$(cat "${work}/ssh.log")" "-S ${work}/other.sock"
-assert_contains 'a command after -- may start with a dash' "$(cat "${work}/ssh.log")" 'u0_a5@127.0.0.1 -x'
+assert_contains 'a command after -- may start with a dash' "$(cat "${work}/ssh.log")" '-- u0_a5@127.0.0.1 -x'
 
 run_via --bogus; out="$run_out"
 assert_exit_nonzero 'an unknown option is rejected' "$last_status"
@@ -276,6 +291,8 @@ EOF
     assert_exit_0 'scan succeeds' "$last_status"
     assert_contains 'scan finds the SSH listener' "$out" "127.0.0.1"
     assert_contains 'scan reports the MAC read from ARP' "$out" 'aa:bb:cc:dd:ee:ff'
+
+    assert_eq 'automatic scans leave no temp directory behind' "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tmp.*' -newer "${work}/port" -type d 2> /dev/null | wc -l | tr -d ' ')" '0'
 
     # Remembered host: offered and, with --yes, used — no scan needed.
     mkdir -p "${home}/.config/init-files"

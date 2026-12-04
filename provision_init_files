@@ -1126,7 +1126,12 @@ meslo_nerd_font_installed()
     # Termux draws with the single file ~/.termux/font.ttf. A font.ttf the user chose themselves
     # does not count: only the one iterm2/install_meslo_nerd_font marked (font.ttf.init-files).
     if is_termux; then
-        [[ -r "${HOME}/.termux/font.ttf" && -r "${HOME}/.termux/font.ttf.init-files" ]]
+        local marker="${HOME}/.termux/font.ttf.init-files" want have
+        [[ -r "${HOME}/.termux/font.ttf" && -r "$marker" ]] || return 1
+        # Marker line 2 is the cksum of the font we installed; a replaced font.ttf no longer matches.
+        want="$(sed -n 2p "$marker")"
+        have="$(cksum < "${HOME}/.termux/font.ttf")"
+        [[ -n "$want" && "$want" == "$have" ]]
         return
     fi
 

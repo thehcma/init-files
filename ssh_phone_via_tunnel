@@ -70,15 +70,18 @@ ssh_phone_via_tunnel_main()
         init_files_die 3 "the phone tunnel is down (socket ${socket}) — start it with: phone_tunnel"
     fi
 
-    # ControlMaster=no + PreferredAuthentications=none: ride the existing master only. A mux
-    # client never authenticates, so these cost nothing; if the master vanished between the check
-    # and here, a would-be direct connection is refused instead of silently opened.
+    # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
+    # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
+    # master vanished between the check and here, the transport fails at once (no TCP connect, no
+    # hang) instead of silently opening a direct connection. `--` keeps COMMAND from being
+    # reparsed as ssh options.
     local -a cmd=(ssh -S "$socket" -o ControlMaster=no -o BatchMode=yes
-        -o PreferredAuthentications=none -o PasswordAuthentication=no -p "$port")
+        -o PreferredAuthentications=none -o PasswordAuthentication=no
+        -o ProxyCommand=false -p "$port")
     if (( force_tty == 1 )); then
         cmd+=(-t)
     fi
-    exec "${cmd[@]}" "${user}@${host}" "$@"
+    exec "${cmd[@]}" -- "${user}@${host}" "$@"
 }
 
 ssh_phone_via_tunnel_main "$@"

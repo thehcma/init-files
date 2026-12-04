@@ -27,6 +27,7 @@ readonly phone_tunnel_script_dir
 
 readonly phone_tunnel_default_persist=8h
 phone_tunnel_tmp=""
+phone_tunnel_lock=""
 
 phone_tunnel_usage()
 {
@@ -51,7 +52,7 @@ Options:
                       remembered after the first successful start
       --like HOST     use the key your ssh config gives HOST (e.g. --like other-host)
   -P, --port PORT     sshd port (default: 8022)
-  -S, --socket PATH   control socket (default: remembered, else ~/.ssh/cm-termux)
+  -S, --socket PATH   control socket (default: remembered, else ~/.ssh/cm-termux-HOST, per machine)
   -t, --persist TIME  how long the master outlives its last client (default: 8h)
   -y, --yes           accept the discovered host without asking (only when unambiguous)
   -n, --print         print the ssh command instead of running it
@@ -63,7 +64,8 @@ EOF
 
 phone_tunnel_cleanup()
 {
-    [[ -n "$phone_tunnel_tmp" ]] && rm -rf "$phone_tunnel_tmp"
+    if [[ -n "$phone_tunnel_tmp" ]]; then rm -rf "$phone_tunnel_tmp"; fi
+    if [[ -n "$phone_tunnel_lock" ]]; then rmdir "$phone_tunnel_lock" 2> /dev/null || true; fi
     return 0
 }
 
@@ -104,14 +106,27 @@ phone_tunnel_port_open()
 # A bare open port could be anything; a real sshd greets with "SSH-2.0-...".
 phone_tunnel_banner_ok()
 {
-    local banner
+    local banner out pid i
     # Bash's own /dev/tcp + read -t: macOS nc -w does not time out after stdin EOF, so it would
-    # sit until sshd's LoginGraceTime. The subshell closes the socket on the way out.
-    banner="$(
+    # sit until sshd's LoginGraceTime. read -t only starts after connect, though, so the whole
+    # attempt runs in the background and is killed after ~4s (no coreutils `timeout` on macOS).
+    out="$(mktemp)"
+    (
         exec 3<> "/dev/tcp/${1}/${2}" 2> /dev/null || exit 1
         IFS= read -r -t 2 line <&3 || true
         printf '%s' "${line:-}"
-    )" || return 1
+    ) > "$out" 2> /dev/null &
+    pid=$!
+    for (( i = 0; i < 20; i++ )); do
+        kill -0 "$pid" 2> /dev/null || break
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2> /dev/null; then
+        kill "$pid" 2> /dev/null || true
+    fi
+    wait "$pid" 2> /dev/null || true
+    banner="$(cat "$out")"
+    rm -f "$out"
     [[ "$banner" == SSH-* ]]
 }
 
@@ -149,29 +164,32 @@ phone_tunnel_describe()
 # host found, sorted by IP.
 phone_tunnel_scan()
 {
-    local port="$1" local_ip prefix i ip n=0 hit mac fp
+    local port="$1" local_ip prefix i ip n=0 hit mac fp scan_dir
 
     local_ip="$(phone_tunnel_local_ip)" \
         || init_files_die "cannot determine this machine's LAN address (no default route?)"
     prefix="${local_ip%.*}"
-    phone_tunnel_tmp="$(mktemp -d)"
+    scan_dir="$(mktemp -d)"
     printf 'Scanning %s.0/24 for SSH on port %s...\n' "$prefix" "$port" >&2
 
     for i in $(seq 1 254); do
         ip="${prefix}.${i}"
         [[ "$ip" == "$local_ip" ]] && continue
-        (phone_tunnel_port_open "$ip" "$port" && : > "${phone_tunnel_tmp}/${ip}") &
+        (phone_tunnel_port_open "$ip" "$port" && : > "${scan_dir}/${ip}") &
         n=$((n + 1))
         (( n % 64 )) || wait
     done
     wait
 
-    for hit in $(find "$phone_tunnel_tmp" -type f -exec basename {} \; | sort -t. -k4 -n); do
+    for hit in $(find "$scan_dir" -type f -exec basename {} \; | sort -t. -k4 -n); do
         phone_tunnel_banner_ok "$hit" "$port" || continue
         mac="$(phone_tunnel_mac_of "$hit")"
         fp="$(phone_tunnel_fingerprint_of "$hit" "$port")"
         printf '%s\t%s\t%s\n' "$hit" "${mac:--}" "${fp:--}"
     done
+    # Cleaned here, not by the EXIT trap: automatic discovery runs this inside a process
+    # substitution, whose variables never reach the parent.
+    rm -rf "$scan_dir"
 }
 
 # Default-yes confirmation on the terminal; -y answers it. Never confirms silently without -y.
@@ -341,6 +359,9 @@ phone_tunnel_main()
 
     # start (--print still shows the command when a master is already up)
     if (( print_only == 0 )) && phone_tunnel_master_up "$socket" phone "$port"; then
+        if { [[ -n "$host" && "$host" != "$remembered_host" ]] || [[ -n "$user" && "$user" != "$remembered_user" ]]; }; then
+            init_files_die 2 "a tunnel to ${remembered_user}@${remembered_host} is already up on ${socket}, not the requested ${user:-$remembered_user}@${host:-$remembered_host}; run \`phone_tunnel stop\` first or pass another --socket"
+        fi
         printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
         return 0
     fi
@@ -379,7 +400,17 @@ phone_tunnel_main()
         return 0
     fi
 
-    # A leftover socket from a dead master blocks a new one.
+    # Serialize check/remove/start per socket, so a concurrent start cannot have its live master
+    # socket unlinked. mkdir is the portable atomic lock.
+    if ! mkdir "${socket}.lock" 2> /dev/null; then
+        init_files_die 2 "another phone_tunnel is starting on ${socket} (remove ${socket}.lock if none is)"
+    fi
+    phone_tunnel_lock="${socket}.lock"
+    if phone_tunnel_master_up "$socket" "$target" "$port"; then
+        printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
+        return 0
+    fi
+    # Only a socket whose master is confirmed dead (under the lock) is a leftover to remove.
     if [[ -S "$socket" ]]; then
         rm -f "$socket"
     fi

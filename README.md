@@ -520,7 +520,8 @@ authentication. Both are scripts in the clone with bashrc wrappers of the same n
 ```bash
 phone_tunnel --like other-host       # key = whatever your ssh config gives host "other-host"; remembered afterwards
 phone_tunnel -i ~/.ssh/some_key   # or name the key directly
-phone_tunnel status | stop
+phone_tunnel status
+phone_tunnel stop
 phone_tunnel scan                 # list hosts answering SSH on the Termux port (IP, MAC, host-key fingerprint)
 ssh_phone_via_tunnel              # interactive shell on the phone over the tunnel
 ssh_phone_via_tunnel uname -a     # or one command (exit status passes through; -t forces a tty)
