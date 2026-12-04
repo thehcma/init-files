@@ -60,7 +60,15 @@ printf '#!/usr/bin/env bash\nprintf "   interface: en0\\n"\n' > "${stubs}/route"
 printf '#!/usr/bin/env bash\nprintf "127.0.0.2\\n"\n' > "${stubs}/ipconfig"
 printf '#!/usr/bin/env bash\nprintf "1.1.1.1 via 127.0.0.1 dev lo src 127.0.0.2 uid 0\\n"\n' > "${stubs}/ip"
 printf '#!/usr/bin/env bash\nprintf "? (127.0.0.1) at aa:bb:cc:dd:ee:ff on lo0 [ethernet]\\n"\n' > "${stubs}/arp"
-printf '#!/usr/bin/env bash\nexit 0\n' > "${stubs}/ssh-keyscan"
+# ssh-keyscan: prints keyscan.out; from its 2nd call on, keyscan.swap when present (a host key
+# that changed after the user confirmed it).
+cat > "${stubs}/ssh-keyscan" <<STUB
+#!/usr/bin/env bash
+n=\$(cat "${work}/keyscan.count" 2> /dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "${work}/keyscan.count"
+if [[ \$n -ge 2 && -s "${work}/keyscan.swap" ]]; then cat "${work}/keyscan.swap"
+elif [[ -s "${work}/keyscan.out" ]]; then cat "${work}/keyscan.out"; fi
+exit 0
+STUB
 # ssh-add -l lists whatever is in agent.list (empty = "no identities", exit 1).
 cat > "${stubs}/ssh-add" <<EOF
 #!/usr/bin/env bash
@@ -167,6 +175,10 @@ assert_exit_nonzero 'the socket target, not the machine state, decides reuse' "$
 assert_contains 'the refusal names the phone the socket really reaches' "$out" 'u0_a5@127.0.0.1'
 run_tool -u u0_a5 127.0.0.1 start; out="$run_out"
 assert_contains 'the matching target still reuses the master' "$out" 'already up'
+
+run_tool -P 2222 -u u0_a5 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a different port is not silently reused' "$last_status"
+assert_contains 'the port mismatch names the running tunnel port' "$out" '8022'
 
 run_tool stop; out="$run_out"
 assert_exit_0 'stop succeeds' "$last_status"
@@ -318,6 +330,35 @@ EOF
     assert_exit_0 'automatic discovery finds the single host' "$last_status"
     assert_contains 'discovery picked the loopback listener' "$run_out" 'u0_a1@127.0.0.1'
     assert_eq 'automatic discovery leaves no temp directory behind' "$(find "${work}/scantmp" -mindepth 1 | wc -l | tr -d ' ')" '0'
+
+    # Host-key pinning: the key the user confirmed is the key ssh trusts.
+    ssh-keygen -q -t ed25519 -N '' -C other -f "${keys}/id_other"
+    pub_of() { awk '{ print $1 " " $2 }' "$1.pub"; }
+    kh="${home}/.ssh/known_hosts"
+    run_discover() {
+        set +e
+        run_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" -P "$port" -u u0_a1 -y start 2>&1 < /dev/null)"
+        last_status=$?
+        set -e
+    }
+    printf '[127.0.0.1]:%s %s\n' "$port" "$(pub_of "$key")" > "${work}/keyscan.out"
+    rm -f "$state" "$kh" "${work}/master" "${work}/keyscan.count" "${work}/keyscan.swap"
+    run_discover
+    assert_exit_0 'start with a confirmed host key succeeds' "$last_status"
+    assert_contains 'the confirmed key is pinned in known_hosts' "$(cat "$kh")" "$(pub_of "$key")"
+
+    printf '[127.0.0.1]:%s %s\n' "$port" "$(pub_of "${keys}/id_other")" > "${work}/keyscan.swap"
+    rm -f "$state" "$kh" "${work}/master" "${work}/keyscan.count"
+    run_discover
+    assert_exit_nonzero 'a key swapped after confirmation is refused' "$last_status"
+    assert_contains 'the refusal says the key is not the confirmed one' "$run_out" 'not the one you confirmed'
+    assert_eq 'nothing was pinned' "$([[ -s "$kh" ]] && echo yes || echo no)" 'no'
+
+    printf '[127.0.0.1]:%s %s\n' "$port" "$(pub_of "${keys}/id_other")" > "$kh"
+    rm -f "$state" "${work}/master" "${work}/keyscan.count" "${work}/keyscan.swap"
+    run_discover
+    assert_eq 'a host already in known_hosts is left to ssh' "$(wc -l < "$kh" | tr -d ' ')" '1'
+    rm -f "${work}/keyscan.out" "$kh"
 
     # Remembered host: offered and, with --yes, used — no scan needed.
     mkdir -p "${home}/.config/init-files"
