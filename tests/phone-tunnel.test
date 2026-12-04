@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# phone_tunnel: option validation, the ssh master command line, remembered host/user, and LAN
+# discovery. Hermetic — ssh / route / ipconfig / ip / arp / ssh-keyscan are PATH stubs, and a
+# throwaway loopback listener plays sshd, so no real network, phone or tunnel is touched.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+tool="${root}/phone_tunnel"
+
+work="$(mktemp -d)"
+listener_pid=""
+cleanup()
+{
+    if [[ -n "$listener_pid" ]]; then
+        kill "$listener_pid" 2> /dev/null || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+home="${work}/home"
+stubs="${work}/stubs"
+mkdir -p "${home}/.ssh" "$stubs"
+unset XDG_CONFIG_HOME
+
+# A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
+keys="${work}/keys"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N '' -C test -f "${keys}/id_test"
+key="${keys}/id_test"
+fp="$(ssh-keygen -lf "${key}.pub" | awk '{ print $2 }')"
+
+# --- stubs -------------------------------------------------------------------------------------
+# ssh: logs argv; `-O check` succeeds only while the marker exists; `-M` (start) creates it;
+# `-O exit` removes it.
+cat > "${stubs}/ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${work}/ssh.log"
+args=" \$* "
+if [[ "\$args" == *" -G "* ]]; then printf 'identityfile %s\\n' "${key}"; exit 0; fi
+if [[ "\$args" == *" -O check "* ]]; then [[ -f "${work}/master" ]]; exit; fi
+if [[ "\$args" == *" -O exit "* ]]; then rm -f "${work}/master"; exit 0; fi
+if [[ "\$args" == *" -M "* ]]; then : > "${work}/master"; fi
+exit 0
+EOF
+# This host's LAN address is 127.0.0.2 on every platform branch phone_tunnel takes.
+printf '#!/usr/bin/env bash\nprintf "   interface: en0\\n"\n' > "${stubs}/route"
+printf '#!/usr/bin/env bash\nprintf "127.0.0.2\\n"\n' > "${stubs}/ipconfig"
+printf '#!/usr/bin/env bash\nprintf "1.1.1.1 via 127.0.0.1 dev lo src 127.0.0.2 uid 0\\n"\n' > "${stubs}/ip"
+printf '#!/usr/bin/env bash\nprintf "? (127.0.0.1) at aa:bb:cc:dd:ee:ff on lo0 [ethernet]\\n"\n' > "${stubs}/arp"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${stubs}/ssh-keyscan"
+# ssh-add -l lists whatever is in agent.list (empty = "no identities", exit 1).
+cat > "${stubs}/ssh-add" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == -l ]]; then
+    if [[ -s "${work}/agent.list" ]]; then cat "${work}/agent.list"; exit 0; fi
+    echo "The agent has no identities."; exit 1
+fi
+exit 0
+EOF
+chmod +x "${stubs}"/*
+
+# Run phone_tunnel under the stubs; leaves output in run_out and status in last_status.
+last_status=0
+run_out=""
+run_tool()
+{
+    set +e
+    run_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" "$@" 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+}
+
+# --- option handling ---------------------------------------------------------------------------
+run_tool --help; out="$run_out"
+assert_exit_0 '--help exits 0' "$last_status"
+assert_contains '--help mentions Termux' "$out" 'Termux'
+
+run_tool --bogus; out="$run_out"
+assert_exit_nonzero 'an unknown option is rejected' "$last_status"
+assert_contains 'the unknown option is named' "$out" '--bogus'
+
+run_tool -oProxyCommand=x -n start; out="$run_out"
+assert_exit_nonzero 'an ssh option smuggled as an argument is rejected' "$last_status"
+
+run_tool -n -u u0_a1 'a;b' start; out="$run_out"
+assert_exit_nonzero 'a host with shell metacharacters is rejected' "$last_status"
+assert_contains 'the invalid host is named' "$out" 'invalid host'
+
+run_tool -n -u 'bad user' 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a user with a space is rejected' "$last_status"
+
+run_tool -P 99999 -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'an out-of-range port is rejected' "$last_status"
+
+run_tool -t forever -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a bad --persist is rejected' "$last_status"
+
+run_tool -S relative/sock -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a relative socket path is rejected' "$last_status"
+
+# --- the ssh command line ----------------------------------------------------------------------
+run_tool -n -u u0_a123 192.0.2.10 start; out="$run_out"
+assert_exit_0 '--print with an explicit host succeeds' "$last_status"
+assert_contains 'targets USER@HOST' "$out" 'u0_a123@192.0.2.10'
+assert_contains 'uses the default Termux port' "$out" '-p 8022'
+assert_contains 'multiplexes over the default socket' "$out" "-S ${home}/.ssh/cm-termux"
+assert_contains 'is a master with a persist window' "$out" 'ControlPersist=8h'
+
+run_tool -n -u u0_a123 -P 2222 -t 90m -S "${work}/s" 192.0.2.10; out="$run_out"
+assert_contains 'honours --port' "$out" '-p 2222'
+assert_contains 'honours --persist' "$out" 'ControlPersist=90m'
+assert_contains 'honours --socket' "$out" "-S ${work}/s"
+
+run_tool -n 192.0.2.10 start; out="$run_out"
+assert_exit_nonzero 'no --user and no terminal is an error' "$last_status"
+assert_contains 'the error says to pass --user' "$out" '--user'
+
+# --- start / status / stop ---------------------------------------------------------------------
+run_tool status; out="$run_out"
+assert_exit_nonzero 'status is non-zero while down' "$last_status"
+assert_contains 'status says down' "$out" 'down'
+
+run_tool -u u0_a5 127.0.0.1 start; out="$run_out"
+assert_exit_0 'start succeeds against the stub ssh' "$last_status"
+assert_contains 'start reports the tunnel up' "$out" 'phone tunnel up'
+assert_contains 'start prints the reuse command' "$out" 'ssh_phone_via_tunnel'
+state="${home}/.config/init-files/phone-tunnel"
+assert_contains 'the user is remembered' "$(cat "$state")" 'user=u0_a5'
+assert_contains 'the host is remembered' "$(cat "$state")" 'host=127.0.0.1'
+
+run_tool status; out="$run_out"
+assert_exit_0 'status is zero while up' "$last_status"
+
+run_tool start; out="$run_out"
+assert_contains 'a second start reuses the master' "$out" 'already up'
+mcount="$(grep -c -- '^-M ' "${work}/ssh.log" || true)"
+assert_eq 'the second start did not open another master' "$mcount" '1'
+
+run_tool stop; out="$run_out"
+assert_exit_0 'stop succeeds' "$last_status"
+assert_contains 'stop says closed' "$out" 'closed'
+run_tool status
+assert_exit_nonzero 'status is non-zero after stop' "$last_status"
+
+# --- key-only authentication -------------------------------------------------------------------
+: > "${work}/agent.list"
+rm -f "${work}/master" "$state" 2> /dev/null || true
+
+run_tool -n -u u0_a1 -i "$key" 127.0.0.1 start; out="$run_out"
+assert_exit_0 '--print with --identity succeeds' "$last_status"
+assert_contains 'authenticates with the chosen key' "$out" "-i ${key}"
+assert_contains 'offers only that key' "$out" 'IdentitiesOnly=yes'
+assert_contains 'never prompts' "$out" 'BatchMode=yes'
+assert_contains 'public key only' "$out" 'PreferredAuthentications=publickey'
+assert_contains 'passwords are off' "$out" 'PasswordAuthentication=no'
+
+run_tool -n -u u0_a1 127.0.0.1 start; out="$run_out"
+assert_contains 'without a key it is still key-only' "$out" 'PasswordAuthentication=no'
+assert_not_contains 'without a key it pins no identity' "$out" 'IdentitiesOnly'
+
+run_tool -u u0_a1 -i "$key" 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a key that is not in the agent is refused up front' "$last_status"
+assert_contains 'the error gives the exact ssh-add command' "$out" "ssh-add ${key}"
+assert_eq 'no master was started' "$([[ -f "${work}/master" ]] && echo yes || echo no)" 'no'
+
+printf '3072 %s test (ED25519)\n' "$fp" > "${work}/agent.list"
+run_tool -u u0_a1 -i "$key" 127.0.0.1 start; out="$run_out"
+assert_exit_0 'start succeeds once the key is in the agent' "$last_status"
+assert_contains 'the identity is remembered' "$(cat "$state")" "identity=${key}"
+assert_contains 'the socket is remembered' "$(cat "$state")" "socket=${home}/.ssh/cm-termux"
+
+run_tool stop
+run_tool -n 127.0.0.1 start; out="$run_out"
+assert_contains 'a later start reuses the remembered identity' "$out" "-i ${key}"
+
+rm -f "$state"
+run_tool -n -u u0_a1 --like other-host 127.0.0.1 start; out="$run_out"
+assert_exit_0 '--like takes the key from ssh config' "$last_status"
+assert_contains '--like uses that host key' "$out" "-i ${key}"
+
+run_tool -n -u u0_a1 --like -oProxyCommand=x 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'an option-shaped --like value is rejected' "$last_status"
+
+run_tool -n -u u0_a1 -i /nonexistent/key 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a missing identity file is rejected' "$last_status"
+assert_contains 'the error says the key is not usable' "$out" 'not usable'
+
+cp "$key" "${keys}/loose"
+chmod 644 "${keys}/loose"
+run_tool -n -u u0_a1 -i "${keys}/loose" 127.0.0.1 start; out="$run_out"
+assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
+
+# --- ssh_phone_via_tunnel ----------------------------------------------------------------------
+via="${root}/ssh_phone_via_tunnel"
+run_via()
+{
+    set +e
+    run_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$via" "$@" 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+}
+
+rm -f "$state" "${work}/master"
+run_via echo hi; out="$run_out"
+assert_eq 'no remembered phone exits 3' "$last_status" '3'
+assert_contains 'it says to run phone_tunnel first' "$out" 'run phone_tunnel first'
+
+mkdir -p "${home}/.config/init-files"
+printf 'user=u0_a5\nhost=127.0.0.1\nport=8022\nidentity=\nsocket=%s\n' "${home}/.ssh/cm-termux" > "$state"
+: > "${work}/ssh.log"
+run_via echo hi; out="$run_out"
+assert_eq 'a down tunnel exits 3' "$last_status" '3'
+assert_contains 'it says the tunnel is down' "$out" 'tunnel is down'
+assert_eq 'it did not try to connect anyway' "$(grep -c 'echo hi' "${work}/ssh.log" || true)" '0'
+
+: > "${work}/master"
+: > "${work}/ssh.log"
+run_via uname -a; out="$run_out"
+assert_exit_0 'a command runs over the open tunnel' "$last_status"
+log="$(cat "${work}/ssh.log")"
+assert_contains 'it rides the remembered socket' "$log" "-S ${home}/.ssh/cm-termux"
+assert_contains 'it never becomes a master' "$log" 'ControlMaster=no'
+assert_contains 'a direct fallback could not authenticate' "$log" 'PreferredAuthentications=none'
+assert_contains 'it targets the remembered user@host and passes the command' "$log" 'u0_a5@127.0.0.1 uname -a'
+assert_not_contains 'it did not force a tty' "$log" ' -t '
+
+: > "${work}/ssh.log"
+run_via -t top
+assert_contains '-t forces a tty' "$(cat "${work}/ssh.log")" ' -t '
+
+: > "${work}/ssh.log"
+run_via
+assert_exit_0 'no command opens a shell' "$last_status"
+assert_eq 'the shell request has no trailing command' "$(tail -n 1 "${work}/ssh.log" | awk '{ print $NF }')" 'u0_a5@127.0.0.1'
+
+: > "${work}/ssh.log"
+run_via -S "${work}/other.sock" -- -x
+assert_contains '--socket overrides the remembered socket' "$(cat "${work}/ssh.log")" "-S ${work}/other.sock"
+assert_contains 'a command after -- may start with a dash' "$(cat "${work}/ssh.log")" 'u0_a5@127.0.0.1 -x'
+
+run_via --bogus; out="$run_out"
+assert_exit_nonzero 'an unknown option is rejected' "$last_status"
+
+# --- discovery (needs python3 for a loopback "sshd" and a real nc) -----------------------------
+if command -v python3 > /dev/null 2>&1 && command -v nc > /dev/null 2>&1; then
+    mkdir -p "${work}/listener"
+    cat > "${work}/listener/serve.py" <<'EOF'
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(16)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+while True:
+    c, _ = s.accept()
+    try:
+        c.sendall(b"SSH-2.0-test\r\n")
+    finally:
+        c.close()
+EOF
+    python3 -I "${work}/listener/serve.py" "${work}/port" &
+    listener_pid=$!
+    for _ in $(seq 1 50); do [[ -s "${work}/port" ]] && break; sleep 0.1; done
+    port="$(cat "${work}/port")"
+
+    run_tool -P "$port" scan; out="$run_out"
+    assert_exit_0 'scan succeeds' "$last_status"
+    assert_contains 'scan finds the SSH listener' "$out" "127.0.0.1"
+    assert_contains 'scan reports the MAC read from ARP' "$out" 'aa:bb:cc:dd:ee:ff'
+
+    # Remembered host: offered and, with --yes, used — no scan needed.
+    mkdir -p "${home}/.config/init-files"
+    printf 'user=u0_a9\nhost=127.0.0.1\nport=%s\n' "$port" > "$state"
+    run_tool -n -y start; out="$run_out"
+    assert_exit_0 'the remembered phone is accepted with --yes' "$last_status"
+    assert_contains 'it offers the last phone' "$out" 'Use the last phone 127.0.0.1'
+    assert_contains 'it reuses the remembered user' "$out" 'u0_a9@127.0.0.1'
+    assert_not_contains 'it did not scan' "$out" 'Scanning'
+
+    # Without a terminal or --yes the confirmation must fail closed, not connect.
+    run_tool -n start; out="$run_out"
+    assert_exit_nonzero 'no terminal and no --yes fails closed' "$last_status"
+    assert_contains 'the failure asks for confirmation' "$out" 'needs confirmation'
+else
+    printf '[SKIP] discovery tests need python3 and nc\n'
+fi
+
+test_summary

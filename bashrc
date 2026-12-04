@@ -6877,6 +6877,13 @@ function parse_git_branch()
     "$init_tool_git" branch --no-color 2> /dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/\1/'
 }
 
+# Key-only SSH master connection to a Termux phone, found by LAN scan (see phone_tunnel).
+# shellcheck disable=SC2120  # arguments come from the interactive prompt
+function phone_tunnel()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/phone_tunnel" "$@"
+}
+
 function pip_bootstrap_instructions()
 {
     local py
@@ -10462,6 +10469,12 @@ function set_agent_iterm_badge()
     fi
 }
 
+# Run a command / open a shell on the Termux phone over the tunnel phone_tunnel opened; fails
+# closed when the tunnel is down (see ssh_phone_via_tunnel).
+function ssh_phone_via_tunnel()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_phone_via_tunnel" "$@"
+}
 
 
 function _init_files_record_agent_session()

@@ -42,6 +42,9 @@ Tracked content is shared. Host-specific absolute tool paths are **generated on 
 | `bootstrap_host` | Standalone new-host helper (pre-clone SSH/HTTPS → clone → `provision_init_files`). scp-able alone. |
 | `install_node_toolchain` | User-local nvm + Node LTS + corepack (no sudo; preferred over Homebrew npm). |
 | `arm64_chroot` | Linux-only: login shell / `claude` / one-off command inside an arm64 chroot on a 64-bit-kernel, 32-bit-userland host (private mount+UTS namespaces, hostname `<host>-arm64`, read-only `/host` view); bashrc wrappers `arm64_shell` / `arm64_claude`; test `tests/arm64-chroot.test` runs `--print` only (no sudo). See README "64-bit chroot on a 32-bit host". |
+| `phone_tunnel` | Public-key-only SSH master connection to a Termux phone (the phone's sshd refuses passwords): key via `--identity` / `--like HOST` (never hardcoded — the repo is public), must already be in ssh-agent (never prompts; `BatchMode`); LAN scan for sshd on 8022 with IP/MAC/host-key confirmation; remembered host/user/key/socket; `start`/`stop`/`status`/`scan`; bashrc wrapper `phone_tunnel`. |
+| `ssh_phone_via_tunnel` | Counterpart: runs a command / opens a shell over the master `phone_tunnel` opened; fails closed (exit 3) when the tunnel is down, never falls back to a direct connection; bashrc wrapper of the same name. Tests: `tests/phone-tunnel.test` (stubs + loopback listener) covers both, `tests/termux.test` the Termux gates. See README "Termux (Android phone)". |
+| `lib/phone_tunnel` | State file / validators / master check shared by `phone_tunnel` and `ssh_phone_via_tunnel`. |
 | `README.md` | Install / refresh process for humans. |
 | `docs/shell-ux.md` | Interactive shell UX: history, completion, shopt, fzf, bash version. |
 | `iterm2/` | Curated iTerm2 prefs (font/colors/keys/mouse); macOS-only export/install — see [iterm2/README.md](iterm2/README.md). Applied by default on Darwin provision / `refresh_init_files` (`--no-iterm` to skip). |

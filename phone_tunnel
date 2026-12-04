@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# phone_tunnel — open (or reuse) a multiplexed SSH master connection to a Termux phone.
+#
+# Authentication is public-key only (the phone's sshd refuses passwords): pick the key with
+# --identity PATH, or --like HOST to use whichever key your ssh config gives that host (e.g. the
+# key you already use for another machine). The key must already be in ssh-agent — this never
+# asks for a passphrase. The master then stays in the background (ControlPersist) and
+# ssh_phone_via_tunnel (or any `ssh -S <socket> ...`) rides it without authenticating again. The
+# socket is mode 0600 under your account, so only you can use it; it goes away when the persist
+# window ends or `phone_tunnel stop` is run.
+#
+# Finding the phone: Termux's sshd listens on 8022. With no HOST given, the last host that
+# worked is offered first; otherwise the /24 around this machine's LAN address is probed for
+# port 8022, each hit is checked for an SSH banner, and its MAC address is read back from the
+# ARP table (the probe itself populates it). You confirm the IP before anything connects.
+# See README.md ("Phone tunnel (Termux)").
+set -euo pipefail
+
+phone_tunnel_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly phone_tunnel_script_dir
+# shellcheck disable=SC1091
+. "${phone_tunnel_script_dir}/lib/error"
+# shellcheck disable=SC1091
+. "${phone_tunnel_script_dir}/lib/interactive_input"
+# shellcheck disable=SC1091
+. "${phone_tunnel_script_dir}/lib/phone_tunnel"
+
+readonly phone_tunnel_default_persist=8h
+phone_tunnel_tmp=""
+
+phone_tunnel_usage()
+{
+    cat <<'EOF'
+Usage: phone_tunnel [options] [start|stop|status|scan] [HOST]
+
+Open a public-key SSH master connection to a Termux phone, so later commands reuse it
+(ssh_phone_via_tunnel, or `ssh -S SOCKET ...`) without authenticating again. Key only: the
+phone's sshd refuses passwords, and this never prompts for a passphrase.
+
+  start     (default) find the phone, confirm its IP, open the master connection
+  stop      close the master connection
+  status    say whether the master connection is up
+  scan      list hosts on this LAN answering SSH on the Termux port, with MACs
+
+HOST is an IP or name; without it the remembered host is offered, then the LAN is scanned.
+
+Options:
+  -u, --user USER     Termux user (output of `whoami` in Termux, e.g. u0_a123);
+                      remembered after the first successful start
+  -i, --identity KEY  private key to authenticate with (must already be in ssh-agent);
+                      remembered after the first successful start
+      --like HOST     use the key your ssh config gives HOST (e.g. --like other-host)
+  -P, --port PORT     sshd port (default: 8022)
+  -S, --socket PATH   control socket (default: remembered, else ~/.ssh/cm-termux)
+  -t, --persist TIME  how long the master outlives its last client (default: 8h)
+  -y, --yes           accept the discovered host without asking (only when unambiguous)
+  -n, --print         print the ssh command instead of running it
+  -h, --help          this help
+
+Then:  ssh_phone_via_tunnel [COMMAND...]
+EOF
+}
+
+phone_tunnel_cleanup()
+{
+    [[ -n "$phone_tunnel_tmp" ]] && rm -rf "$phone_tunnel_tmp"
+    return 0
+}
+
+phone_tunnel_valid_persist()
+{
+    [[ "$1" =~ ^[0-9]+[smhdw]?$ ]]
+}
+
+# This machine's IPv4 on the default route (the LAN the phone must share).
+phone_tunnel_local_ip()
+{
+    local iface ip=""
+    case "$(uname -s)" in
+        Darwin)
+            iface="$(route -n get default 2> /dev/null | awk '/interface:/ { print $2 }')"
+            [[ -n "$iface" ]] && ip="$(ipconfig getifaddr "$iface" 2> /dev/null || true)"
+            ;;
+        *)
+            ip="$(ip -4 route get 1.1.1.1 2> /dev/null \
+                | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')"
+            ;;
+    esac
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s\n' "$ip"
+}
+
+phone_tunnel_port_open()
+{
+    # macOS nc -w does not bound connect(): an address that never answers ARP blocks for the
+    # OS timeout (~75s). -G is the connect timeout there; other ncs bound connect with -w.
+    if [[ "$(uname -s)" == Darwin ]]; then
+        nc -z -G 1 -w 1 "$1" "$2" > /dev/null 2>&1
+    else
+        nc -z -w 1 "$1" "$2" > /dev/null 2>&1
+    fi
+}
+
+# A bare open port could be anything; a real sshd greets with "SSH-2.0-...".
+phone_tunnel_banner_ok()
+{
+    local banner
+    # Bash's own /dev/tcp + read -t: macOS nc -w does not time out after stdin EOF, so it would
+    # sit until sshd's LoginGraceTime. The subshell closes the socket on the way out.
+    banner="$(
+        exec 3<> "/dev/tcp/${1}/${2}" 2> /dev/null || exit 1
+        IFS= read -r -t 2 line <&3 || true
+        printf '%s' "${line:-}"
+    )" || return 1
+    [[ "$banner" == SSH-* ]]
+}
+
+# MAC from the ARP table (the TCP probe just populated it); empty when unknown.
+phone_tunnel_mac_of()
+{
+    arp -n "$1" 2> /dev/null | grep -Eio '([0-9a-f]{1,2}:){5}[0-9a-f]{1,2}' | head -n 1 || true
+}
+
+# sshd host-key fingerprint, so the confirmation identifies the device even when ARP has no MAC
+# (some interfaces report a placeholder). Empty when unavailable.
+phone_tunnel_fingerprint_of()
+{
+    ssh-keyscan -p "$2" -T 2 -t ed25519 "$1" 2> /dev/null | ssh-keygen -lf - 2> /dev/null \
+        | awk '{ print $2; exit }' || true
+}
+
+# "MAC aa:..., key SHA256:... (known host)" — unknown parts omitted; fields use "-" for unknown.
+phone_tunnel_describe()
+{
+    local ip="$1" port="$2" mac="$3" fp="$4" out=""
+    if [[ -n "$mac" && "$mac" != "-" ]]; then
+        out="MAC ${mac}"
+    fi
+    if [[ -n "$fp" && "$fp" != "-" ]]; then
+        out="${out:+${out}, }key ${fp}"
+        if ssh-keygen -F "[${ip}]:${port}" > /dev/null 2>&1; then
+            out="${out} (known host)"
+        fi
+    fi
+    printf '%s\n' "${out:-no MAC or key info}"
+}
+
+# Probe the /24 around this machine; print "IP<TAB>MAC<TAB>FINGERPRINT" ("-" = unknown) per SSH
+# host found, sorted by IP.
+phone_tunnel_scan()
+{
+    local port="$1" local_ip prefix i ip n=0 hit mac fp
+
+    local_ip="$(phone_tunnel_local_ip)" \
+        || init_files_die "cannot determine this machine's LAN address (no default route?)"
+    prefix="${local_ip%.*}"
+    phone_tunnel_tmp="$(mktemp -d)"
+    printf 'Scanning %s.0/24 for SSH on port %s...\n' "$prefix" "$port" >&2
+
+    for i in $(seq 1 254); do
+        ip="${prefix}.${i}"
+        [[ "$ip" == "$local_ip" ]] && continue
+        (phone_tunnel_port_open "$ip" "$port" && : > "${phone_tunnel_tmp}/${ip}") &
+        n=$((n + 1))
+        (( n % 64 )) || wait
+    done
+    wait
+
+    for hit in $(find "$phone_tunnel_tmp" -type f -exec basename {} \; | sort -t. -k4 -n); do
+        phone_tunnel_banner_ok "$hit" "$port" || continue
+        mac="$(phone_tunnel_mac_of "$hit")"
+        fp="$(phone_tunnel_fingerprint_of "$hit" "$port")"
+        printf '%s\t%s\t%s\n' "$hit" "${mac:--}" "${fp:--}"
+    done
+}
+
+# Default-yes confirmation on the terminal; -y answers it. Never confirms silently without -y.
+phone_tunnel_confirm()
+{
+    local prompt="$1" answer
+    if [[ "${phone_tunnel_assume_yes:-0}" -eq 1 ]]; then
+        printf '%s [Y/n] y (--yes)\n' "$prompt" >&2
+        return 0
+    fi
+    [[ -t 0 ]] || init_files_die 2 "$prompt — needs confirmation; run on a terminal or pass HOST / --yes"
+    read -r -p "$prompt [Y/n] " answer >&2
+    [[ -z "$answer" || "$answer" =~ ^[Yy] ]]
+}
+
+# Pick the phone: remembered host first, then a LAN scan. Prints the chosen host.
+phone_tunnel_pick_host()
+{
+    local port="$1" remembered="$2" ip mac fp count=0 choice i
+    local -a ips=() descs=()
+
+    if [[ -n "$remembered" ]] && phone_tunnel_valid_host "$remembered" \
+        && phone_tunnel_port_open "$remembered" "$port"; then
+        mac="$(phone_tunnel_mac_of "$remembered")"
+        fp="$(phone_tunnel_fingerprint_of "$remembered" "$port")"
+        if phone_tunnel_confirm "Use the last phone ${remembered} ($(phone_tunnel_describe "$remembered" "$port" "$mac" "$fp"))?"; then
+            printf '%s\n' "$remembered"
+            return 0
+        fi
+    fi
+
+    while IFS=$'\t' read -r ip mac fp; do
+        [[ -n "$ip" ]] || continue
+        ips[count]="$ip"
+        descs[count]="$(phone_tunnel_describe "$ip" "$port" "$mac" "$fp")"
+        count=$((count + 1))
+    done < <(phone_tunnel_scan "$port")
+
+    if (( count == 0 )); then
+        init_files_die "no SSH host found on port ${port}. In Termux run \`sshd\`, check the phone is on this Wi-Fi, and (macOS) that this terminal has Local Network access."
+    elif (( count == 1 )); then
+        phone_tunnel_confirm "Found ${ips[0]} (${descs[0]}). Use it?" \
+            || init_files_die 2 "declined; pass HOST explicitly"
+        printf '%s\n' "${ips[0]}"
+        return 0
+    fi
+
+    if [[ "${phone_tunnel_assume_yes:-0}" -eq 1 ]]; then
+        init_files_die 2 "${count} SSH hosts found; --yes is ambiguous — pass HOST explicitly"
+    fi
+    [[ -t 0 ]] || init_files_die 2 "${count} SSH hosts found; run on a terminal or pass HOST"
+    for (( i = 0; i < count; i++ )); do
+        printf '  %d) %s  (%s)\n' "$((i + 1))" "${ips[i]}" "${descs[i]}" >&2
+    done
+    read -r -p "Which one is the phone? [1-${count}] " choice >&2
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > count )); then
+        init_files_die 2 "not a valid choice: ${choice}"
+    fi
+    printf '%s\n' "${ips[choice - 1]}"
+}
+
+# Which private key to use: --identity, else the key ssh config gives --like HOST, else the one
+# remembered from the last successful start; empty means "let ssh offer the agent's keys".
+phone_tunnel_resolve_identity()
+{
+    local identity="$1" like="$2" remembered="$3" ssh_bin
+    if [[ -z "$identity" && -n "$like" ]]; then
+        ssh_bin="$(command -v ssh)"
+        identity="$(init_files_ssh_key_for_host "$ssh_bin" "$like" || true)"
+        [[ -n "$identity" ]] || init_files_die "ssh config for '${like}' names no existing IdentityFile"
+    fi
+    [[ -n "$identity" ]] || identity="$remembered"
+    printf '%s\n' "$identity"
+}
+
+# Fail early, with the exact fix, rather than letting BatchMode ssh report a bare auth failure.
+phone_tunnel_check_identity()
+{
+    local key="$1" print_only="$2" fp
+
+    init_files_ssh_key_usable "$key" \
+        || init_files_die "identity not usable (missing, not absolute, or readable by group/other): ${key}"
+    if (( print_only == 1 )); then
+        return 0
+    fi
+    command -v ssh-add > /dev/null 2>&1 || init_files_die "ssh-add not found on PATH"
+    fp="$(ssh-keygen -lf "${key}.pub" 2> /dev/null | awk '{ print $2; exit }' || true)"
+    if [[ -z "$fp" ]]; then
+        init_files_warn "no ${key}.pub, so the agent cannot be checked in advance"
+        return 0
+    fi
+    if ! ssh-add -l 2> /dev/null | grep -qF "$fp"; then
+        init_files_die 2 "that key is not loaded in ssh-agent. Load it (it asks for its passphrase), then retry: ssh-add ${key}"
+    fi
+}
+
+phone_tunnel_main()
+{
+    local action=start user="" host="" port="" socket="" identity="" like=""
+    local persist="$phone_tunnel_default_persist" print_only=0 positional=0 target
+    local remembered_host remembered_user remembered_identity remembered_socket
+
+    phone_tunnel_assume_yes=0
+    while (( $# > 0 )); do
+        case "$1" in
+            -h | --help) phone_tunnel_usage; return 0 ;;
+            -u | --user) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; user="$2"; shift 2 ;;
+            -P | --port) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; port="$2"; shift 2 ;;
+            -S | --socket) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; socket="$2"; shift 2 ;;
+            -i | --identity) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; identity="$2"; shift 2 ;;
+            --like) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; like="$2"; shift 2 ;;
+            -t | --persist) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; persist="$2"; shift 2 ;;
+            -y | --yes) phone_tunnel_assume_yes=1; shift ;;
+            -n | --print) print_only=1; shift ;;
+            -*) init_files_die "unknown option: $1 (see --help)" ;;
+            start | stop | status | scan)
+                if (( positional == 0 )); then action="$1"; positional=1; else host="$1"; fi
+                shift
+                ;;
+            *) host="$1"; shift ;;
+        esac
+    done
+
+    remembered_user="$(phone_tunnel_state_get user)"
+    remembered_host="$(phone_tunnel_state_get host)"
+    remembered_identity="$(phone_tunnel_state_get identity)"
+    remembered_socket="$(phone_tunnel_state_get socket)"
+    if [[ -z "$socket" ]]; then
+        socket="${remembered_socket:-$phone_tunnel_default_socket}"
+    fi
+    [[ -n "$port" ]] || port="$(phone_tunnel_state_get port)"
+    [[ -n "$port" ]] || port="$phone_tunnel_default_port"
+    phone_tunnel_valid_port "$port" || init_files_die "invalid port: ${port}"
+    phone_tunnel_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
+    [[ -z "$host" ]] || phone_tunnel_valid_host "$host" || init_files_die "invalid host: ${host}"
+    [[ -z "$user" ]] || phone_tunnel_valid_user "$user" || init_files_die "invalid user: ${user}"
+    [[ "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"
+    [[ -z "$like" ]] || phone_tunnel_valid_host "$like" || init_files_die "invalid --like host: ${like}"
+    command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
+
+    trap phone_tunnel_cleanup EXIT
+
+    case "$action" in
+        scan)
+            command -v nc > /dev/null 2>&1 || init_files_die "nc not found on PATH"
+            phone_tunnel_scan "$port"
+            return 0
+            ;;
+        status)
+            if phone_tunnel_master_up "$socket" "${remembered_user:+${remembered_user}@}${remembered_host:-phone}" "$port"; then
+                printf 'phone tunnel up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
+                return 0
+            fi
+            printf 'phone tunnel down\n'
+            return 1
+            ;;
+        stop)
+            if phone_tunnel_master_up "$socket" phone "$port"; then
+                ssh -S "$socket" -O exit -p "$port" phone > /dev/null 2>&1 || true
+                printf 'phone tunnel closed\n'
+            else
+                printf 'phone tunnel was not running\n'
+            fi
+            return 0
+            ;;
+    esac
+
+    # start (--print still shows the command when a master is already up)
+    if (( print_only == 0 )) && phone_tunnel_master_up "$socket" phone "$port"; then
+        printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
+        return 0
+    fi
+
+    if [[ -z "$host" ]]; then
+        command -v nc > /dev/null 2>&1 || init_files_die "nc not found on PATH (or pass HOST)"
+        host="$(phone_tunnel_pick_host "$port" "$remembered_host")"
+    fi
+    if [[ -z "$user" ]]; then
+        user="$remembered_user"
+    fi
+    if [[ -z "$user" ]]; then
+        [[ -t 0 ]] || init_files_die 2 "Termux user unknown; pass --user (run \`whoami\` in Termux)"
+        read -r -p "Termux user (run 'whoami' in Termux, e.g. u0_a123): " user
+        phone_tunnel_valid_user "$user" || init_files_die "invalid user: ${user}"
+    fi
+    target="${user}@${host}"
+
+    identity="$(phone_tunnel_resolve_identity "$identity" "$like" "$remembered_identity")" || exit 1
+    if [[ -n "$identity" ]]; then
+        phone_tunnel_check_identity "$identity" "$print_only"
+    fi
+
+    # Key only: BatchMode never prompts (so this also works for an agent with no terminal), and
+    # the phone's sshd refuses passwords anyway.
+    local -a cmd=(ssh -M -S "$socket" -o "ControlPersist=${persist}" -o StrictHostKeyChecking=accept-new
+        -o BatchMode=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no
+        -o KbdInteractiveAuthentication=no)
+    if [[ -n "$identity" ]]; then
+        cmd+=(-o IdentitiesOnly=yes -i "$identity")
+    fi
+    cmd+=(-fN -p "$port" "$target")
+    if (( print_only == 1 )); then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    # A leftover socket from a dead master blocks a new one.
+    if [[ -S "$socket" ]]; then
+        rm -f "$socket"
+    fi
+    "${cmd[@]}" || init_files_die "ssh to ${target} failed"
+    phone_tunnel_master_up "$socket" "$target" "$port" \
+        || init_files_die "master connection did not come up (socket ${socket})"
+    phone_tunnel_state_save "$user" "$host" "$port" "$identity" "$socket"
+    printf 'phone tunnel up (%s) to %s%s.\n  Use it:   ssh_phone_via_tunnel [COMMAND...]\n  Close it: phone_tunnel stop\n' \
+        "$persist" "$target" "${identity:+ with key ${identity}}"
+}
+
+phone_tunnel_main "$@"

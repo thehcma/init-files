@@ -510,6 +510,37 @@ gated on `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`):
 Bootstrap by hand first: `pkg install git curl`. Then follow the normal install; `pkg install fzf bat lsd ripgrep`
 is what provision offers for the optional tools.
 
+### Phone tunnel (`phone_tunnel`, `ssh_phone_via_tunnel`)
+
+The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
+opens one SSH master connection with your key (`ControlMaster` + `ControlPersist`, default 8h), and
+`ssh_phone_via_tunnel` rides it — so you, or an agent, get shells and commands with no further
+authentication. Both are scripts in the clone with bashrc wrappers of the same name.
+
+```bash
+phone_tunnel --like other-host       # key = whatever your ssh config gives host "other-host"; remembered afterwards
+phone_tunnel -i ~/.ssh/some_key   # or name the key directly
+phone_tunnel status | stop
+phone_tunnel scan                 # list hosts answering SSH on the Termux port (IP, MAC, host-key fingerprint)
+ssh_phone_via_tunnel              # interactive shell on the phone over the tunnel
+ssh_phone_via_tunnel uname -a     # or one command (exit status passes through; -t forces a tty)
+```
+
+The key must already be in `ssh-agent` (`ssh-add KEY`): the tool never asks for a passphrase and always runs
+`BatchMode`, so it also works for an agent with no terminal. If it is missing you get the exact `ssh-add` command.
+Key paths are never hardcoded in the repo; `--like HOST` / `--identity` choose it and it is remembered.
+`ssh_phone_via_tunnel` **fails closed**: with the tunnel down it exits 3 and says so — it never quietly opens a
+fresh direct connection. Authorize the key on the phone by appending its *public* half to Termux's
+`~/.ssh/authorized_keys`; the private key never leaves this machine.
+
+Discovery: the last working host is offered first; otherwise the /24 around this machine is probed for port
+8022 (Termux `sshd`), each hit must send an `SSH-` banner, and its MAC is read from the ARP table
+(some interfaces report a placeholder MAC, so the sshd host-key fingerprint, and whether it is already in
+`known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match.
+The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered in `~/.config/init-files/phone-tunnel`.
+The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done.
+On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
+
 ---
 
 ## Platform notes
