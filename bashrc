@@ -38,6 +38,14 @@ _init_files_raw_host_label()
             fi
         fi
     fi
+    if [[ "${OSTYPE:-}" == linux-android* ]]; then
+        # Termux: every device's hostname is "localhost", so key per-host state on the model.
+        name="$(getprop ro.product.model 2>/dev/null || true)"
+        if [[ -n "$name" ]]; then
+            printf 'termux-%s\n' "$name"
+            return 0
+        fi
+    fi
     hostname -s 2>/dev/null || hostname 2>/dev/null || echo host
 }
 
@@ -243,6 +251,17 @@ function _cdb()
 function _cdh()
 {
     _init_cd_work_complete "${HOME}" --recursive "$_init_cd_home_excludes"
+}
+
+# The apt front end for hints and upgrades: "sudo apt" on Linux, "pkg" on Termux (same apt
+# arguments, but runs as the app user with no sudo, and picks the Termux mirror).
+function _init_apt_cmd()
+{
+    if _init_is_termux; then
+        printf 'pkg'
+    else
+        printf 'sudo apt'
+    fi
 }
 
 # Dirs that cda/cdb last prepended to PATH (colon-separated); cleared/replaced
@@ -590,6 +609,13 @@ function _init_is_rocky_8_1()
     id="${ID:-}"
     version_id="${VERSION_ID:-}"
     [[ "$id" == "rocky" && "$version_id" == "8.1" ]]
+}
+
+# Termux (Android app): bash reports OSTYPE=linux-android. It is dpkg/apt-based but has no root,
+# no usable sudo, no /etc/os-release and a bionic libc (glibc release binaries do not run).
+function _init_is_termux()
+{
+    [[ "${OSTYPE:-}" == linux-android* ]]
 }
 
 # Push ssh/et/mosh vs "local" into iTerm user.hostlabel (pane status bar, right).
@@ -1217,6 +1243,12 @@ function _init_ensure_user_node_toolchain()
     if npm_cmd="$(_init_user_npm_command 2>/dev/null)"; then
         printf '%s' "$npm_cmd"
         return 0
+    fi
+
+    if _init_is_termux; then
+        # nvm/fnm download glibc Node builds, which do not run on Android's bionic libc.
+        printf 'Termux: install Node with: pkg install nodejs   # then: hash -r\n' >&2
+        return 1
     fi
 
     helper="$(_init_node_toolchain_helper 2>/dev/null || true)"
@@ -3542,7 +3574,7 @@ function bash_completion_install_hint()
         return 0
     fi
     if command -v apt-get > /dev/null 2>&1 || command -v apt > /dev/null 2>&1; then
-        printf 'sudo apt install bash-completion'
+        printf '%s install bash-completion' "$(_init_apt_cmd)"
         return 0
     fi
     if command -v dnf > /dev/null 2>&1; then
@@ -4158,6 +4190,7 @@ function _init_linux_sudo_or_handoff()
     local follow_up="${2:-update_git}"
 
     _init_is_darwin && return 0
+    _init_is_termux && return 0
     [[ -n "$upgrade_command" ]] || return 1
 
     _init_can_sudo_nopasswd && return 0
@@ -4174,6 +4207,7 @@ function _init_linux_sudo_or_handoff()
 function _init_linux_can_sudo_upgrade()
 {
     _init_is_darwin && return 0
+    _init_is_termux && return 0
     _init_can_sudo_nopasswd && return 0
     _init_user_in_sudo_group && return 0
     return 1
@@ -4778,7 +4812,11 @@ function fif()
         if type _init_is_modern_macos > /dev/null 2>&1 && _init_is_modern_macos; then
             printf '  install: brew install ripgrep && ./provision_init_files\n' >&2
         elif ! _init_is_darwin; then
-            printf '  install: sudo apt install ripgrep   # or: sudo dnf install ripgrep\n' >&2
+            if _init_is_termux; then
+                printf '  install: pkg install ripgrep\n' >&2
+            else
+                printf '  install: sudo apt install ripgrep   # or: sudo dnf install ripgrep\n' >&2
+            fi
             printf '           then: ./provision_init_files\n' >&2
         fi
         return 1
@@ -5090,7 +5128,7 @@ function git_package_manager_command()
             printf 'sudo yum update %s' "$package_name"
             ;;
         apt)
-            printf 'sudo apt update && sudo apt install --only-upgrade %s' "$package_name"
+            printf '%s update && %s install --only-upgrade %s' "$(_init_apt_cmd)" "$(_init_apt_cmd)" "$package_name"
             ;;
         *)
             return 1
@@ -6559,6 +6597,14 @@ function _init_offer_install_starship()
 {
     local brew_bin
 
+    # Termux cannot run the glibc upstream binary: go straight to pkg (no installer download).
+    if _init_is_termux; then
+        printf 'prompt_fancy: installing starship with pkg…\n' >&2
+        pkg update && pkg install -y starship || return 1
+        hash -r 2>/dev/null || true
+        return 0
+    fi
+
     printf 'prompt_fancy: installing starship to ~/.local/bin (upstream install.sh)…\n' >&2
     if install_starship; then
         return 0
@@ -6835,6 +6881,13 @@ function parse_git_branch()
     "$init_tool_git" branch --no-color 2> /dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/\1/'
 }
 
+# Key-only SSH master connection to a Termux phone, found by LAN scan (see phone_tunnel).
+# shellcheck disable=SC2120  # arguments come from the interactive prompt
+function phone_tunnel()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/phone_tunnel" "$@"
+}
+
 function pip_bootstrap_instructions()
 {
     local py
@@ -6861,6 +6914,18 @@ On this macOS tier, install pip for the system/Xcode python3 (no Homebrew), then
 
   "$py" -m ensurepip --upgrade
   # if ensurepip is missing, use get-pip.py from https://bootstrap.pypa.io/get-pip.py
+  update_pipx
+  pipx install uv
+EOF
+        return 0
+    fi
+
+    if _init_is_termux; then
+        cat >&2 <<EOF
+On Termux, install Python with pip (no sudo), then retry:
+
+  pkg install -y python python-pip
+  hash -r
   update_pipx
   pipx install uv
 EOF
@@ -7634,7 +7699,7 @@ EOF
         elif ! _init_is_darwin && command -v apt-get > /dev/null 2>&1 \
             && apt-cache show starship > /dev/null 2>&1
         then
-            printf '  needed: sudo apt install starship\n' >&2
+            printf '  needed: %s install starship\n' "$(_init_apt_cmd)" >&2
         elif ! _init_is_darwin && command -v dnf > /dev/null 2>&1 \
             && dnf info starship > /dev/null 2>&1
         then
@@ -9822,6 +9887,8 @@ EOF
         else
             printf 'refresh_vimrc: note: glyphs need Meslo Nerd Font in ~/Library/Fonts (no brew on this macOS tier)\n'
         fi
+    elif _init_is_termux; then
+        printf 'refresh_vimrc: note: glyphs need a Nerd Font — run iterm2/install_meslo_nerd_font (Meslo → ~/.termux/font.ttf)\n'
     else
         printf 'refresh_vimrc: note: glyphs need Meslo Nerd Font under ~/.local/share/fonts\n'
     fi
@@ -10404,6 +10471,13 @@ function set_agent_iterm_badge()
         b64="$(printf '' | base64 | tr -d '\n')"
         printf '\033]1337;SetBadgeFormat=%s\007' "$b64" >"$ttydev" 2>/dev/null || true
     fi
+}
+
+# Run a command / open a shell on the Termux phone over the tunnel phone_tunnel opened; fails
+# closed when the tunnel is down (see ssh_phone_via_tunnel).
+function ssh_phone_via_tunnel()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_phone_via_tunnel" "$@"
 }
 
 
@@ -11140,10 +11214,14 @@ function update_bash()
             sudo yum update -y "$package_name" || return
             ;;
         apt)
-            _init_linux_sudo_or_handoff \
-                "sudo apt-get update && sudo apt-get install -y --only-upgrade $package_name" \
-                update_bash || return 1
-            sudo apt-get update && sudo apt-get install -y --only-upgrade "$package_name" || return
+            if _init_is_termux; then
+                pkg update && pkg install -y --only-upgrade "$package_name" || return
+            else
+                _init_linux_sudo_or_handoff \
+                    "sudo apt-get update && sudo apt-get install -y --only-upgrade $package_name" \
+                    update_bash || return 1
+                sudo apt-get update && sudo apt-get install -y --only-upgrade "$package_name" || return
+            fi
             ;;
         *)
             printf 'No package-manager upgrade path for bash on this host (manual / upstream-only)\n' >&2
@@ -11699,7 +11777,11 @@ function update_uv()
             "$init_tool_python3" -m pip install --upgrade "$package_name"
             ;;
         apt)
-            sudo apt update && sudo apt install --only-upgrade "$package_name"
+            if _init_is_termux; then
+                pkg update && pkg install --only-upgrade "$package_name"
+            else
+                sudo apt update && sudo apt install --only-upgrade "$package_name"
+            fi
             ;;
         dnf)
             sudo dnf upgrade "$package_name"
@@ -11742,7 +11824,7 @@ function uv_update_command()
             printf "\"\$init_tool_python3\" -m pip install --upgrade %s" "$package_name"
             ;;
         apt)
-            printf 'sudo apt update && sudo apt install --only-upgrade %s' "$package_name"
+            printf '%s update && %s install --only-upgrade %s' "$(_init_apt_cmd)" "$(_init_apt_cmd)" "$package_name"
             ;;
         dnf)
             printf 'sudo dnf upgrade %s' "$package_name"
@@ -12074,6 +12156,9 @@ function start_agent
     fi
 
     [[ -n "${ssh_env:-}" ]] || ssh_env="$HOME/.ssh/environment"
+    # OpenSSH >= 9.x binds the agent socket under ~/.ssh/agent/ and does not create it, so a fresh
+    # host (new account, Termux) otherwise fails every shell with "Couldn't prepare agent socket".
+    (umask 077 && mkdir -p "$HOME/.ssh/agent") 2>/dev/null || true
     "$agent_cmd" | sed 's/^echo/#echo/' > "${ssh_env}"
     chmod 600 "${ssh_env}"
     # shellcheck disable=SC1090

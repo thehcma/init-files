@@ -42,6 +42,9 @@ Tracked content is shared. Host-specific absolute tool paths are **generated on 
 | `bootstrap_host` | Standalone new-host helper (pre-clone SSH/HTTPS → clone → `provision_init_files`). scp-able alone. |
 | `install_node_toolchain` | User-local nvm + Node LTS + corepack (no sudo; preferred over Homebrew npm). |
 | `arm64_chroot` | Linux-only: login shell / `claude` / one-off command inside an arm64 chroot on a 64-bit-kernel, 32-bit-userland host (private mount+UTS namespaces, hostname `<host>-arm64`, read-only `/host` view); bashrc wrappers `arm64_shell` / `arm64_claude`; test `tests/arm64-chroot.test` runs `--print` only (no sudo). See README "64-bit chroot on a 32-bit host". |
+| `phone_tunnel` | Public-key-only SSH master connection to a Termux phone (the phone's sshd refuses passwords): key via `--identity` / `--like HOST` (never hardcoded — the repo is public), must already be in ssh-agent (never prompts; `BatchMode`); LAN scan for sshd on 8022 with IP/MAC/host-key confirmation; remembered host/user/key/socket; `start`/`stop`/`status`/`scan`; bashrc wrapper `phone_tunnel`. |
+| `ssh_phone_via_tunnel` | Counterpart: runs a command / opens a shell over the master `phone_tunnel` opened; fails closed (exit 3) when the tunnel is down, never falls back to a direct connection; bashrc wrapper of the same name. Tests: `tests/phone-tunnel.test` (stubs + loopback listener) covers both, `tests/termux.test` the Termux gates. See README "Termux (Android phone)". |
+| `lib/phone_tunnel` | State file / validators / master check shared by `phone_tunnel` and `ssh_phone_via_tunnel`. |
 | `README.md` | Install / refresh process for humans. |
 | `docs/shell-ux.md` | Interactive shell UX: history, completion, shopt, fzf, bash version. |
 | `iterm2/` | Curated iTerm2 prefs (font/colors/keys/mouse); macOS-only export/install — see [iterm2/README.md](iterm2/README.md). Applied by default on Darwin provision / `refresh_init_files` (`--no-iterm` to skip). |
@@ -249,9 +252,18 @@ Treat macOS and Linux as separate runtimes. Never let one platform’s install p
 - Distro package currency ≠ upstream: if apt/dnf/yum already current, report **manual / upstream-only** — do **not** suggest a no-op `update_git`.
 - Prefer nvm/fnm (or `~/.local`) for Node/npm; same nvm-first policy as macOS.
 
+### Termux (Android)
+
+- Gate: `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`) = `OSTYPE == linux-android*`. Check it **before** generic Linux logic: `uname -s` says `Linux` there, but there is no root/`sudo`, no `/etc/os-release`, and a bionic libc.
+- Package manager: `pkg` (apt-based; same dpkg/`apt-cache` probes work, so the `apt` update strategy is reused) — never `sudo`, never an "ask an admin" handoff. Use `_init_apt_cmd` for hint text.
+- glibc release binaries (`lib/release_install`, vendor installers) and nvm/fnm Node do not run: Termux uses `pkg install` (still no-admin, so [local-install-preference](.cursor/rules/local-install-preference.mdc) holds) and `pkg install nodejs`.
+- The per-host scope key is `termux-<getprop ro.product.model>` (hostname is always `localhost`) — it is derived in **three** copies (`bashrc`, `provision_init_files`, `bootstrap_host`, which must stay standalone); `tests/termux.test` asserts they agree, so change all three together.
+- Fonts: Termux draws with the single file `~/.termux/font.ttf`; `iterm2/install_meslo_nerd_font` installs the Meslo Mono Regular face there and marks it (`font.ttf.init-files`) so provision never mistakes a user-chosen font for ours.
+- mosh: `cmsh` adds `--no-init` on Termux the same as elsewhere (keeps scrolling working); do not special-case it.
+
 ### Gates to use in code
 
-- `_init_is_darwin`, `_init_is_modern_macos`, `_init_is_rocky_8_1`
+- `_init_is_darwin`, `_init_is_modern_macos`, `_init_is_rocky_8_1`, `_init_is_termux`
 - Or explicit `OSTYPE` / `/etc/os-release` checks
 
 Never “detect brew and assume modern macOS” or “detect apt and assume all Linux is the same.”

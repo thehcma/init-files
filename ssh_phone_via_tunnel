@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# ssh_phone_via_tunnel — run a command, or open an interactive shell, on the Termux phone through
+# the SSH master that phone_tunnel opened. No authentication happens here: the master already
+# did it, so this works with no key prompt, no passphrase and no terminal.
+#
+# It fails closed. If the tunnel is not up it says so and stops; it never quietly falls back to a
+# fresh direct connection (the auth options below make such a fallback fail anyway).
+# See README.md ("Phone tunnel (Termux)").
+set -euo pipefail
+
+ssh_phone_via_tunnel_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly ssh_phone_via_tunnel_script_dir
+# shellcheck disable=SC1091
+. "${ssh_phone_via_tunnel_script_dir}/lib/error"
+# shellcheck disable=SC1091
+. "${ssh_phone_via_tunnel_script_dir}/lib/phone_tunnel"
+
+ssh_phone_via_tunnel_usage()
+{
+    cat <<'USAGE'
+Usage: ssh_phone_via_tunnel [options] [--] [COMMAND [ARGS...]]
+
+Run COMMAND on the phone over the tunnel phone_tunnel opened (an interactive shell when no
+COMMAND is given). Arguments are passed to ssh as-is, so ssh joins them with spaces and the
+remote shell does the quoting, exactly like `ssh host cmd`.
+
+Options:
+  -S, --socket PATH   control socket (default: the one phone_tunnel remembered)
+  -t, --tty           force a pseudo-terminal (for a COMMAND that needs one)
+  -h, --help          this help
+
+Exit status is the command's. 3 means the tunnel is down: start it with `phone_tunnel`.
+USAGE
+}
+
+ssh_phone_via_tunnel_main()
+{
+    local socket="" force_tty=0 user host port
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h | --help) ssh_phone_via_tunnel_usage; return 0 ;;
+            -S | --socket) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; socket="$2"; shift 2 ;;
+            -t | --tty) force_tty=1; shift ;;
+            --) shift; break ;;
+            -*) init_files_die "unknown option: $1 (see --help; put COMMAND after -- if it starts with -)" ;;
+            *) break ;;
+        esac
+    done
+
+    user="$(phone_tunnel_state_get user)"
+    host="$(phone_tunnel_state_get host)"
+    port="$(phone_tunnel_state_get port)"
+    [[ -n "$port" ]] || port="$phone_tunnel_default_port"
+    if [[ -z "$user" || -z "$host" ]]; then
+        init_files_die 3 "no phone remembered yet — run phone_tunnel first"
+    fi
+    if [[ -z "$socket" ]]; then
+        socket="$(phone_tunnel_state_get socket)"
+        [[ -n "$socket" ]] || socket="$phone_tunnel_default_socket"
+    fi
+
+    phone_tunnel_valid_user "$user" || init_files_die "remembered user is invalid: ${user}"
+    phone_tunnel_valid_host "$host" || init_files_die "remembered host is invalid: ${host}"
+    phone_tunnel_valid_port "$port" || init_files_die "remembered port is invalid: ${port}"
+    [[ "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"
+    command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
+
+    if ! phone_tunnel_master_up "$socket" "${user}@${host}" "$port"; then
+        init_files_die 3 "the phone tunnel is down (socket ${socket}) — start it with: phone_tunnel"
+    fi
+
+    # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
+    # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
+    # master vanished between the check and here, the transport fails at once (no TCP connect, no
+    # hang) instead of silently opening a direct connection. `--` keeps COMMAND from being
+    # reparsed as ssh options.
+    local -a cmd=(ssh -S "$socket" -o ControlMaster=no -o BatchMode=yes
+        -o PreferredAuthentications=none -o PasswordAuthentication=no
+        -o ProxyCommand=false -p "$port")
+    if (( force_tty == 1 )); then
+        cmd+=(-t)
+    fi
+    local rc=0
+    "${cmd[@]}" -- "${user}@${host}" "$@" || rc=$?
+    # 255 is ssh's own failure. If the master is gone now, the tunnel was lost between the check
+    # and the attach: report it as "tunnel down" (3), not as the command's own status.
+    if (( rc == 255 )) && ! phone_tunnel_master_up "$socket" "${user}@${host}" "$port"; then
+        init_files_die 3 "the phone tunnel went down (socket ${socket}) — start it with: phone_tunnel"
+    fi
+    return "$rc"
+}
+
+ssh_phone_via_tunnel_main "$@"
