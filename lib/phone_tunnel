@@ -69,3 +69,17 @@ phone_tunnel_master_up()
     local socket="$1" target="${2:-phone}" port="$3"
     ssh -S "$socket" -O check -p "$port" "$target" > /dev/null 2>&1
 }
+
+# The master behind a socket serves exactly one user@host. Record it next to the socket (state is
+# per machine, not per socket, so it cannot say which phone a given socket reaches).
+phone_tunnel_target_get()
+{
+    local line=""
+    if [[ -r "${1}.target" ]]; then IFS= read -r line < "${1}.target" || true; fi
+    printf '%s\n' "$line"
+}
+
+phone_tunnel_target_save()
+{
+    printf '%s\n' "$2" > "${1}.target"
+}

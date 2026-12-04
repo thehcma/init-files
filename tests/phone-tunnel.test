@@ -52,6 +52,7 @@ if [[ "\$args" == *" -G "* ]]; then printf 'identityfile %s\\n' "${key}"; exit 0
 if [[ "\$args" == *" -O check "* ]]; then [[ -f "${work}/master" ]]; exit; fi
 if [[ "\$args" == *" -O exit "* ]]; then rm -f "${work}/master"; exit 0; fi
 if [[ "\$args" == *" -M "* ]]; then : > "${work}/master"; fi
+if [[ -f "${work}/vanish" ]]; then rm -f "${work}/master" "${work}/vanish"; exit 255; fi
 exit 0
 EOF
 # This host's LAN address is 127.0.0.2 on every platform branch phone_tunnel takes.
@@ -158,6 +159,15 @@ run_tool -u u0_other 127.0.0.1 start; out="$run_out"
 assert_exit_nonzero 'a different explicit target is not silently reused' "$last_status"
 assert_contains 'the mismatch says to stop first' "$out" 'phone_tunnel stop'
 
+# State is per machine, not per socket: pretend the machine's last phone is another one while
+# this socket's master was opened for u0_a5@127.0.0.1.
+printf 'user=u0_a5\nhost=127.0.0.2\n' > "$state"
+run_tool -u u0_a5 127.0.0.2 start; out="$run_out"
+assert_exit_nonzero 'the socket target, not the machine state, decides reuse' "$last_status"
+assert_contains 'the refusal names the phone the socket really reaches' "$out" 'u0_a5@127.0.0.1'
+run_tool -u u0_a5 127.0.0.1 start; out="$run_out"
+assert_contains 'the matching target still reuses the master' "$out" 'already up'
+
 run_tool stop; out="$run_out"
 assert_exit_0 'stop succeeds' "$last_status"
 assert_contains 'stop says closed' "$out" 'closed'
@@ -249,6 +259,12 @@ assert_contains 'it targets the remembered user@host and passes the command' "$l
 assert_not_contains 'it did not force a tty' "$log" ' -t '
 
 : > "${work}/ssh.log"
+# The master vanishes between the check and ssh attaching: ssh fails with 255 -> exit 3.
+: > "${work}/master"; : > "${work}/vanish"
+run_via echo hi; out="$run_out"
+assert_eq 'a tunnel lost mid-call exits 3' "$last_status" '3'
+assert_contains 'it says the tunnel went down' "$out" 'went down'
+: > "${work}/master"
 run_via -t top
 assert_contains '-t forces a tty' "$(cat "${work}/ssh.log")" ' -t '
 
@@ -292,7 +308,16 @@ EOF
     assert_contains 'scan finds the SSH listener' "$out" "127.0.0.1"
     assert_contains 'scan reports the MAC read from ARP' "$out" 'aa:bb:cc:dd:ee:ff'
 
-    assert_eq 'automatic scans leave no temp directory behind' "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tmp.*' -newer "${work}/port" -type d 2> /dev/null | wc -l | tr -d ' ')" '0'
+    # Automatic discovery (no HOST, nothing remembered) runs the scan in a process substitution.
+    rm -f "$state"
+    mkdir -p "${work}/scantmp"
+    set +e
+    run_out="$(env TMPDIR="${work}/scantmp" PATH="${stubs}:${PATH}" HOME="$home" "$tool" -P "$port" -u u0_a1 -n -y start 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+    assert_exit_0 'automatic discovery finds the single host' "$last_status"
+    assert_contains 'discovery picked the loopback listener' "$run_out" 'u0_a1@127.0.0.1'
+    assert_eq 'automatic discovery leaves no temp directory behind' "$(find "${work}/scantmp" -mindepth 1 | wc -l | tr -d ' ')" '0'
 
     # Remembered host: offered and, with --yes, used — no scan needed.
     mkdir -p "${home}/.config/init-files"

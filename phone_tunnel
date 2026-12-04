@@ -170,6 +170,10 @@ phone_tunnel_scan()
         || init_files_die "cannot determine this machine's LAN address (no default route?)"
     prefix="${local_ip%.*}"
     scan_dir="$(mktemp -d)"
+    # Automatic discovery runs this in a process substitution: the parent's trap and variables do
+    # not exist there, so own the cleanup here (also on an early exit), not only at the end.
+    phone_tunnel_tmp="$scan_dir"
+    trap phone_tunnel_cleanup EXIT
     printf 'Scanning %s.0/24 for SSH on port %s...\n' "$prefix" "$port" >&2
 
     for i in $(seq 1 254); do
@@ -190,6 +194,13 @@ phone_tunnel_scan()
     # Cleaned here, not by the EXIT trap: automatic discovery runs this inside a process
     # substitution, whose variables never reach the parent.
     rm -rf "$scan_dir"
+}
+
+# Refuse to reuse the master on SOCKET (opened for UP_TARGET) for a different WANT_TARGET.
+phone_tunnel_reuse_ok()
+{
+    [[ "$2" == "$3" ]] && return 0
+    init_files_die 2 "a tunnel to ${2} is already up on ${1}, not the requested ${3}; run \`phone_tunnel stop\` first or pass another --socket"
 }
 
 # Default-yes confirmation on the terminal; -y answers it. Never confirms silently without -y.
@@ -290,7 +301,7 @@ phone_tunnel_main()
 {
     local action=start user="" host="" port="" socket="" identity="" like=""
     local persist="$phone_tunnel_default_persist" print_only=0 positional=0 target
-    local remembered_host remembered_user remembered_identity remembered_socket
+    local remembered_host remembered_user remembered_identity remembered_socket up_target want_target
 
     phone_tunnel_assume_yes=0
     while (( $# > 0 )); do
@@ -349,6 +360,7 @@ phone_tunnel_main()
         stop)
             if phone_tunnel_master_up "$socket" phone "$port"; then
                 ssh -S "$socket" -O exit -p "$port" phone > /dev/null 2>&1 || true
+                rm -f "${socket}.target"
                 printf 'phone tunnel closed\n'
             else
                 printf 'phone tunnel was not running\n'
@@ -359,8 +371,11 @@ phone_tunnel_main()
 
     # start (--print still shows the command when a master is already up)
     if (( print_only == 0 )) && phone_tunnel_master_up "$socket" phone "$port"; then
-        if { [[ -n "$host" && "$host" != "$remembered_host" ]] || [[ -n "$user" && "$user" != "$remembered_user" ]]; }; then
-            init_files_die 2 "a tunnel to ${remembered_user}@${remembered_host} is already up on ${socket}, not the requested ${user:-$remembered_user}@${host:-$remembered_host}; run \`phone_tunnel stop\` first or pass another --socket"
+        up_target="$(phone_tunnel_target_get "$socket")"
+        [[ -n "$up_target" ]] || up_target="${remembered_user}@${remembered_host}"
+        if [[ -n "$host" || -n "$user" ]]; then
+            want_target="${user:-${up_target%%@*}}@${host:-${up_target#*@}}"
+            phone_tunnel_reuse_ok "$socket" "$up_target" "$want_target"
         fi
         printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
         return 0
@@ -407,6 +422,8 @@ phone_tunnel_main()
     fi
     phone_tunnel_lock="${socket}.lock"
     if phone_tunnel_master_up "$socket" "$target" "$port"; then
+        up_target="$(phone_tunnel_target_get "$socket")"
+        if [[ -n "$up_target" ]]; then phone_tunnel_reuse_ok "$socket" "$up_target" "$target"; fi
         printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
         return 0
     fi
@@ -417,6 +434,7 @@ phone_tunnel_main()
     "${cmd[@]}" || init_files_die "ssh to ${target} failed"
     phone_tunnel_master_up "$socket" "$target" "$port" \
         || init_files_die "master connection did not come up (socket ${socket})"
+    phone_tunnel_target_save "$socket" "$target"
     phone_tunnel_state_save "$user" "$host" "$port" "$identity" "$socket"
     printf 'phone tunnel up (%s) to %s%s.\n  Use it:   ssh_phone_via_tunnel [COMMAND...]\n  Close it: phone_tunnel stop\n' \
         "$persist" "$target" "${identity:+ with key ${identity}}"
