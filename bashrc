@@ -2020,6 +2020,10 @@ function cache_ssh
             echo "ERROR: cache_ssh: no usable SSH key found" >&2
             echo "  Set SSH_CACHE_KEY, pass a keyfile, or add IdentityFile entries in the" >&2
             echo "  private config overlay (.ssh/config.github). Prefer: gh auth / HTTPS." >&2
+            if _init_is_termux; then
+                echo "  On Termux the overlay is not cloned: seed its .ssh/ and the shared key from the" >&2
+                echo "  workstation (README: \"Reaching your LAN machines from the phone\")." >&2
+            fi
             return 1
         fi
     fi

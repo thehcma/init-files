@@ -193,6 +193,8 @@ assert_contains 'provision: Termux records the Meslo font (not only macOS)' "$pt
 assert_contains 'bashrc: Node on Termux is pkg nodejs, not nvm' "$btext" 'pkg install nodejs'
 # shellcheck disable=SC2016 # matching literal source text, not expanding
 assert_contains 'bashrc: start_agent creates ~/.ssh/agent first' "$btext" 'mkdir -p "$HOME/.ssh/agent"'
+assert_contains 'bashrc: cache_ssh tells a Termux user how to seed the overlay' "$btext" 'On Termux the overlay is not cloned'
+assert_contains 'README documents seeding the overlay .ssh/ for LAN hops' "$(<"${root}/README.md")" 'Reaching your LAN machines from the phone'
 assert_contains 'bashrc: update_bash on Termux uses pkg' "$btext" 'pkg update && pkg install -y --only-upgrade'
 
 test_summary
