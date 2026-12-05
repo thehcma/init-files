@@ -554,13 +554,21 @@ Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/`
 # on the workstation, with the tunnel up (phone_tunnel). The overlay directory is
 # ${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config} on each host (see lib/config_paths):
 cfg="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"
-tar -C "$cfg" -cf - .ssh \
-  | ssh_phone_via_tunnel 'umask 077; d="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"; mkdir -p "$d" && tar -C "$d" -xf -'
-# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo):
-# (written to a fresh 0600 file and moved into place: `cat >` onto an existing 0644 file would keep 0644, and cache_ssh refuses that)
-ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
-# then, on the phone (normal flow): provision_init_files   # installs config.d/init-files-{hosts,github}.conf
+# The phone's directory, written out explicitly: a non-interactive remote command does not see variables the phone sets only in
+# its interactive profile. This default is right unless the phone overrides INIT_FILES_PRIVATE_CONFIG_DIR / XDG_DATA_HOME.
+phone_cfg='$HOME/.local/share/config'
+tar -C "$cfg" -cf - .ssh | ssh_phone_via_tunnel "umask 077; mkdir -p \"$phone_cfg\" && tar -C \"$phone_cfg\" -xf -"
+# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo). It is written to
+# a fresh 0600 file (`cat >` onto an existing 0644 file would keep 0644 and cache_ssh refuses that) and only moved into place if the
+# destination is absent or identical: a *different* key already there is never overwritten, so back it up or pick another name.
+ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && { [ ! -e ~/.ssh/KEYFILE ] || cmp -s "$t" ~/.ssh/KEYFILE || { rm -f "$t"; echo "~/.ssh/KEYFILE exists and differs; back it up first" >&2; exit 1; }; } && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
+# then, on the phone (normal flow; the script is not on its PATH, so use the full path):
+#   ~/.local/share/init-files/provision_init_files   # installs config.d/init-files-{hosts,github}.conf
 ```
+
+**Review `.ssh/authorized_keys.shared` before provisioning.** Provisioning also merges it into the phone's `~/.ssh/authorized_keys`, so every
+public key in it can then log in to the phone (the phone's `sshd` is key-only, but that is still new access). Check it with
+`ssh-keygen -lf "$cfg/.ssh/authorized_keys.shared"` first, and remove entries the phone should not accept.
 
 After that `cmsh HOST` finds the key (via `config.github` or the host's `IdentityFile`), prompts once for its passphrase
 (`cache_ssh`) and the same agent entry serves every host that shares the key.
