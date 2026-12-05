@@ -260,6 +260,7 @@ Treat macOS and Linux as separate runtimes. Never let one platform’s install p
 - The per-host scope key is `termux-<getprop ro.product.model>` (hostname is always `localhost`) — it is derived in **three** copies (`bashrc`, `provision_init_files`, `bootstrap_host`, which must stay standalone); `tests/termux.test` asserts they agree, so change all three together.
 - Fonts: Termux draws with the single file `~/.termux/font.ttf`; `iterm2/install_meslo_nerd_font` installs the Meslo Mono Regular face there and marks it (`font.ttf.init-files`) so provision never mistakes a user-chosen font for ours.
 - mosh: `cmsh` adds `--no-init` on Termux the same as elsewhere (keeps scrolling working); do not special-case it.
+- LAN hops from the phone: the phone does not clone the private overlay (no credentials there). Seed only its `.ssh/` (README "Reaching your LAN machines from the phone") and the shared private key by hand over `ssh_phone_via_tunnel`; never copy the rest of the overlay and never put key paths, hostnames or usernames in this public repo. Without the seed, `cmsh HOST` fails in `cache_ssh` with "no usable SSH key found".
 
 ### Gates to use in code
 

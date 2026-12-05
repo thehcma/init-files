@@ -538,9 +538,32 @@ Discovery: the last working host is offered first; otherwise the /24 around this
 8022 (Termux `sshd`), each hit must send an `SSH-` banner, and its MAC is read from the ARP table
 (some interfaces report a placeholder MAC, so the sshd host-key fingerprint, and whether it is already in
 `known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match.
-The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered in `~/.config/init-files/phone-tunnel`.
+The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered per machine in `~/.config/init-files/phone-tunnel.<host>`
+(the control socket defaults to `~/.ssh/cm-termux-<host>`, since a socket only works on the machine that made it and homes may be NFS-shared).
 The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done.
 On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
+
+### Reaching your LAN machines from the phone (`cmsh`, `ssh`, `mosh`)
+
+The phone has no access to the private overlay repo by default, so on its own `cmsh HOST` stops with
+`cache_ssh: no usable SSH key found` (the key list comes from overlay `config.github` and the host's own `ssh` config entry).
+Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay
+(notes, bookmarks, Claude guidelines) needs to leave the workstation:
+
+```bash
+# on the workstation, with the tunnel up (phone_tunnel):
+tar -C ~/.local/share/config -cf - .ssh \
+  | ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.local/share/config && tar -C ~/.local/share/config -xf -'
+# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo):
+ssh_phone_via_tunnel 'umask 077; cat > ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
+# then, on the phone (normal flow): provision_init_files   # installs config.d/init-files-{hosts,github}.conf
+```
+
+After that `cmsh HOST` finds the key (via `config.github` or the host's `IdentityFile`), prompts once for its passphrase
+(`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts that are **not** in the overlay's
+`config.hosts` (or need another login name) go in a local `~/.ssh/config.d/*.conf` on the phone with their `User`; the phone's
+`~/.ssh/config` keeps a `Host *` default `User` after the `Include` so per-host users still win (ssh uses the first value it finds).
+Accept each host key interactively the first time; do not pre-seed `known_hosts` blindly.
 
 ---
 
