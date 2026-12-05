@@ -557,7 +557,8 @@ cfg="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/confi
 tar -C "$cfg" -cf - .ssh \
   | ssh_phone_via_tunnel 'umask 077; d="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"; mkdir -p "$d" && tar -C "$d" -xf -'
 # put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo):
-ssh_phone_via_tunnel 'umask 077; cat > ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
+# (written to a fresh 0600 file and moved into place: `cat >` onto an existing 0644 file would keep 0644, and cache_ssh refuses that)
+ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
 # then, on the phone (normal flow): provision_init_files   # installs config.d/init-files-{hosts,github}.conf
 ```
 
@@ -567,9 +568,12 @@ After that `cmsh HOST` finds the key (via `config.github` or the host's `Identit
 ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
 
 - A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf` with its `User`.
-- A host the overlay already defines, where this phone needs a different `User` or key, must be overridden in a file that sorts
-  **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example `00-phone.conf`); a later file such as
-  `local.conf` is read after them and its values are ignored.
+- A host the overlay already defines, where this phone needs a different `User` (or another first-wins option), must be
+  overridden in a file that sorts **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example
+  `00-phone.conf`); a later file such as `local.conf` is read after them and its values are ignored.
+- `IdentityFile` is the exception: entries **accumulate** across blocks instead of replacing each other. A key named in an earlier
+  file is tried first, but the managed key is still offered (and `cmsh` is satisfied by it if it is loaded). To stop the phone using
+  the managed key, do not install or load it there; a config entry cannot remove it.
 - A default login name for hosts that name no `User` anywhere is **not** created by provisioning (it only adds the
   `AddKeysToAgent` default; without one ssh uses the Termux account name). Add it yourself to the phone's `~/.ssh/config`
   **after** the `Include` line, so it only fills in what no snippet set:
