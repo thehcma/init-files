@@ -550,6 +550,10 @@ The phone has no access to the private overlay repo by default, so on its own `c
 Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay
 (notes, bookmarks, Claude guidelines) needs to leave the workstation:
 
+Seeding **overwrites** same-named files in the phone's overlay `.ssh/` (`config.hosts`, `config.github`, `authorized_keys.shared`),
+so a rerun discards manual edits made to them there. Keep phone-only settings in `~/.ssh/config.d/*.conf` (see below), which the
+seed never touches.
+
 ```bash
 # on the workstation, with the tunnel up (phone_tunnel). The overlay directory is
 # ${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config} on each host (see lib/config_paths):
@@ -562,20 +566,28 @@ tar -C "$cfg" -cf - .ssh | ssh_phone_via_tunnel "umask 077; mkdir -p \"$phone_cf
 # a fresh 0600 file (`cat >` onto an existing 0644 file would keep 0644 and cache_ssh refuses that) and only moved into place if the
 # destination is absent or identical: a *different* key already there is never overwritten, so back it up or pick another name.
 ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && { [ ! -e ~/.ssh/KEYFILE ] || cmp -s "$t" ~/.ssh/KEYFILE || { rm -f "$t"; echo "~/.ssh/KEYFILE exists and differs; back it up first" >&2; exit 1; }; } && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
-# then, on the phone (normal flow; the script is not on its PATH, so use the full path):
+# next: review the authorized keys (paragraph below), and only then run, on the phone (normal flow; the script is not on its
+# PATH, so use the full path):
 #   ~/.local/share/init-files/provision_init_files   # installs config.d/init-files-{hosts,github}.conf
 ```
 
-**Review `.ssh/authorized_keys.shared` before provisioning.** Provisioning also merges it into the phone's `~/.ssh/authorized_keys`, so every
-public key in it can then log in to the phone (the phone's `sshd` is key-only, but that is still new access). Check it with
-`ssh-keygen -lf "$cfg/.ssh/authorized_keys.shared"` first, and remove entries the phone should not accept.
+**Review the authorized keys before provisioning.** Provisioning merges one file into the phone's `~/.ssh/authorized_keys`:
+`.ssh/authorized_keys.shared`, or the legacy `.ssh/authorized_keys.house` when there is no `.shared`. Every public key in it can then
+log in to the phone (its `sshd` is key-only, but that is still new access), and the transfer above has already put a copy on the
+phone. Inspect the copy that will be merged (`ssh_phone_via_tunnel 'ssh-keygen -lf "$HOME/.local/share/config/.ssh/authorized_keys.shared"'`,
+adjusting the directory and file name) and delete any line the phone should not accept **from that phone-side copy** before running
+`provision_init_files`. Do not edit the workstation's overlay file for this: your other hosts use it.
 
-After that `cmsh HOST` finds the key (via `config.github` or the host's `IdentityFile`), prompts once for its passphrase
-(`cache_ssh`) and the same agent entry serves every host that shares the key.
+After that `cmsh HOST` finds the key (via the host's own `IdentityFile`, else overlay `config.github`), prompts once for its
+passphrase (`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts the overlay defines already name the
+key and set `IdentitiesOnly yes`, which makes ssh offer **only** the `IdentityFile` entries of that host's own block: loading a key
+through `config.github` does not offer it to such a host. A host you add locally therefore needs its own `IdentityFile` line (and
+`IdentitiesOnly yes`) naming the key, not just a `User`.
 
 ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
 
-- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf` with its `User`.
+- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf`, with its `User`, its
+  `IdentityFile` and `IdentitiesOnly yes`.
 - A host the overlay already defines, where this phone needs a different `User` (or another first-wins option), must be
   overridden in a file that sorts **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example
   `00-phone.conf`); a later file such as `local.conf` is read after them and its values are ignored.
