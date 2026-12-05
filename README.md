@@ -538,9 +538,60 @@ Discovery: the last working host is offered first; otherwise the /24 around this
 8022 (Termux `sshd`), each hit must send an `SSH-` banner, and its MAC is read from the ARP table
 (some interfaces report a placeholder MAC, so the sshd host-key fingerprint, and whether it is already in
 `known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match.
-The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered in `~/.config/init-files/phone-tunnel`.
+The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered per machine in `~/.config/init-files/phone-tunnel.<host>`
+(the control socket defaults to `~/.ssh/cm-termux-<host>`, since a socket only works on the machine that made it and homes may be NFS-shared).
 The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done.
 On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
+
+### Reaching your LAN machines from the phone (`cmsh`, `ssh`, `mosh`)
+
+The phone has no access to the private overlay repo by default, so on its own `cmsh HOST` stops with
+`cache_ssh: no usable SSH key found` (the key list comes from overlay `config.github` and the host's own `ssh` config entry).
+Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay
+(notes, bookmarks, Claude guidelines) needs to leave the workstation:
+
+```bash
+# on the workstation, with the tunnel up (phone_tunnel). The overlay directory is
+# ${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config} on each host (see lib/config_paths):
+cfg="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"
+# The phone's directory, written out explicitly: a non-interactive remote command does not see variables the phone sets only in
+# its interactive profile. This default is right unless the phone overrides INIT_FILES_PRIVATE_CONFIG_DIR / XDG_DATA_HOME.
+phone_cfg='$HOME/.local/share/config'
+tar -C "$cfg" -cf - .ssh | ssh_phone_via_tunnel "umask 077; mkdir -p \"$phone_cfg\" && tar -C \"$phone_cfg\" -xf -"
+# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo). It is written to
+# a fresh 0600 file (`cat >` onto an existing 0644 file would keep 0644 and cache_ssh refuses that) and only moved into place if the
+# destination is absent or identical: a *different* key already there is never overwritten, so back it up or pick another name.
+ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && { [ ! -e ~/.ssh/KEYFILE ] || cmp -s "$t" ~/.ssh/KEYFILE || { rm -f "$t"; echo "~/.ssh/KEYFILE exists and differs; back it up first" >&2; exit 1; }; } && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
+# then, on the phone (normal flow; the script is not on its PATH, so use the full path):
+#   ~/.local/share/init-files/provision_init_files   # installs config.d/init-files-{hosts,github}.conf
+```
+
+**Review `.ssh/authorized_keys.shared` before provisioning.** Provisioning also merges it into the phone's `~/.ssh/authorized_keys`, so every
+public key in it can then log in to the phone (the phone's `sshd` is key-only, but that is still new access). Check it with
+`ssh-keygen -lf "$cfg/.ssh/authorized_keys.shared"` first, and remove entries the phone should not accept.
+
+After that `cmsh HOST` finds the key (via `config.github` or the host's `IdentityFile`), prompts once for its passphrase
+(`cache_ssh`) and the same agent entry serves every host that shares the key.
+
+ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
+
+- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf` with its `User`.
+- A host the overlay already defines, where this phone needs a different `User` (or another first-wins option), must be
+  overridden in a file that sorts **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example
+  `00-phone.conf`); a later file such as `local.conf` is read after them and its values are ignored.
+- `IdentityFile` is the exception: entries **accumulate** across blocks instead of replacing each other. A key named in an earlier
+  file is tried first, but the managed key is still offered (and `cmsh` is satisfied by it if it is loaded). To stop the phone using
+  the managed key, do not install or load it there; a config entry cannot remove it.
+- A default login name for hosts that name no `User` anywhere is **not** created by provisioning (it only adds the
+  `AddKeysToAgent` default; without one ssh uses the Termux account name). Add it yourself to the phone's `~/.ssh/config`
+  **after** the `Include` line, so it only fills in what no snippet set:
+
+  ```
+  Host *
+      User YOUR_LAN_LOGIN
+  ```
+
+Accept each host key interactively the first time; do not pre-seed `known_hosts` blindly.
 
 ---
 
