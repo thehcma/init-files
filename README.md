@@ -550,8 +550,9 @@ The phone has no access to the private overlay repo by default, so on its own `c
 Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay
 (notes, bookmarks, Claude guidelines) needs to leave the workstation:
 
-Seeding **overwrites** same-named files in the phone's overlay `.ssh/` (`config.hosts`, `config.github`, `authorized_keys.shared`),
-so a rerun discards manual edits made to them there. Keep phone-only settings in `~/.ssh/config.d/*.conf` (see below), which the
+Seeding **replaces** the phone's overlay `.ssh/` wholesale, so the phone mirrors the workstation: edits made there are discarded, and
+no stale file survives to shadow a transferred one (provisioning prefers `config.hosts` over the legacy `config.house`, and
+`authorized_keys.shared` over `authorized_keys.house`). Keep phone-only settings in `~/.ssh/config.d/*.conf` (see below), which the
 seed never touches.
 
 ```bash
@@ -561,8 +562,10 @@ cfg="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/confi
 # The phone's directory, written out explicitly: a non-interactive remote command does not see variables the phone sets only in
 # its interactive profile. This default is right unless the phone overrides INIT_FILES_PRIVATE_CONFIG_DIR / XDG_DATA_HOME.
 phone_cfg='$HOME/.local/share/config'
-tar -C "$cfg" -cf - .ssh | ssh_phone_via_tunnel "umask 077; mkdir -p \"$phone_cfg\" && tar -C \"$phone_cfg\" -xf -"
-# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo). It is written to
+tar -C "$cfg" -cf - .ssh | ssh_phone_via_tunnel "umask 077; rm -rf \"$phone_cfg/.ssh\" && mkdir -p \"$phone_cfg\" && tar -C \"$phone_cfg\" -xf -"
+# put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo; if they name a path
+# that does not exist on the phone, e.g. a workstation-absolute one, install the key under that path or add an IdentityFile for it in a
+# phone-local 00-phone.conf, see below). It is written to
 # a fresh 0600 file (`cat >` onto an existing 0644 file would keep 0644 and cache_ssh refuses that) and only moved into place if the
 # destination is absent or identical: a *different* key already there is never overwritten, so back it up or pick another name.
 ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.XXXXXX)" && cat > "$t" && chmod 600 "$t" && { [ ! -e ~/.ssh/KEYFILE ] || cmp -s "$t" ~/.ssh/KEYFILE || { rm -f "$t"; echo "~/.ssh/KEYFILE exists and differs; back it up first" >&2; exit 1; }; } && mv -f "$t" ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
@@ -571,17 +574,22 @@ ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.
 #   ~/.local/share/init-files/provision_init_files   # installs config.d/init-files-{hosts,github}.conf
 ```
 
-**Review the authorized keys before provisioning.** Provisioning merges one file into the phone's `~/.ssh/authorized_keys`:
-`.ssh/authorized_keys.shared`, or the legacy `.ssh/authorized_keys.house` when there is no `.shared`. Every public key in it can then
-log in to the phone (its `sshd` is key-only, but that is still new access), and the transfer above has already put a copy on the
-phone. Inspect the copy that will be merged (`ssh_phone_via_tunnel 'ssh-keygen -lf "$HOME/.local/share/config/.ssh/authorized_keys.shared"'`,
-adjusting the directory and file name) and delete any line the phone should not accept **from that phone-side copy** before running
-`provision_init_files`. Do not edit the workstation's overlay file for this: your other hosts use it.
+**Review the authorized keys before provisioning.** Two files matter, and the second is the one that actually grants access:
+
+- The file provisioning merges: `.ssh/authorized_keys.shared`, or the legacy `.ssh/authorized_keys.house` when there is no `.shared`.
+  The transfer above has already put a copy of it on the phone. Inspect that phone-side copy
+  (`ssh_phone_via_tunnel 'ssh-keygen -lf "$HOME/.local/share/config/.ssh/authorized_keys.shared"'`, adjusting directory and file name)
+  and delete any line the phone should not accept from **that copy** before running `provision_init_files`. Do not edit the
+  workstation's overlay file for this: your other hosts use it.
+- The phone's own `~/.ssh/authorized_keys`. Provisioning only **appends** to it, so removing a key from the overlay copy does not
+  revoke one an earlier run already merged. Inspect it too (`ssh_phone_via_tunnel 'ssh-keygen -lf ~/.ssh/authorized_keys'`) and delete
+  unwanted lines there. Every key left in it can log in to the phone (its `sshd` is key-only, but that is still access).
 
 After that `cmsh HOST` finds the key (via the host's own `IdentityFile`, else overlay `config.github`), prompts once for its
-passphrase (`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts the overlay defines already name the
-key and set `IdentitiesOnly yes`, which makes ssh offer **only** the `IdentityFile` entries of that host's own block: loading a key
-through `config.github` does not offer it to such a host. A host you add locally therefore needs its own `IdentityFile` line (and
+passphrase (`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts the overlay defines name the key and set
+`IdentitiesOnly yes`, which limits ssh to the identity files the **effective** configuration for that host lists (the `IdentityFile`
+entries of every matching `Host` block, `Host *` included) instead of every key in the agent. A key that only `config.github` names
+(for `github.com`) is therefore not offered to a LAN host. A host you add locally needs its own `IdentityFile` line (and
 `IdentitiesOnly yes`) naming the key, not just a `User`.
 
 ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
