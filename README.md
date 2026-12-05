@@ -551,18 +551,34 @@ Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/`
 (notes, bookmarks, Claude guidelines) needs to leave the workstation:
 
 ```bash
-# on the workstation, with the tunnel up (phone_tunnel):
-tar -C ~/.local/share/config -cf - .ssh \
-  | ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.local/share/config && tar -C ~/.local/share/config -xf -'
+# on the workstation, with the tunnel up (phone_tunnel). The overlay directory is
+# ${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config} on each host (see lib/config_paths):
+cfg="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"
+tar -C "$cfg" -cf - .ssh \
+  | ssh_phone_via_tunnel 'umask 077; d="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}"; mkdir -p "$d" && tar -C "$d" -xf -'
 # put the shared private key where config.github / config.hosts expect it (passphrase-protected; never in a repo):
 ssh_phone_via_tunnel 'umask 077; cat > ~/.ssh/KEYFILE' < ~/.ssh/KEYFILE
 # then, on the phone (normal flow): provision_init_files   # installs config.d/init-files-{hosts,github}.conf
 ```
 
 After that `cmsh HOST` finds the key (via `config.github` or the host's `IdentityFile`), prompts once for its passphrase
-(`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts that are **not** in the overlay's
-`config.hosts` (or need another login name) go in a local `~/.ssh/config.d/*.conf` on the phone with their `User`; the phone's
-`~/.ssh/config` keeps a `Host *` default `User` after the `Include` so per-host users still win (ssh uses the first value it finds).
+(`cache_ssh`) and the same agent entry serves every host that shares the key.
+
+ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
+
+- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf` with its `User`.
+- A host the overlay already defines, where this phone needs a different `User` or key, must be overridden in a file that sorts
+  **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example `00-phone.conf`); a later file such as
+  `local.conf` is read after them and its values are ignored.
+- A default login name for hosts that name no `User` anywhere is **not** created by provisioning (it only adds the
+  `AddKeysToAgent` default; without one ssh uses the Termux account name). Add it yourself to the phone's `~/.ssh/config`
+  **after** the `Include` line, so it only fills in what no snippet set:
+
+  ```
+  Host *
+      User YOUR_LAN_LOGIN
+  ```
+
 Accept each host key interactively the first time; do not pre-seed `known_hosts` blindly.
 
 ---
