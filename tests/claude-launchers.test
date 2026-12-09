@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Pull just the launcher functions out of bashrc so the test never sources the whole file.
 for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_check_env_file \
     _init_files_load_brk_commons_gateway _init_files_claude_brk_commons_run _init_files_brk_tech_az_env \
-    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run; do
+    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -32,6 +32,7 @@ printf 'opus=%s\n' "${ANTHROPIC_DEFAULT_OPUS_MODEL:-<unset>}"
 printf 'sonnet=%s\n' "${ANTHROPIC_DEFAULT_SONNET_MODEL:-<unset>}"
 printf 'azdir=%s\n' "${AZURE_CONFIG_DIR:-<unset>}"
 printf 'cwd=%s\n' "$(pwd -P)"
+printf 'azenv=%s|%s|%s|%s\n' "${AZURE_TENANT_ID:-}" "${AZURE_SUBSCRIPTION_ID:-}" "${AZURE_CLIENT_ID:-}" "${AZURE_CLIENT_SECRET:-}"
 FAKE
 chmod +x "${tmp}/bin/claude"
 # Fake az: `account show` answers from FAKE_AZ_TENANT / FAKE_AZ_USER (empty tenant = not signed in);
@@ -40,6 +41,7 @@ cat > "${tmp}/bin/az" << 'FAKE'
 #!/usr/bin/env bash
 if [[ "${1:-}" == account && "${2:-}" == show ]]; then
     case "$*" in
+        *--subscription*) [[ "$*" == *"${FAKE_AZ_OTHER_SUB:-none}"* ]] && echo tenant-other || echo "${FAKE_AZ_TENANT:-}" ;;
         *tenantId*) [[ -n "${FAKE_AZ_TENANT:-}" ]] && echo "$FAKE_AZ_TENANT" || exit 1 ;;
         *user.name*) echo "${FAKE_AZ_USER:-user@example.test}" ;;
     esac
@@ -161,11 +163,12 @@ assert_contains 'with a non-zero exit' "rc=${no_rc}" 'rc=1'
 
 stale_az_run()
 {
-    export AZURE_TENANT_ID=tenant-stale AZURE_CONFIG_DIR=/elsewhere
+    export AZURE_TENANT_ID=tenant-stale AZURE_SUBSCRIPTION_ID=sub-stale AZURE_CLIENT_ID=client-stale AZURE_CLIENT_SECRET=secret-stale AZURE_CONFIG_DIR=/elsewhere
     FAKE_AZ_TENANT=tenant-tech tech_run
 }
 out="$(stale_az_run)"
 assert_contains 'an inherited AZURE_CONFIG_DIR is replaced' "$out" "azdir=${tmp}/azdir"
+assert_contains 'inherited tenant, subscription and client variables are dropped' "$out" 'azenv=|||'
 
 printf '\n=== az-brk-tech ===\n'
 az_tech()
@@ -183,6 +186,26 @@ assert_not_contains 'az never ran' "$out" 'az-args='
 out="$(FAKE_AZ_TENANT=tenant-other az_tech login --use-device-code)"
 assert_contains 'login runs unguarded (it creates the session)' "$out" 'az-args=login --use-device-code'
 assert_contains 'and still in the BRK Tech config dir' "$out" "az-dir=${tmp}/azdir"
-assert_contains 'the shell is not changed' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
+# Called directly (not inside $(...)): the function's own subshell is what keeps the shell clean.
+unset AZURE_CONFIG_DIR AZURE_TENANT_ID
+FAKE_AZ_TENANT=tenant-tech BRK_TECH_AZURE_ENV="${tmp}/brktech.env" _init_files_az_brk_tech_run group list > /dev/null 2>&1
+assert_contains 'az-brk-tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
+cwd_before="$(pwd -P)"
+BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" BRK_TECH_AZURE_ENV="${tmp}/brktech.env" FAKE_AZ_TENANT=tenant-tech _init_files_claude_brk_tech_run > /dev/null 2>&1
+assert_contains 'claude-brk-tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
+assert_contains 'claude-brk-tech does not change the shell directory' "cwd=$(pwd -P)" "cwd=${cwd_before}"
+
+printf '\n=== az-brk-tech refuses a subscription from another tenant ===\n'
+sub_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x --subscription sub-other)" || sub_rc=$?
+assert_contains 'a foreign --subscription is refused' "$out" "subscription 'sub-other' is not in tenant tenant-tech"
+assert_contains 'with a non-zero exit' "rc=${sub_rc}" 'rc=1'
+assert_not_contains 'az never ran' "$out" 'az-args='
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x --subscription=sub-other)" || true
+assert_contains 'the --subscription=VALUE form is refused too' "$out" "subscription 'sub-other' is not in tenant"
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x -s sub-other)" || true
+assert_contains 'the -s form is refused too' "$out" "subscription 'sub-other' is not in tenant"
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group list --subscription sub-mine)"
+assert_contains 'a subscription in the BRK Tech tenant passes' "$out" 'az-args=group list --subscription sub-mine'
 
 test_summary

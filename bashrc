@@ -3149,14 +3149,34 @@ function _init_files_brk_tech_az_guard()
 }
 
 # az against the BRK Tech tenant only. login/logout/version/help run unguarded (login is how the
-# session is created); everything else refuses unless the signed-in tenant is the BRK Tech one.
+# session is created); everything else refuses unless the signed-in tenant is the BRK Tech one and
+# every explicitly requested subscription (--subscription/-s) also belongs to it.
 function _init_files_az_brk_tech_run()
 {
     (
         _init_files_brk_tech_az_env az-brk-tech || exit 1
         case "${1:-}" in
             login | logout | version | --version | help | --help | -h | "") ;;
-            *) _init_files_brk_tech_az_guard az-brk-tech > /dev/null || exit 1 ;;
+            *)
+                _init_files_brk_tech_az_guard az-brk-tech > /dev/null || exit 1
+                local prev="" arg sub sub_tenant
+                for arg in "$@"; do
+                    sub=""
+                    case "$prev" in
+                        --subscription | -s) sub="$arg" ;;
+                    esac
+                    case "$arg" in
+                        --subscription=*) sub="${arg#--subscription=}" ;;
+                    esac
+                    prev="$arg"
+                    [[ -z "$sub" ]] && continue
+                    sub_tenant="$(command az account show --subscription "$sub" --query tenantId -o tsv 2> /dev/null)" || sub_tenant=""
+                    if [[ "$sub_tenant" != "$BRK_TECH_TENANT_ID" ]]; then
+                        echo "az-brk-tech: subscription '${sub}' is not in tenant ${BRK_TECH_TENANT_ID} (found '${sub_tenant:-unknown}'); refusing" >&2
+                        exit 1
+                    fi
+                done
+                ;;
         esac
         command az "$@"
     )
@@ -3187,9 +3207,29 @@ function _init_files_claude_brk_tech_run()
     )
 }
 
+# Print BRK_TECH_OPS_DIR as the env file defines it (default included), without touching this shell.
+function _init_files_brk_tech_ops_dir()
+{
+    (
+        _init_files_brk_tech_az_env "$1" > /dev/null || exit 1
+        printf '%s\n' "$BRK_TECH_OPS_DIR"
+    )
+}
+
+# The session wrapper watches the session file under the caller's PWD, so the ops directory must be
+# the working directory before it starts, not only inside the runner. The cd happens in a subshell.
 function claude-brk-tech()
 {
-    _init_files_run_session_agent claude _init_files_claude_brk_tech_run "$@"
+    local ops
+    ops="$(_init_files_brk_tech_ops_dir claude-brk-tech)" || return 1
+    if [[ ! -d "$ops" ]]; then
+        echo "claude-brk-tech: ${ops} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
+        return 1
+    fi
+    (
+        cd "$ops" || exit 1
+        _init_files_run_session_agent claude _init_files_claude_brk_tech_run "$@"
+    )
 }
 
 # Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d) and
