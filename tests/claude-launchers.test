@@ -19,9 +19,19 @@ trap 'rm -rf "$tmp"' EXIT
 # Pull just the launcher functions out of bashrc so the test never sources the whole file.
 for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_check_env_file \
     _init_files_load_brk_commons_gateway _init_files_claude_brk_commons_run _init_files_brk_tech_az_env \
-    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir; do
+    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir claude-brk-tech; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
+
+# Stub of the iTerm session wrapper: reports the directory it starts in (the real one watches
+# session files under the caller's PWD), then runs the runner.
+_init_files_run_session_agent()
+{
+    local runner="$2"
+    shift 2
+    printf 'wrapper-cwd=%s\n' "$(pwd -P)"
+    "$runner" "$@"
+}
 
 mkdir -p "${tmp}/bin"
 cat > "${tmp}/bin/claude" << 'FAKE'
@@ -201,11 +211,48 @@ out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group dele
 assert_contains 'a foreign --subscription is refused' "$out" "subscription 'sub-other' is not in tenant tenant-tech"
 assert_contains 'with a non-zero exit' "rc=${sub_rc}" 'rc=1'
 assert_not_contains 'az never ran' "$out" 'az-args='
-out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x --subscription=sub-other)" || true
+eq_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x --subscription=sub-other)" || eq_rc=$?
 assert_contains 'the --subscription=VALUE form is refused too' "$out" "subscription 'sub-other' is not in tenant"
-out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x -s sub-other)" || true
-assert_contains 'the -s form is refused too' "$out" "subscription 'sub-other' is not in tenant"
+assert_contains 'with a non-zero exit' "rc=${eq_rc}" 'rc=1'
+assert_not_contains 'az never ran for --subscription=VALUE' "$out" 'az-args='
+# -s means --slot / --server in other az groups, so it is passed through, never read as a subscription.
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech sql db show -s sub-other -n db)"
+assert_contains 'a non-subscription -s is passed through' "$out" 'az-args=sql db show -s sub-other -n db'
 out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group list --subscription sub-mine)"
 assert_contains 'a subscription in the BRK Tech tenant passes' "$out" 'az-args=group list --subscription sub-mine'
+
+out="$(FAKE_AZ_TENANT=tenant-other az_tech account set --subscription sub-x)"
+assert_contains 'the account group runs unguarded so a wrong default can be repaired' "$out" 'az-args=account set --subscription sub-x'
+
+printf '\n=== the tenant id must come from the env file ===\n'
+write_env "${tmp}/brktech-notenant2.env" "BRK_TECH_OPS_DIR=${tmp}/ops"
+inherit_rc=0
+out="$(BRK_TECH_TENANT_ID=tenant-other FAKE_AZ_TENANT=tenant-other BRK_TECH_AZURE_ENV="${tmp}/brktech-notenant2.env" _init_files_az_brk_tech_run group list 2>&1)" || inherit_rc=$?
+assert_contains 'an inherited tenant id is not accepted' "$out" 'BRK_TECH_TENANT_ID missing'
+assert_contains 'with a non-zero exit' "rc=${inherit_rc}" 'rc=1'
+assert_not_contains 'az never ran' "$out" 'az-args='
+
+printf '\n=== the public claude-brk-tech function ===\n'
+pub_run()
+{
+    BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" FAKE_AZ_TENANT=tenant-tech claude-brk-tech "$@" 2>&1
+}
+ops_real="$(cd "${tmp}/ops" && pwd -P)"
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run -p)"
+assert_contains 'the session wrapper starts in the ops dir, not the caller dir' "$out" "wrapper-cwd=${ops_real}"
+assert_contains 'claude runs in the ops dir' "$out" "cwd=${ops_real}"
+assert_contains 'the arguments are forwarded' "$out" 'args=-p'
+# A relative env path is resolved against the caller before the cd, so the second load still works.
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV=brktech.env pub_run)"
+assert_contains 'a relative BRK_TECH_AZURE_ENV still works after the cd' "$out" "cwd=${ops_real}"
+pub_rc=0
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-noops.env" pub_run)" || pub_rc=$?
+assert_contains 'a missing ops clone is refused by the public function' "$out" 'no-such-dir does not exist'
+assert_contains 'with a non-zero exit' "rc=${pub_rc}" 'rc=1'
+assert_not_contains 'the wrapper never started' "$out" 'wrapper-cwd='
+here="$(pwd -P)"
+(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run > /dev/null)
+assert_contains 'the caller directory is unchanged' "cwd=$(pwd -P)" "cwd=${here}"
 
 test_summary
