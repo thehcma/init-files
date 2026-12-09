@@ -3167,6 +3167,10 @@ function _init_files_brk_tech_az_check_subscriptions()
 {
     local prev="" arg sub sub_tenant rest
     local -a subs=()
+    # ARM resource paths are case-insensitive (/Subscriptions/, /SUBSCRIPTIONS/), so match likewise.
+    local _nocase_was_set=0
+    shopt -q nocasematch && _nocase_was_set=1
+    shopt -s nocasematch
     for arg in "$@"; do
         [[ "$prev" == "--subscription" ]] && subs+=("$arg")
         [[ "$arg" == --subscription=* ]] && subs+=("${arg#--subscription=}")
@@ -3177,6 +3181,7 @@ function _init_files_brk_tech_az_check_subscriptions()
         done
         prev="$arg"
     done
+    ((_nocase_was_set)) || shopt -u nocasematch
     for sub in ${subs[@]+"${subs[@]}"}; do
         sub_tenant="$(command az account show --subscription "$sub" --query tenantId -o tsv 2> /dev/null)" || sub_tenant=""
         if [[ "$sub_tenant" != "$BRK_TECH_TENANT_ID" ]]; then

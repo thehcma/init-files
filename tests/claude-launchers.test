@@ -239,8 +239,20 @@ ids_rc=0
 out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech group delete --ids "/subscriptions/${other_guid}/resourceGroups/rg")" || ids_rc=$?
 assert_contains 'a foreign subscription inside --ids is refused' "$out" "subscription '${other_guid}' is not in tenant"
 assert_contains 'with a non-zero exit' "rc=${ids_rc}" 'rc=1'
-out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/subscriptions/${other_guid}/resourcegroups?api-version=2021-04-01")" || true
+rest_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/subscriptions/${other_guid}/resourcegroups?api-version=2021-04-01")" || rest_rc=$?
 assert_contains 'a foreign subscription inside an az rest URL is refused' "$out" "subscription '${other_guid}' is not in tenant"
+assert_contains 'with a non-zero exit' "rc=${rest_rc}" 'rc=1'
+assert_not_contains 'az never ran for the az rest URL' "$out" 'az-args='
+case_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/Subscriptions/${other_guid}/resourcegroups")" || case_rc=$?
+assert_contains 'a mixed-case /Subscriptions/ URL is refused' "$out" "subscription '${other_guid}' is not in tenant"
+assert_contains 'with a non-zero exit' "rc=${case_rc}" 'rc=1'
+assert_not_contains 'az never ran for the mixed-case URL' "$out" 'az-args='
+upper_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech group delete --ids "/SUBSCRIPTIONS/${other_guid}/resourceGroups/rg")" || upper_rc=$?
+assert_contains 'an upper-case /SUBSCRIPTIONS/ in --ids is refused' "$out" "subscription '${other_guid}' is not in tenant"
+assert_contains 'with a non-zero exit' "rc=${upper_rc}" 'rc=1'
 out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/subscriptions/${mine_guid}/resourcegroups")"
 assert_contains 'a subscription in the BRK Tech tenant inside a URL passes' "$out" "az-args=rest --url https://management.azure.com/subscriptions/${mine_guid}"
 
