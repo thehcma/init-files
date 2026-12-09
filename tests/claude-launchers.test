@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-bhe and claude-brk-commons launch Claude Code with the right model environment, in a throwaway
+# claude-bhe, claude-brk-commons, claude-brk-tech and az-brk-tech launch Claude Code with the right model environment, in a throwaway
 # HOME with a fake `claude` that prints what it sees (never the real CLI, never the real gateway file).
 set -euo pipefail
 
@@ -17,7 +17,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # Pull just the launcher functions out of bashrc so the test never sources the whole file.
-for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_claude_brk_commons_run; do
+for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_check_env_file \
+    _init_files_load_brk_commons_gateway _init_files_claude_brk_commons_run _init_files_brk_tech_az_env \
+    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -28,8 +30,25 @@ printf 'args=%s\n' "$*"
 printf 'base_url=%s\n' "${ANTHROPIC_BASE_URL:-<unset>}"
 printf 'opus=%s\n' "${ANTHROPIC_DEFAULT_OPUS_MODEL:-<unset>}"
 printf 'sonnet=%s\n' "${ANTHROPIC_DEFAULT_SONNET_MODEL:-<unset>}"
+printf 'azdir=%s\n' "${AZURE_CONFIG_DIR:-<unset>}"
+printf 'cwd=%s\n' "$(pwd -P)"
 FAKE
 chmod +x "${tmp}/bin/claude"
+# Fake az: `account show` answers from FAKE_AZ_TENANT / FAKE_AZ_USER (empty tenant = not signed in);
+# anything else echoes its arguments and the config dir it ran with.
+cat > "${tmp}/bin/az" << 'FAKE'
+#!/usr/bin/env bash
+if [[ "${1:-}" == account && "${2:-}" == show ]]; then
+    case "$*" in
+        *tenantId*) [[ -n "${FAKE_AZ_TENANT:-}" ]] && echo "$FAKE_AZ_TENANT" || exit 1 ;;
+        *user.name*) echo "${FAKE_AZ_USER:-user@example.test}" ;;
+    esac
+    exit 0
+fi
+printf 'az-args=%s\n' "$*"
+printf 'az-dir=%s\n' "${AZURE_CONFIG_DIR:-<unset>}"
+FAKE
+chmod +x "${tmp}/bin/az"
 PATH="${tmp}/bin:${PATH}"
 export PATH
 
@@ -100,5 +119,70 @@ assert_contains 'the arguments are forwarded' "$out" 'args=-p'
 assert_contains 'the gateway URL is dropped' "$out" 'base_url=<unset>'
 assert_contains 'the opus mapping is dropped' "$out" 'opus=<unset>'
 assert_contains 'the sonnet mapping is dropped' "$out" 'sonnet=<unset>'
+
+printf '\n=== claude-brk-tech: gateway backend, BRK Tech az dir, tenant guard ===\n'
+mkdir -p "${tmp}/ops"
+write_env "${tmp}/brktech.env" 'BRK_TECH_TENANT_ID=tenant-tech' "BRK_TECH_OPS_DIR=${tmp}/ops" "BRK_TECH_AZURE_CONFIG_DIR=${tmp}/azdir"
+tech_run()
+{
+    BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" BRK_TECH_AZURE_ENV="${tmp}/brktech.env" \
+        _init_files_claude_brk_tech_run "$@" 2>&1
+}
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_USER=hcma@tech.test tech_run -p)"
+assert_contains 'the arguments are forwarded' "$out" 'args=-p'
+assert_contains 'the gateway URL is used' "$out" 'base_url=https://gateway.example.test'
+assert_contains 'az is pointed at the BRK Tech config dir' "$out" "azdir=${tmp}/azdir"
+assert_contains 'claude starts in the ops repo' "$out" "cwd=$(cd "${tmp}/ops" && pwd -P)"
+assert_contains 'the banner names the tenant' "$out" 'tenant tenant-tech'
+assert_contains 'the banner names the user' "$out" 'signed in as hcma@tech.test'
+
+wrong_rc=0
+out="$(FAKE_AZ_TENANT=tenant-other tech_run)" || wrong_rc=$?
+assert_contains 'a different tenant makes the launcher exit non-zero' "rc=${wrong_rc}" 'rc=1'
+assert_contains 'the refusal names both tenants' "$out" 'tenant-other, expected tenant-tech'
+assert_not_contains 'claude never ran for the wrong tenant' "$out" 'args='
+
+out_rc=0
+out="$(FAKE_AZ_TENANT='' tech_run)" || out_rc=$?
+assert_contains 'no az login makes the launcher exit non-zero' "rc=${out_rc}" 'rc=1'
+assert_contains 'the refusal says how to log in' "$out" 'az-brk-tech login'
+
+write_env "${tmp}/brktech-notenant.env" 'BRK_TECH_OPS_DIR=/nonexistent'
+nt_rc=0
+out="$(BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" BRK_TECH_AZURE_ENV="${tmp}/brktech-notenant.env" _init_files_claude_brk_tech_run 2>&1)" || nt_rc=$?
+assert_contains 'a missing tenant id is refused' "$out" 'BRK_TECH_TENANT_ID missing'
+assert_contains 'and exits non-zero' "rc=${nt_rc}" 'rc=1'
+
+write_env "${tmp}/brktech-noops.env" 'BRK_TECH_TENANT_ID=tenant-tech' "BRK_TECH_OPS_DIR=${tmp}/no-such-dir"
+no_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" BRK_TECH_AZURE_ENV="${tmp}/brktech-noops.env" _init_files_claude_brk_tech_run 2>&1)" || no_rc=$?
+assert_contains 'a missing ops clone is refused' "$out" 'no-such-dir does not exist'
+assert_contains 'with a non-zero exit' "rc=${no_rc}" 'rc=1'
+
+stale_az_run()
+{
+    export AZURE_TENANT_ID=tenant-stale AZURE_CONFIG_DIR=/elsewhere
+    FAKE_AZ_TENANT=tenant-tech tech_run
+}
+out="$(stale_az_run)"
+assert_contains 'an inherited AZURE_CONFIG_DIR is replaced' "$out" "azdir=${tmp}/azdir"
+
+printf '\n=== az-brk-tech ===\n'
+az_tech()
+{
+    BRK_TECH_AZURE_ENV="${tmp}/brktech.env" _init_files_az_brk_tech_run "$@" 2>&1
+}
+out="$(FAKE_AZ_TENANT=tenant-tech az_tech group list)"
+assert_contains 'arguments are forwarded to az' "$out" 'az-args=group list'
+assert_contains 'az runs with the BRK Tech config dir' "$out" "az-dir=${tmp}/azdir"
+bad_az_rc=0
+out="$(FAKE_AZ_TENANT=tenant-other az_tech group list)" || bad_az_rc=$?
+assert_contains 'a non-BRK-Tech login is refused' "$out" 'expected tenant-tech'
+assert_contains 'with a non-zero exit' "rc=${bad_az_rc}" 'rc=1'
+assert_not_contains 'az never ran' "$out" 'az-args='
+out="$(FAKE_AZ_TENANT=tenant-other az_tech login --use-device-code)"
+assert_contains 'login runs unguarded (it creates the session)' "$out" 'az-args=login --use-device-code'
+assert_contains 'and still in the BRK Tech config dir' "$out" "az-dir=${tmp}/azdir"
+assert_contains 'the shell is not changed' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
 
 test_summary

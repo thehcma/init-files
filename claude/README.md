@@ -54,16 +54,17 @@ detect that drift the same way as any other symlink drift and offer to
 repair it via `refresh_claude_settings` — repairing restores this same
 `hooks` block from the tracked file, so nothing is lost.
 
-## Launchers: `claude`, `claude-bhe`, `claude-brk-commons`
+## Launchers: `claude`, `claude-bhe`, `claude-brk-commons`, `claude-brk-tech`
 
-Three shell functions in `bashrc` start Claude Code against different backends.
-All three forward their arguments and run inside the iTerm2 session wrapper.
+Four shell functions in `bashrc` start Claude Code against different backends.
+All four forward their arguments and run inside the iTerm2 session wrapper.
 
 | Function | Backend | Environment |
 | --- | --- | --- |
 | `claude` | Whatever the shell already has | Inherited unchanged. |
 | `claude-bhe` | The default (BHE Anthropic tenant) login | Gateway, API-key and model overrides are dropped for the call. |
 | `claude-brk-commons` | The BRK Commons LiteLLM gateway | Read from `~/.config/brk-commons/llm-gateway.env` (override the path with `BRK_COMMONS_LLM_GATEWAY_ENV`). |
+| `claude-brk-tech` | The same gateway, for operating in the BRK Tech Entra tenant | Gateway as above, plus `AZURE_CONFIG_DIR` pointed at the BRK Tech az login; starts in the BRK Tech ops clone. See below. |
 
 The gateway env file is local and never tracked. It must be owned by you, not
 group/other-writable and use LF line endings. It sets `ANTHROPIC_BASE_URL`,
@@ -71,6 +72,16 @@ group/other-writable and use LF line endings. It sets `ANTHROPIC_BASE_URL`,
 `ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5.5` and
 `ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5.5`. The values are set in a
 subshell, so nothing leaks into the interactive shell.
+
+### `claude-brk-tech` and `az-brk-tech`: operating in a second tenant
+
+BRK Tech is a separate Entra tenant from BRK Commons, so its `az` login lives in its own config dir and never mixes with the default `~/.azure`.
+
+- `az-brk-tech <args>` runs `az` with `AZURE_CONFIG_DIR` set for that one call. Create the session with `az-brk-tech login --allow-no-subscriptions --use-device-code`. Every other subcommand refuses unless the signed-in tenant is the BRK Tech one (`login`, `logout`, `version` and `help` run unguarded).
+- `claude-brk-tech` starts Claude Code through the gateway, with the same `AZURE_CONFIG_DIR` and the same guard, in the BRK Tech ops clone. It prints the tenant and the signed-in user to stderr before Claude starts, and refuses when az is signed in to another tenant, is not signed in, or the clone is missing.
+- Both read a local, user-only env file, never tracked (the repo is public): `~/.config/brk-tech/azure.env` (override with `BRK_TECH_AZURE_ENV`). It must be owned by you, not group/other-writable, with LF line endings. It sets `BRK_TECH_TENANT_ID` (required) and, optionally, `BRK_TECH_AZURE_CONFIG_DIR` (default `~/.azure-brktech`) and `BRK_TECH_OPS_DIR` (default `~/work/brk-tech/repos/brk-tech-ops`).
+- Everything is set in a subshell, and `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and the client id/secret variables are dropped, so nothing leaks into the interactive shell or points az at another tenant.
+- The guard checks the tenant, not the user: it does not stop a write inside the right tenant. The ops repo's own `AGENTS.md` carries that rule.
 
 ### Why the launcher defaults `ANTHROPIC_DEFAULT_OPUS_MODEL`
 

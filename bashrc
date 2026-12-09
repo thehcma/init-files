@@ -3050,40 +3050,54 @@ function claude-bhe()
     _init_files_run_session_agent claude _init_files_claude_bhe_run "$@"
 }
 
+# A local env file that is sourced must be ours, not group/other-writable, and LF-only.
+# $1 = label for messages, $2 = file. Returns non-zero (with a message) when it is not usable.
+function _init_files_check_env_file()
+{
+    local label="$1" env_file="$2"
+    if [[ ! -r "$env_file" ]]; then
+        echo "${label}: cannot read ${env_file}" >&2
+        return 1
+    fi
+    if [[ -z "$(find "$env_file" -maxdepth 0 -user "$(id -un)" ! -perm -g=w ! -perm -o=w 2> /dev/null)" ]]; then
+        echo "${label}: ${env_file} must be owned by you and not group/other-writable" >&2
+        return 1
+    fi
+    if grep -q $'\r' "$env_file"; then
+        echo "${label}: ${env_file} has CRLF line endings" >&2
+        return 1
+    fi
+}
+
+# Load the BRK Commons LiteLLM gateway env (URL, key, models) into the current (sub)shell.
+# $1 = label for messages. Must be called inside a subshell: it exports.
+function _init_files_load_brk_commons_gateway()
+{
+    local label="$1" env_file="${BRK_COMMONS_LLM_GATEWAY_ENV:-${HOME}/.config/brk-commons/llm-gateway.env}"
+    _init_files_check_env_file "$label" "$env_file" || return 1
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file" || return 1
+    set +a
+    if [[ -z "${ANTHROPIC_BASE_URL:-}" || -z "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+        echo "${label}: ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN missing in ${env_file}" >&2
+        return 1
+    fi
+    # The gateway serves its own ids (claude-opus-5.5, dotted), not Claude Code's built-in
+    # claude-opus-5-5. Without this mapping the `opus` alias (--model opus, and anything that
+    # spawns `claude -p --model opus`, such as repository-helpers' model-review) is refused with a
+    # 400 behind the gateway. A value from the env file always wins.
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="${ANTHROPIC_DEFAULT_OPUS_MODEL:-claude-opus-5.5}"
+}
+
 # Claude Code through the BRK Commons LiteLLM gateway. URL, key and models come
 # from a local, user-only env file (never tracked); the env is set in a subshell
 # so nothing leaks into the interactive shell. All arguments are forwarded.
 function _init_files_claude_brk_commons_run()
 {
-    local env_file="${BRK_COMMONS_LLM_GATEWAY_ENV:-${HOME}/.config/brk-commons/llm-gateway.env}"
-    if [[ ! -r "$env_file" ]]; then
-        echo "claude-brk-commons: cannot read ${env_file}" >&2
-        return 1
-    fi
-    # The file is sourced, so it must be ours and not writable by group/other.
-    if [[ -z "$(find "$env_file" -maxdepth 0 -user "$(id -un)" ! -perm -g=w ! -perm -o=w 2> /dev/null)" ]]; then
-        echo "claude-brk-commons: ${env_file} must be owned by you and not group/other-writable" >&2
-        return 1
-    fi
-    if grep -q $'\r' "$env_file"; then
-        echo "claude-brk-commons: ${env_file} has CRLF line endings" >&2
-        return 1
-    fi
     (
         _init_files_claude_clear_env
-        set -a
-        # shellcheck disable=SC1090
-        . "$env_file" || exit 1
-        set +a
-        if [[ -z "${ANTHROPIC_BASE_URL:-}" || -z "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
-            echo "claude-brk-commons: ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN missing in ${env_file}" >&2
-            exit 1
-        fi
-        # The gateway serves its own ids (claude-opus-5.5, dotted), not Claude Code's built-in
-        # claude-opus-5-5. Without this mapping the `opus` alias (--model opus, and anything that
-        # spawns `claude -p --model opus`, such as repository-helpers' model-review) is refused with a
-        # 400 behind the gateway. A value from the env file always wins.
-        export ANTHROPIC_DEFAULT_OPUS_MODEL="${ANTHROPIC_DEFAULT_OPUS_MODEL:-claude-opus-5.5}"
+        _init_files_load_brk_commons_gateway claude-brk-commons || exit 1
         command claude "$@"
     )
 }
@@ -3091,6 +3105,91 @@ function _init_files_claude_brk_commons_run()
 function claude-brk-commons()
 {
     _init_files_run_session_agent claude _init_files_claude_brk_commons_run "$@"
+}
+
+# BRK Tech tenant (a separate Entra tenant from BRK Commons). Its az login lives in its own config
+# dir so it never mixes with the default ~/.azure. The tenant id is NOT tracked: it comes from a local
+# user-only env file (BRK_TECH_AZURE_ENV, default ~/.config/brk-tech/azure.env) that sets
+# BRK_TECH_TENANT_ID and, optionally, BRK_TECH_AZURE_CONFIG_DIR (default ~/.azure-brktech) and
+# BRK_TECH_OPS_DIR (default ~/work/brk-tech/repos/brk-tech-ops).
+# Sets AZURE_CONFIG_DIR and BRK_TECH_OPS_DIR in the current (sub)shell, so call it inside one.
+function _init_files_brk_tech_az_env()
+{
+    local label="$1" env_file="${BRK_TECH_AZURE_ENV:-${HOME}/.config/brk-tech/azure.env}"
+    _init_files_check_env_file "$label" "$env_file" || return 1
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file" || return 1
+    set +a
+    if [[ -z "${BRK_TECH_TENANT_ID:-}" ]]; then
+        echo "${label}: BRK_TECH_TENANT_ID missing in ${env_file}" >&2
+        return 1
+    fi
+    export AZURE_CONFIG_DIR="${BRK_TECH_AZURE_CONFIG_DIR:-${HOME}/.azure-brktech}"
+    BRK_TECH_OPS_DIR="${BRK_TECH_OPS_DIR:-${HOME}/work/brk-tech/repos/brk-tech-ops}"
+    # A stale tenant/subscription override from the shell would point az at another tenant.
+    unset AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET
+}
+
+# Refuse unless az (in AZURE_CONFIG_DIR) is signed in to the BRK Tech tenant. Prints "tenant user".
+function _init_files_brk_tech_az_guard()
+{
+    local label="$1" tenant user
+    tenant="$(command az account show --query tenantId -o tsv 2> /dev/null)" || tenant=""
+    if [[ -z "$tenant" ]]; then
+        echo "${label}: az is not signed in under ${AZURE_CONFIG_DIR}. Run: az-brk-tech login --allow-no-subscriptions --use-device-code" >&2
+        return 1
+    fi
+    if [[ "$tenant" != "$BRK_TECH_TENANT_ID" ]]; then
+        echo "${label}: az in ${AZURE_CONFIG_DIR} is signed in to tenant ${tenant}, expected ${BRK_TECH_TENANT_ID}; refusing" >&2
+        return 1
+    fi
+    user="$(command az account show --query user.name -o tsv 2> /dev/null)" || user="?"
+    printf '%s %s\n' "$tenant" "$user"
+}
+
+# az against the BRK Tech tenant only. login/logout/version/help run unguarded (login is how the
+# session is created); everything else refuses unless the signed-in tenant is the BRK Tech one.
+function _init_files_az_brk_tech_run()
+{
+    (
+        _init_files_brk_tech_az_env az-brk-tech || exit 1
+        case "${1:-}" in
+            login | logout | version | --version | help | --help | -h | "") ;;
+            *) _init_files_brk_tech_az_guard az-brk-tech > /dev/null || exit 1 ;;
+        esac
+        command az "$@"
+    )
+}
+
+function az-brk-tech()
+{
+    _init_files_az_brk_tech_run "$@"
+}
+
+# Claude Code for operating in the BRK Tech tenant: BRK Commons gateway backend, az pointed at the
+# BRK Tech config dir, started in the BRK Tech ops repo. Refuses unless az is signed in to the BRK Tech
+# tenant, and says which tenant and user the session will act as. All arguments are forwarded.
+function _init_files_claude_brk_tech_run()
+{
+    (
+        _init_files_claude_clear_env
+        _init_files_load_brk_commons_gateway claude-brk-tech || exit 1
+        _init_files_brk_tech_az_env claude-brk-tech || exit 1
+        who="$(_init_files_brk_tech_az_guard claude-brk-tech)" || exit 1
+        if [[ ! -d "$BRK_TECH_OPS_DIR" ]]; then
+            echo "claude-brk-tech: ${BRK_TECH_OPS_DIR} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
+            exit 1
+        fi
+        cd "$BRK_TECH_OPS_DIR" || exit 1
+        echo "claude-brk-tech: tenant ${who% *}, signed in as ${who#* }, in ${BRK_TECH_OPS_DIR}" >&2
+        command claude "$@"
+    )
+}
+
+function claude-brk-tech()
+{
+    _init_files_run_session_agent claude _init_files_claude_brk_tech_run "$@"
 }
 
 # Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d) and
