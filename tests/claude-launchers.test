@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Pull just the launcher functions out of bashrc so the test never sources the whole file.
 for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_check_env_file \
     _init_files_load_brk_commons_gateway _init_files_claude_brk_commons_run _init_files_brk_tech_az_env \
-    _init_files_brk_tech_az_guard _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir claude-brk-tech; do
+    _init_files_brk_tech_az_guard _init_files_brk_tech_az_check_subscriptions _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir claude-brk-tech; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -223,7 +223,26 @@ out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group list
 assert_contains 'a subscription in the BRK Tech tenant passes' "$out" 'az-args=group list --subscription sub-mine'
 
 out="$(FAKE_AZ_TENANT=tenant-other az_tech account set --subscription sub-x)"
-assert_contains 'the account group runs unguarded so a wrong default can be repaired' "$out" 'az-args=account set --subscription sub-x'
+assert_contains 'account set runs unguarded so a wrong default can be repaired' "$out" 'az-args=account set --subscription sub-x'
+out="$(FAKE_AZ_TENANT=tenant-other az_tech account list)"
+assert_contains 'account list runs unguarded' "$out" 'az-args=account list'
+lock_rc=0
+out="$(FAKE_AZ_TENANT=tenant-other az_tech account lock delete --name x)" || lock_rc=$?
+assert_contains 'account lock delete is guarded under the wrong tenant' "$out" 'expected tenant-tech'
+assert_contains 'with a non-zero exit' "rc=${lock_rc}" 'rc=1'
+assert_not_contains 'az never ran' "$out" 'az-args='
+
+printf '\n=== subscriptions named inside --ids and az rest URLs ===\n'
+other_guid=11111111-2222-3333-4444-555555555555
+mine_guid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+ids_rc=0
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech group delete --ids "/subscriptions/${other_guid}/resourceGroups/rg")" || ids_rc=$?
+assert_contains 'a foreign subscription inside --ids is refused' "$out" "subscription '${other_guid}' is not in tenant"
+assert_contains 'with a non-zero exit' "rc=${ids_rc}" 'rc=1'
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/subscriptions/${other_guid}/resourcegroups?api-version=2021-04-01")" || true
+assert_contains 'a foreign subscription inside an az rest URL is refused' "$out" "subscription '${other_guid}' is not in tenant"
+out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=$other_guid az_tech rest --url "https://management.azure.com/subscriptions/${mine_guid}/resourcegroups")"
+assert_contains 'a subscription in the BRK Tech tenant inside a URL passes' "$out" "az-args=rest --url https://management.azure.com/subscriptions/${mine_guid}"
 
 printf '\n=== the tenant id must come from the env file ===\n'
 write_env "${tmp}/brktech-notenant2.env" "BRK_TECH_OPS_DIR=${tmp}/ops"
@@ -243,9 +262,22 @@ out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run -p)"
 assert_contains 'the session wrapper starts in the ops dir, not the caller dir' "$out" "wrapper-cwd=${ops_real}"
 assert_contains 'claude runs in the ops dir' "$out" "cwd=${ops_real}"
 assert_contains 'the arguments are forwarded' "$out" 'args=-p'
-# A relative env path is resolved against the caller before the cd, so the second load still works.
-out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV=brktech.env pub_run)"
-assert_contains 'a relative BRK_TECH_AZURE_ENV still works after the cd' "$out" "cwd=${ops_real}"
+# Relative configured paths are refused (the launcher reads them again after the cd).
+rel_rc=0
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV=brktech.env pub_run)" || rel_rc=$?
+assert_contains 'a relative BRK_TECH_AZURE_ENV is refused' "$out" 'must be an absolute path'
+assert_contains 'with a non-zero exit' "rc=${rel_rc}" 'rc=1'
+write_env "${tmp}/brktech-rel-ops.env" 'BRK_TECH_TENANT_ID=tenant-tech' 'BRK_TECH_OPS_DIR=ops'
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-rel-ops.env" pub_run)" || true
+assert_contains 'a relative BRK_TECH_OPS_DIR is refused' "$out" 'must be absolute paths'
+write_env "${tmp}/brktech-rel-az.env" 'BRK_TECH_TENANT_ID=tenant-tech' "BRK_TECH_OPS_DIR=${tmp}/ops" 'BRK_TECH_AZURE_CONFIG_DIR=azdir'
+out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-rel-az.env" pub_run)" || true
+assert_contains 'a relative BRK_TECH_AZURE_CONFIG_DIR is refused' "$out" 'must be absolute paths'
+rel_gw_rc=0
+out="$(cd "${tmp}" && BRK_COMMONS_LLM_GATEWAY_ENV=gateway.env BRK_TECH_AZURE_ENV="${tmp}/brktech.env" FAKE_AZ_TENANT=tenant-tech claude-brk-tech 2>&1)" || rel_gw_rc=$?
+assert_contains 'a relative BRK_COMMONS_LLM_GATEWAY_ENV is refused' "$out" 'must be an absolute path'
+assert_contains 'with a non-zero exit' "rc=${rel_gw_rc}" 'rc=1'
+assert_not_contains 'claude never ran' "$out" 'args='
 pub_rc=0
 out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-noops.env" pub_run)" || pub_rc=$?
 assert_contains 'a missing ops clone is refused by the public function' "$out" 'no-such-dir does not exist'

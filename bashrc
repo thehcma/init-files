@@ -3055,6 +3055,10 @@ function claude-bhe()
 function _init_files_check_env_file()
 {
     local label="$1" env_file="$2"
+    if [[ "$env_file" != /* ]]; then
+        echo "${label}: ${env_file} must be an absolute path" >&2
+        return 1
+    fi
     if [[ ! -r "$env_file" ]]; then
         echo "${label}: cannot read ${env_file}" >&2
         return 1
@@ -3111,8 +3115,9 @@ function claude-brk-commons()
 # dir so it never mixes with the default ~/.azure. The tenant id is NOT tracked: it comes from a local
 # user-only env file (BRK_TECH_AZURE_ENV, default ~/.config/brk-tech/azure.env) that sets
 # BRK_TECH_TENANT_ID and, optionally, BRK_TECH_AZURE_CONFIG_DIR (default ~/.azure-brktech) and
-# BRK_TECH_OPS_DIR (default ~/work/brk-tech/repos/brk-tech-ops). The tenant id must come from that
-# file: an inherited BRK_TECH_TENANT_ID is dropped first, so a stale shell value can never pass.
+# BRK_TECH_OPS_DIR (default ~/work/brk-tech/repos/brk-tech-ops); every path (the env files and these
+# two directories) must be absolute, because the launcher changes directory and reads them again. The
+# tenant id must come from that file: an inherited BRK_TECH_TENANT_ID is dropped first, so a stale shell value can never pass.
 # Sets AZURE_CONFIG_DIR and BRK_TECH_OPS_DIR in the current (sub)shell, so call it inside one.
 function _init_files_brk_tech_az_env()
 {
@@ -3129,6 +3134,10 @@ function _init_files_brk_tech_az_env()
     fi
     export AZURE_CONFIG_DIR="${BRK_TECH_AZURE_CONFIG_DIR:-${HOME}/.azure-brktech}"
     BRK_TECH_OPS_DIR="${BRK_TECH_OPS_DIR:-${HOME}/work/brk-tech/repos/brk-tech-ops}"
+    if [[ "$AZURE_CONFIG_DIR" != /* || "$BRK_TECH_OPS_DIR" != /* ]]; then
+        echo "${label}: BRK_TECH_AZURE_CONFIG_DIR and BRK_TECH_OPS_DIR must be absolute paths (got '${AZURE_CONFIG_DIR}' and '${BRK_TECH_OPS_DIR}')" >&2
+        return 1
+    fi
     # A stale tenant/subscription override from the shell would point az at another tenant.
     unset AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET
 }
@@ -3150,34 +3159,56 @@ function _init_files_brk_tech_az_guard()
     printf '%s %s\n' "$tenant" "$user"
 }
 
-# az against the BRK Tech tenant only. login, logout, version, help and the `account` group
-# (account set/list/show: how a wrong default subscription is repaired) run unguarded; everything
-# else refuses unless the signed-in tenant is the BRK Tech one and every explicit --subscription
-# also belongs to it. Only the long --subscription form is checked: `-s` means other things in
-# other az command groups (--slot, --server), so it cannot be read safely.
+# Refuse when any subscription the command names does not belong to the BRK Tech tenant: an explicit
+# --subscription VALUE / --subscription=VALUE, or a /subscriptions/<guid> inside any argument (which
+# covers `--ids` and `az rest --url`). The short `-s` is not read: other az command groups use it for
+# --slot and --server. Needs AZURE_CONFIG_DIR and BRK_TECH_TENANT_ID set.
+function _init_files_brk_tech_az_check_subscriptions()
+{
+    local prev="" arg sub sub_tenant rest
+    local -a subs=()
+    for arg in "$@"; do
+        [[ "$prev" == "--subscription" ]] && subs+=("$arg")
+        [[ "$arg" == --subscription=* ]] && subs+=("${arg#--subscription=}")
+        rest="$arg"
+        while [[ "$rest" =~ /subscriptions/([0-9A-Fa-f-]{36}) ]]; do
+            subs+=("${BASH_REMATCH[1]}")
+            rest="${rest#*"${BASH_REMATCH[0]}"}"
+        done
+        prev="$arg"
+    done
+    for sub in ${subs[@]+"${subs[@]}"}; do
+        sub_tenant="$(command az account show --subscription "$sub" --query tenantId -o tsv 2> /dev/null)" || sub_tenant=""
+        if [[ "$sub_tenant" != "$BRK_TECH_TENANT_ID" ]]; then
+            echo "az-brk-tech: subscription '${sub}' is not in tenant ${BRK_TECH_TENANT_ID} (found '${sub_tenant:-unknown}'); refusing" >&2
+            return 1
+        fi
+    done
+}
+
+# az against the BRK Tech tenant only. login, logout, version, help and `account set|list|show|clear`
+# (how a wrong default subscription is repaired) run unguarded; everything else, including the other
+# `account` commands that change things (lock, management-group, alias), refuses unless the signed-in
+# tenant is the BRK Tech one and every subscription the command names also belongs to it. A tenant
+# the config dir holds credentials for but that is not named by a subscription id (for example an
+# `az rest` URL without one) is not checked.
 function _init_files_az_brk_tech_run()
 {
     (
         _init_files_brk_tech_az_env az-brk-tech || return 1
+        local guarded=1
         case "${1:-}" in
-            login | logout | account | version | --version | help | --help | -h | "") ;;
-            *)
-                _init_files_brk_tech_az_guard az-brk-tech > /dev/null || return 1
-                local prev="" arg sub sub_tenant
-                for arg in "$@"; do
-                    sub=""
-                    [[ "$prev" == "--subscription" ]] && sub="$arg"
-                    [[ "$arg" == --subscription=* ]] && sub="${arg#--subscription=}"
-                    prev="$arg"
-                    [[ -z "$sub" ]] && continue
-                    sub_tenant="$(command az account show --subscription "$sub" --query tenantId -o tsv 2> /dev/null)" || sub_tenant=""
-                    if [[ "$sub_tenant" != "$BRK_TECH_TENANT_ID" ]]; then
-                        echo "az-brk-tech: subscription '${sub}' is not in tenant ${BRK_TECH_TENANT_ID} (found '${sub_tenant:-unknown}'); refusing" >&2
-                        return 1
-                    fi
-                done
+            login | logout | version | --version | help | --help | -h | "") guarded=0 ;;
+            account)
+                case "${2:-}" in
+                    set | list | show | clear) guarded=0 ;;
+                esac
                 ;;
         esac
+        if ((guarded)); then
+            _init_files_brk_tech_az_guard az-brk-tech > /dev/null || return 1
+            _init_files_brk_tech_az_check_subscriptions "$@" || return 1
+        fi
         command az "$@"
     )
 }
@@ -3207,35 +3238,27 @@ function _init_files_claude_brk_tech_run()
     )
 }
 
-# Print BRK_TECH_OPS_DIR as the env file defines it (default included) as an absolute path, without
-# touching this shell.
+# Print BRK_TECH_OPS_DIR as the env file defines it (default included), without touching this shell.
 function _init_files_brk_tech_ops_dir()
 {
     (
         _init_files_brk_tech_az_env "$1" > /dev/null || return 1
-        [[ -d "$BRK_TECH_OPS_DIR" ]] || {
-            printf '%s\n' "$BRK_TECH_OPS_DIR"
-            return 0
-        }
-        (cd "$BRK_TECH_OPS_DIR" && pwd -P)
+        printf '%s\n' "$BRK_TECH_OPS_DIR"
     )
 }
 
 # The session wrapper watches the session file under the caller's PWD, so the ops directory must be
-# the working directory before it starts, not only inside the runner. Relative paths are made absolute
-# first (the env file and the ops dir are read again after the cd), and the cd happens in a subshell.
+# the working directory before it starts, not only inside the runner. The cd happens in a subshell.
+# Every configured path is required to be absolute (the runner reads them again after the cd).
 function claude-brk-tech()
 {
-    local ops env_file
-    env_file="${BRK_TECH_AZURE_ENV:-${HOME}/.config/brk-tech/azure.env}"
-    [[ "$env_file" == /* ]] || env_file="${PWD}/${env_file}"
-    ops="$(BRK_TECH_AZURE_ENV="$env_file" _init_files_brk_tech_ops_dir claude-brk-tech)" || return 1
+    local ops
+    ops="$(_init_files_brk_tech_ops_dir claude-brk-tech)" || return 1
     if [[ ! -d "$ops" ]]; then
         echo "claude-brk-tech: ${ops} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
         return 1
     fi
     (
-        export BRK_TECH_AZURE_ENV="$env_file" BRK_TECH_OPS_DIR="$ops"
         cd "$ops" || return 1
         _init_files_run_session_agent claude _init_files_claude_brk_tech_run "$@"
     )
