@@ -264,6 +264,23 @@ assert_contains 'an inherited tenant id is not accepted' "$out" 'BRK_TECH_TENANT
 assert_contains 'with a non-zero exit' "rc=${inherit_rc}" 'rc=1'
 assert_not_contains 'az never ran' "$out" 'az-args='
 
+# The readonly binding is declared in a function run in a command substitution, so it cannot reach this shell.
+readonly_run()
+{
+    # shellcheck disable=SC2034  # read by the sourced function under test
+    readonly BRK_TECH_TENANT_ID=tenant-other
+    FAKE_AZ_TENANT=tenant-other BRK_TECH_AZURE_ENV="${tmp}/brktech-notenant2.env" _init_files_az_brk_tech_run group list 2>&1
+}
+ro_rc=0
+out="$(readonly_run)" || ro_rc=$?
+assert_contains 'a readonly inherited tenant id is refused, not used' "$out" 'cannot reset BRK_TECH_TENANT_ID'
+assert_contains 'with a non-zero exit' "rc=${ro_rc}" 'rc=1'
+assert_not_contains 'az never ran for the readonly tenant id' "$out" 'az-args='
+pre_rc=0
+out="$(FAKE_AZ_TENANT=tenant-other BRK_TECH_TENANT_ID=tenant-other BRK_TECH_AZURE_ENV="${tmp}/brktech-notenant2.env" _init_files_az_brk_tech_run group list 2>&1)" || pre_rc=$?
+assert_contains 'a tenant id from a call prefix is not accepted' "$out" 'BRK_TECH_TENANT_ID missing'
+assert_contains 'with a non-zero exit' "rc=${pre_rc}" 'rc=1'
+
 printf '\n=== the public claude-brk-tech function ===\n'
 pub_run()
 {
@@ -295,8 +312,10 @@ out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-noops.env" pub_run)" ||
 assert_contains 'a missing ops clone is refused by the public function' "$out" 'no-such-dir does not exist'
 assert_contains 'with a non-zero exit' "rc=${pub_rc}" 'rc=1'
 assert_not_contains 'the wrapper never started' "$out" 'wrapper-cwd='
-here="$(pwd -P)"
-(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run > /dev/null)
-assert_contains 'the caller directory is unchanged' "cwd=$(pwd -P)" "cwd=${here}"
+# Checked inside the subshell, after pub_run: a regression that drops claude-brk-tech's own subshell would
+# leave this directory changed, which a check outside the subshell cannot see.
+inner_cwd="$(cd "${tmp}" && before="$(pwd -P)" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run > /dev/null; printf 'before=%s after=%s' "$before" "$(pwd -P)")"
+assert_contains 'claude-brk-tech leaves the caller directory unchanged' "$inner_cwd" "after=$(cd "${tmp}" && pwd -P)"
+assert_contains 'and the directory was the caller one before' "$inner_cwd" "before=$(cd "${tmp}" && pwd -P)"
 
 test_summary

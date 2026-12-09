@@ -3101,7 +3101,7 @@ function _init_files_claude_brk_commons_run()
 {
     (
         _init_files_claude_clear_env
-        _init_files_load_brk_commons_gateway claude-brk-commons || exit 1
+        _init_files_load_brk_commons_gateway claude-brk-commons || return 1
         command claude "$@"
     )
 }
@@ -3123,7 +3123,15 @@ function _init_files_brk_tech_az_env()
 {
     local label="$1" env_file="${BRK_TECH_AZURE_ENV:-${HOME}/.config/brk-tech/azure.env}"
     _init_files_check_env_file "$label" "$env_file" || return 1
-    unset BRK_TECH_TENANT_ID
+    # A checked reset, not `unset`: a readonly inherited binding survives `unset` and assigning to it aborts
+    # the shell, so refuse it here rather than let an inherited tenant id pass the guard.
+    case "$(declare -p BRK_TECH_TENANT_ID 2> /dev/null)" in
+        "declare -"*r*" BRK_TECH_TENANT_ID"*)
+            echo "${label}: cannot reset BRK_TECH_TENANT_ID (it is readonly in this shell)" >&2
+            return 1
+            ;;
+    esac
+    BRK_TECH_TENANT_ID=""
     set -a
     # shellcheck disable=SC1090
     . "$env_file" || return 1
