@@ -10572,11 +10572,12 @@ function _init_files_grok_is_session_launch()
     [[ $# -eq 0 ]] && return 0
     for a in "$@"; do
         case "$prev" in
-            --add-dir|--agent|--agents|--allow|--cwd|--debug-file|--deny|\
-            --disallowed-tools|--json-schema|--leader-socket|--model|-m|--max-turns|\
-            --output-format|--permission-mode|--prompt-file|--prompt-json|\
-            --reasoning-effort|--effort|--rules|--sandbox|--system-prompt|\
-            --system-prompt-file|--system-prompt-override|--tools|--worktree-ref|--ref)
+            --add-dir|--agent|--agents|--allow|--allowed-tools|--allowedTools|--cwd|\
+            --debug-file|--deny|--disallowed-tools|--disallowedTools|--json-schema|\
+            --leader-socket|--model|-m|--max-turns|--output-format|--permission-mode|\
+            --prompt-file|--prompt-json|--reasoning-effort|--effort|--rules|--sandbox|\
+            --single|-p|--system-prompt|--system-prompt-file|--system-prompt-override|\
+            --tools|--worktree|-w|--worktree-ref|--ref)
                 prev=""
                 continue
                 ;;
@@ -10660,7 +10661,8 @@ function _init_files_ensure_grok_iterm_statusline()
     py="$(_init_files_python3)" || return 0
     # The statusline hook is a child of grok, so it inherits this.
     export INIT_FILES_PYTHON3="$py"
-    "$py" - "$cfg" "$cmd" <<'PY' || return 0
+    # -I: do not put the caller's cwd on sys.path (a json.py there would run).
+    "$py" -I - "$cfg" "$cmd" <<'PY' || return 0
 import fcntl, json, os, sys
 
 def strip_comment(line):

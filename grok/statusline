@@ -29,7 +29,8 @@ if [[ -f "$py" ]] && grep -q xcode-select "$py" 2>/dev/null; then
 fi
 
 export _INIT_FILES_STATUSLINE_PAYLOAD="$payload"
-label="$("$py" - <<'PY'
+# -I: do not put the project directory on sys.path.
+label="$("$py" -I - <<'PY'
 import json, os, sys
 
 raw = os.environ.get("_INIT_FILES_STATUSLINE_PAYLOAD", "")

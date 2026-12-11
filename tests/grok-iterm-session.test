@@ -68,6 +68,10 @@ if _init_files_grok_is_session_launch agent; then pass_case 'grok agent is a ses
 if _init_files_grok_is_session_launch models; then fail_case 'models is not a session'; else pass_case 'models is not a session'; fi
 if _init_files_grok_is_session_launch --help; then fail_case 'help flag is not a session'; else pass_case 'help flag is not a session'; fi
 if _init_files_grok_is_session_launch --cwd /tmp models; then fail_case 'cwd plus models is not a session'; else pass_case 'cwd plus models is not a session'; fi
+if _init_files_grok_is_session_launch -p update; then pass_case 'single-turn prompt is a session'; else fail_case 'single-turn prompt is a session'; fi
+if _init_files_grok_is_session_launch --single update; then pass_case 'single flag prompt is a session'; else fail_case 'single flag prompt is a session'; fi
+if _init_files_grok_is_session_launch --worktree models; then pass_case 'worktree name is a session'; else fail_case 'worktree name is a session'; fi
+if _init_files_grok_is_session_launch --debug models; then fail_case 'boolean flag plus models is not a session'; else pass_case 'boolean flag plus models is not a session'; fi
 
 printf '\n=== statusline config is installed once, and a chosen row is kept ===\n'
 mkdir -p "${tmp}/clone/grok" "${tmp}/home"
