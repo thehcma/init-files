@@ -10611,8 +10611,10 @@ function _init_files_grok_is_session_launch()
 }
 
 # Point Grok's status-line command at grok/statusline when the user has not
-# chosen one. Grok reads [ui.status_line] at startup. An existing table is
-# left alone. Follow one symlink so a linked config.toml is edited at its target.
+# chosen one. Grok reads the setting at startup. An existing status line
+# (table header, dotted key, or status_line = under [ui]) is left alone.
+# Follow one symlink so a linked config.toml is edited at its target.
+# Check and append under one flock so two first launches cannot both append.
 function _init_files_ensure_grok_iterm_statusline()
 {
     local home cfg cmd target dir
@@ -10630,17 +10632,99 @@ function _init_files_ensure_grok_iterm_statusline()
     fi
     cmd="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/grok/statusline"
     [[ -x "$cmd" ]] || return 0
-    if [[ -f "$cfg" ]] && grep -q -F 'init-files/grok/statusline' "$cfg"; then
-        return 0
-    fi
-    if [[ -f "$cfg" ]] && grep -q -F '[ui.status_line]' "$cfg"; then
-        return 0
-    fi
-    mkdir -p "$(dirname "$cfg")" 2>/dev/null || return 0
-    {
-        printf '\n'
-        printf '%s\n' '[ui.status_line]' 'type = "command"' "command = \"${cmd}\""
-    } >> "$cfg" 2>/dev/null || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$cfg" "$cmd" <<'PY' || return 0
+import fcntl, json, os, sys
+
+def strip_comment(line):
+    out = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "#":
+            break
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+def table_parts(header):
+    name = header.strip()
+    if name.startswith("[[") and name.endswith("]]"):
+        name = name[2:-2]
+    elif name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    else:
+        return None
+    return [part.strip().strip('"').strip("'") for part in name.split(".") if part.strip()]
+
+def is_status_line(parts):
+    return len(parts) >= 2 and parts[0] == "ui" and parts[1] == "status_line"
+
+def has_ui_status_line(text):
+    table = []
+    for raw in text.splitlines():
+        line = strip_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            parts = table_parts(line)
+            if parts is None:
+                continue
+            table = parts
+            if is_status_line(table):
+                return True
+            continue
+        key = line.split("=", 1)[0].strip().strip('"').strip("'")
+        if not key:
+            continue
+        kparts = [part.strip() for part in key.split(".") if part.strip()]
+        if is_status_line(table + kparts):
+            return True
+    return False
+
+def main():
+    path, cmd = sys.argv[1], sys.argv[2]
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        if "init-files/grok/statusline" in text or has_ui_status_line(text):
+            return
+        payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd) + "\n"
+        os.write(fd, payload.encode())
+    finally:
+        os.close(fd)
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write("grok: could not update status line config: %s\n" % exc)
+    sys.exit(0)
+PY
 }
 
 # Run Grok, show its short session id in the iTerm pane while it is alive, and

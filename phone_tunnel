@@ -327,7 +327,8 @@ phone_tunnel_check_identity()
         init_files_warn "no ${key}.pub, so the agent cannot be checked in advance"
         return 0
     fi
-    if ! ssh-add -l 2> /dev/null | grep -qF "$fp"; then
+    # Here-string: grep -q in a pipe races under pipefail (SC2337).
+    if ! grep -qF "$fp" <<< "$(ssh-add -l 2> /dev/null || true)"; then
         init_files_die 2 "that key is not loaded in ssh-agent. Load it (it asks for its passphrase), then retry: ssh-add ${key}"
     fi
 }
@@ -368,6 +369,9 @@ phone_tunnel_main()
     fi
     port_given="$port"
     [[ -n "$port" ]] || port="$(phone_tunnel_state_get port)"
+    # Assigned in lib/phone_tunnel. The source above is SC1091, so shellcheck
+    # cannot see that assignment.
+    # shellcheck disable=SC2154
     [[ -n "$port" ]] || port="$phone_tunnel_default_port"
     phone_tunnel_valid_port "$port" || init_files_die "invalid port: ${port}"
     phone_tunnel_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"

@@ -403,7 +403,8 @@ is_macos_admin_user()
         dseditgroup -o checkmember -m "$user" admin >/dev/null 2>&1 && return 0
         return 1
     fi
-    id -Gn 2>/dev/null | grep -qw admin
+    # Here-string: grep -q in a pipe races under pipefail (SC2337).
+    grep -qw admin <<< "$(id -Gn 2>/dev/null || true)"
 }
 
 # Run gh auth login when not already authenticated.
@@ -902,7 +903,7 @@ EOF
     key_loaded=0
     if [[ -n "$ssh_keygen_cmd" ]]; then
         fingerprint=$("$ssh_keygen_cmd" -lf "$key_path" 2>/dev/null | awk '{print $2}')
-        if [[ -n "$fingerprint" ]] && "$ssh_add_cmd" -l 2>/dev/null | grep -qF "$fingerprint"; then
+        if [[ -n "$fingerprint" ]] && grep -qF "$fingerprint" <<< "$("$ssh_add_cmd" -l 2>/dev/null || true)"; then
             key_loaded=1
         fi
     fi
@@ -954,7 +955,7 @@ try_github_ssh_identity()
     fi
 
     out=$(ssh "${ssh_opts[@]}" -T git@github.com 2>&1) || true
-    if printf '%s\n' "$out" | grep -qiE 'successfully authenticated|Hi .+!'; then
+    if grep -qiE 'successfully authenticated|Hi .+!' <<< "$out"; then
         github_key="$key_path"
         log "OK       $out"
         log "OK       GitHub SSH via ${key_path/#$HOME/~}"
@@ -1348,7 +1349,9 @@ print_verify_summary()
     else
         instead=$(git config --global --get "url.${github_insteadof_to}.insteadof" 2>/dev/null || true)
         printf 'GitHub:   SSH mode (insteadOf=%s)\n' "${instead:-unset}"
-        if ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com 2>&1 | grep -qiE 'successfully authenticated|Hi .+!'; then
+        # ssh -T exits 1 after a successful auth, so match the message.
+        # A pipe would hide that match under pipefail (SC2337).
+        if grep -qiE 'successfully authenticated|Hi .+!' <<< "$(ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com 2>&1 || true)"; then
             printf '          ssh -T: OK\n'
         else
             printf '          ssh -T: FAIL (run: cache_ssh && ssh -T git@github.com)\n'

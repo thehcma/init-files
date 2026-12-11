@@ -16,7 +16,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline; do
+for fn in _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -82,8 +82,101 @@ cfg="$(<"${tmp}/home/config.toml")"
 assert_contains 'installs the command' "$cfg" "command = \"${tmp}/clone/grok/statusline\""
 assert_eq 'appends the table only once' "$(grep -c '\[ui.status_line\]' "${tmp}/home/config.toml")" '1'
 
+kept="$(<"${tmp}/home/config.toml")"
 printf '%s\n' '[ui.status_line]' 'type = "builtin"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
-assert_not_contains 'an existing status line is left alone' "$(<"${tmp}/home/config.toml")" 'init-files/grok/statusline'
+assert_eq 'an existing status line table is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ui]' 'status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an inline status_line under [ui] is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' 'ui.status_line.type = "command"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a dotted status line key is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ ui.status_line ]' 'type = "builtin"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a spaced status line header is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '# [ui.status_line]' '[ui]' 'note = "keep [ui.status_line] in a string"' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_contains 'a comment or string does not count as a status line' "$(<"${tmp}/home/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+
+mkdir -p "${tmp}/real" "${tmp}/linked"
+printf '%s\n' '[ui]' 'x = 1' >"${tmp}/real/config.toml"
+ln -s ../real/config.toml "${tmp}/linked/config.toml"
+GROK_HOME="${tmp}/linked"
+_init_files_ensure_grok_iterm_statusline
+assert_contains 'a relative symlink is edited at its target' "$(<"${tmp}/real/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+if [[ -L "${tmp}/linked/config.toml" ]]; then
+    pass_case 'the config path stays a symlink'
+else
+    fail_case 'the config path stays a symlink'
+fi
+GROK_HOME="${tmp}/home"
+
+printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline &
+_init_files_ensure_grok_iterm_statusline &
+wait
+assert_eq 'two first launches append one table' "$(grep -c '\[ui.status_line\]' "${tmp}/home/config.toml")" '1'
+
+printf '\n=== grok() owns the pane only for a session ===\n'
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/grok" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"${GROK_STUB_LOG:?}"
+exit 4
+EOF
+chmod +x "${tmp}/bin/grok"
+export PATH="${tmp}/bin:${PATH}"
+export GROK_STUB_LOG="${tmp}/direct"
+chrome_log="${tmp}/chrome"
+_init_files_run_agent_with_chrome_cleanup()
+{
+    printf '%s\n' "${init_files_iterm_agent_active-}" >>"$chrome_log"
+    return 9
+}
+
+export init_files_iterm_agent_active=prior
+: >"$chrome_log"
+: >"$GROK_STUB_LOG"
+rc=0
+grok --resume id || rc=$?
+assert_eq 'a session returns the chrome helper status' "$rc" '9'
+assert_eq 'a session marks the pane active while it runs' "$(head -n 1 "$chrome_log")" '1'
+assert_eq 'a session restores the previous active flag' "${init_files_iterm_agent_active}" 'prior'
+assert_eq 'a session does not exec grok directly' "$(cat "$GROK_STUB_LOG")" ''
+
+unset init_files_iterm_agent_active
+: >"$chrome_log"
+rc=0
+grok || rc=$?
+assert_eq 'a bare grok returns the chrome helper status' "$rc" '9'
+if [[ -z "${init_files_iterm_agent_active+x}" ]]; then
+    pass_case 'a bare grok clears the active flag it set'
+else
+    fail_case 'a bare grok clears the active flag it set'
+fi
+
+export init_files_iterm_agent_active=prior
+: >"$chrome_log"
+: >"$GROK_STUB_LOG"
+rc=0
+grok models || rc=$?
+assert_eq 'models runs the binary' "$rc" '4'
+assert_eq 'models does not touch the pane flag' "$(cat "$chrome_log")" ''
+assert_eq 'models leaves the previous active flag' "${init_files_iterm_agent_active}" 'prior'
+assert_eq 'models forwards the subcommand' "$(cat "$GROK_STUB_LOG")" 'models'
+
+# The first install in this section is still the one-shot append.
+assert_contains 'the first install is still present' "$kept" "command = \"${tmp}/clone/grok/statusline\""
 
 test_summary
