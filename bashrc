@@ -10610,14 +10610,39 @@ function _init_files_grok_is_session_launch()
     return 0
 }
 
+# True when this file is the macOS Command Line Tools stub. Running that
+# stub opens an install dialog, so callers must skip it.
+function _init_files_python_is_clt_stub()
+{
+    [[ -f "${1:-}" ]] && grep -q xcode-select "$1" 2>/dev/null
+}
+
+# Recorded init_tool_python3, else the first python3 on PATH. Never the stub.
+function _init_files_python3()
+{
+    local py="${init_tool_python3:-}"
+    if [[ -n "$py" && -x "$py" ]] && ! _init_files_python_is_clt_stub "$py"; then
+        printf '%s' "$py"
+        return 0
+    fi
+    py="$(command -v python3 2>/dev/null || true)"
+    if [[ -n "$py" && -x "$py" ]] && ! _init_files_python_is_clt_stub "$py"; then
+        printf '%s' "$py"
+        return 0
+    fi
+    return 1
+}
+
 # Point Grok's status-line command at grok/statusline when the user has not
-# chosen one. Grok reads the setting at startup. An existing status line
-# (table header, dotted key, or status_line = under [ui]) is left alone.
-# Follow one symlink so a linked config.toml is edited at its target.
-# Check and append under one flock so two first launches cannot both append.
+# chosen one. Grok reads the setting at startup. An existing status line is
+# left alone, including a quoted dotted key and status_line inside an inline
+# ui table. An inline ui = { ... } is never extended: TOML would reject a
+# later [ui.status_line] header. Follow one symlink so a linked config.toml
+# is edited at its target. Check and append under one flock so two first
+# launches cannot both append.
 function _init_files_ensure_grok_iterm_statusline()
 {
-    local home cfg cmd target dir
+    local home cfg cmd target dir py
     home="${GROK_HOME:-$HOME/.grok}"
     cfg="${home}/config.toml"
     if [[ -L "$cfg" ]]; then
@@ -10632,8 +10657,10 @@ function _init_files_ensure_grok_iterm_statusline()
     fi
     cmd="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/grok/statusline"
     [[ -x "$cmd" ]] || return 0
-    command -v python3 >/dev/null 2>&1 || return 0
-    python3 - "$cfg" "$cmd" <<'PY' || return 0
+    py="$(_init_files_python3)" || return 0
+    # The statusline hook is a child of grok, so it inherits this.
+    export INIT_FILES_PYTHON3="$py"
+    "$py" - "$cfg" "$cmd" <<'PY' || return 0
 import fcntl, json, os, sys
 
 def strip_comment(line):
@@ -10663,6 +10690,43 @@ def strip_comment(line):
         i += 1
     return "".join(out)
 
+def dotted_parts(name):
+    parts = []
+    buf = []
+    quote = ""
+    i = 0
+    while i < len(name):
+        c = name[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(name):
+                buf.append(name[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            i += 1
+            continue
+        if c == ".":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    return parts
+
 def table_parts(header):
     name = header.strip()
     if name.startswith("[[") and name.endswith("]]"):
@@ -10671,12 +10735,15 @@ def table_parts(header):
         name = name[1:-1]
     else:
         return None
-    return [part.strip().strip('"').strip("'") for part in name.split(".") if part.strip()]
+    return dotted_parts(name)
 
 def is_status_line(parts):
     return len(parts) >= 2 and parts[0] == "ui" and parts[1] == "status_line"
 
-def has_ui_status_line(text):
+# present: a status line is already set.
+# blocked: ui is an inline table, which a later [ui.status_line] cannot extend.
+# absent: safe to append our table.
+def classify_status_line(text):
     table = []
     for raw in text.splitlines():
         line = strip_comment(raw).strip()
@@ -10688,15 +10755,17 @@ def has_ui_status_line(text):
                 continue
             table = parts
             if is_status_line(table):
-                return True
+                return "present"
             continue
-        key = line.split("=", 1)[0].strip().strip('"').strip("'")
-        if not key:
+        if "=" not in line:
             continue
-        kparts = [part.strip() for part in key.split(".") if part.strip()]
+        key, value = line.split("=", 1)
+        kparts = dotted_parts(key.strip())
         if is_status_line(table + kparts):
-            return True
-    return False
+            return "present"
+        if not table and kparts == ["ui"] and value.strip().startswith("{"):
+            return "blocked"
+    return "absent"
 
 def main():
     path, cmd = sys.argv[1], sys.argv[2]
@@ -10712,7 +10781,7 @@ def main():
                 break
             chunks.append(chunk)
         text = b"".join(chunks).decode("utf-8", "replace")
-        if "init-files/grok/statusline" in text or has_ui_status_line(text):
+        if "init-files/grok/statusline" in text or classify_status_line(text) != "absent":
             return
         payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd) + "\n"
         os.write(fd, payload.encode())

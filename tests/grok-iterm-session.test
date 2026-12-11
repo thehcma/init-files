@@ -16,7 +16,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
+for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -107,6 +107,50 @@ printf '%s\n' '# [ui.status_line]' '[ui]' 'note = "keep [ui.status_line] in a st
 _init_files_ensure_grok_iterm_statusline
 assert_contains 'a comment or string does not count as a status line' "$(<"${tmp}/home/config.toml")" \
     "command = \"${tmp}/clone/grok/statusline\""
+
+printf '%s\n' 'ui = { mouse_reporting_toggle = true }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an inline ui table is not extended' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' 'ui = { status_line = { type = "disabled" } }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'status_line inside an inline ui table is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '"ui"."status_line" = { type = "command", command = "custom" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a quoted dotted status line is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+py_log="${tmp}/python-used"
+mkdir -p "${tmp}/bin"
+real_python="$(command -v python3)"
+real_python_q="$(printf '%q' "$real_python")"
+cat >"${tmp}/bin/python3" <<EOF
+#!/bin/bash
+printf '%s\n' "\$0" >>"\${PYTHON_USED:?}"
+exec ${real_python_q} "\$@"
+EOF
+chmod +x "${tmp}/bin/python3"
+stub="${tmp}/python-stub"
+printf '%s\n' '#!/bin/bash' 'echo xcode-select' >"$stub"
+chmod +x "$stub"
+export PYTHON_USED="$py_log"
+export init_tool_python3="$stub"
+: >"$py_log"
+printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
+PATH="${tmp}/bin:${PATH}" _init_files_ensure_grok_iterm_statusline
+assert_eq 'the Command Line Tools stub is skipped for the PATH interpreter' "$(cat "$py_log")" "${tmp}/bin/python3"
+assert_contains 'PATH python is used when the recorded one is the stub' "$(<"${tmp}/home/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+: >"$py_log"
+export init_tool_python3="${tmp}/bin/python3"
+printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'the recorded interpreter edits the config' "$(cat "$py_log")" "${tmp}/bin/python3"
+unset init_tool_python3 PYTHON_USED
+rm -f "${tmp}/bin/python3"
 
 mkdir -p "${tmp}/real" "${tmp}/linked"
 printf '%s\n' '[ui]' 'x = 1' >"${tmp}/real/config.toml"

@@ -15,12 +15,21 @@
 payload="$(cat || true)"
 [[ -n "$payload" ]] || exit 0
 
-if ! command -v python3 >/dev/null 2>&1; then
+# Prefer the interpreter the grok wrapper recorded. Fall back to PATH.
+# Never run the macOS Command Line Tools stub (it opens an install dialog).
+py="${INIT_FILES_PYTHON3:-}"
+if [[ -z "$py" || ! -x "$py" ]]; then
+    py="$(command -v python3 2>/dev/null || true)"
+fi
+if [[ -z "$py" || ! -x "$py" ]]; then
+    exit 0
+fi
+if [[ -f "$py" ]] && grep -q xcode-select "$py" 2>/dev/null; then
     exit 0
 fi
 
 export _INIT_FILES_STATUSLINE_PAYLOAD="$payload"
-label="$(python3 - <<'PY'
+label="$("$py" - <<'PY'
 import json, os, sys
 
 raw = os.environ.get("_INIT_FILES_STATUSLINE_PAYLOAD", "")
