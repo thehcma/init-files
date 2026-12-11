@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Tests for pipx uv recovery: interpreter health + uninstall/install path.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+bashrc="${root}/bashrc"
+
+printf '\n=== static: helpers + call sites ===\n'
+text="$(<"$bashrc")"
+assert_contains 'defines pipx_venv_needs_reinstall' "$text" 'function pipx_venv_needs_reinstall()'
+assert_contains 'defines pipx_venv_main_package_info' "$text" 'function pipx_venv_main_package_info()'
+assert_contains 'defines pipx_reinstall_broken_package' "$text" 'function pipx_reinstall_broken_package()'
+assert_contains 'compat alias remains' "$text" 'function pipx_venv_missing_pip()'
+# Needles are literal bashrc snippets (include "$…").
+# shellcheck disable=SC2016
+assert_contains 'update_uv uses reinstall helper' "$text" \
+    'pipx_reinstall_broken_package "$package_name" "$tool_path"'
+# shellcheck disable=SC2016
+assert_contains 'strategy selects needs_reinstall' "$text" \
+    'pipx_venv_needs_reinstall "$resolved_uv_path"'
+assert_contains 'hint names helper' "$text" 'pipx_reinstall_broken_package %s'
+
+printf '\n=== behavioral: pipx_venv_needs_reinstall ===\n'
+# shellcheck disable=SC1090
+eval "$(sed -n \
+    '/^function pipx_venv_needs_reinstall()$/,/^}$/p; /^function pipx_venv_missing_pip()$/,/^}$/p' \
+    "$bashrc")"
+
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+
+make_venv_layout()
+{
+    local name="$1"
+    mkdir -p "$tmpdir/pipx/venvs/$name/bin"
+    : >"$tmpdir/pipx/venvs/$name/bin/uv"
+    chmod +x "$tmpdir/pipx/venvs/$name/bin/uv"
+    printf '%s' "$tmpdir/pipx/venvs/$name/bin/uv"
+}
+
+# Healthy: real python + pip available via current interpreter shim.
+healthy="$(make_venv_layout healthy)"
+healthy_dir="${healthy%/bin/uv}"
+ln -sf "$(command -v python3)" "$healthy_dir/bin/python3"
+ln -sf python3 "$healthy_dir/bin/python"
+# Ensure pip module works through this interpreter (shared / system).
+if "$healthy_dir/bin/python" -m pip --version > /dev/null 2>&1; then
+    if pipx_venv_needs_reinstall "$healthy"; then
+        fail_case 'healthy interpreter does not need reinstall'
+    else
+        pass_case 'healthy interpreter does not need reinstall'
+    fi
+else
+    pass_case 'healthy interpreter does not need reinstall (skipped; no pip module)'
+fi
+
+missing="$(make_venv_layout missing)"
+# no python symlink at all
+if pipx_venv_needs_reinstall "$missing"; then
+    pass_case 'missing python needs reinstall'
+else
+    fail_case 'missing python needs reinstall'
+fi
+
+dangling="$(make_venv_layout dangling)"
+dangling_dir="${dangling%/bin/uv}"
+ln -sf /nonexistent/python3.12-missing "$dangling_dir/bin/python3"
+ln -sf python3 "$dangling_dir/bin/python"
+if pipx_venv_needs_reinstall "$dangling"; then
+    pass_case 'dangling python needs reinstall'
+else
+    fail_case 'dangling python needs reinstall'
+fi
+
+# Non-runnable: executable file that exits non-zero / cannot import sys.
+broken_run="$(make_venv_layout brokenrun)"
+broken_dir="${broken_run%/bin/uv}"
+printf '#!/bin/sh\nexit 1\n' >"$broken_dir/bin/python"
+chmod +x "$broken_dir/bin/python"
+if pipx_venv_needs_reinstall "$broken_run"; then
+    pass_case 'non-runnable python needs reinstall'
+else
+    fail_case 'non-runnable python needs reinstall'
+fi
+
+# Compat alias tracks the same result.
+if pipx_venv_missing_pip "$dangling"; then
+    pass_case 'compat alias agrees on dangling'
+else
+    fail_case 'compat alias agrees on dangling'
+fi
+
+printf '\n=== behavioral: pipx_reinstall_broken_package ===\n'
+# shellcheck disable=SC1090
+eval "$(sed -n \
+    '/^function pipx_venv_main_package_info()$/,/^}$/p; /^function pipx_reinstall_broken_package()$/,/^}$/p' \
+    "$bashrc")"
+
+init_tool_python3="$(command -v python3)"
+export init_tool_python3
+PIPX_HOME="$tmpdir/pipx"
+PIPX_BIN_DIR="$tmpdir/bin"
+export PIPX_HOME PIPX_BIN_DIR
+mkdir -p "$PIPX_BIN_DIR"
+
+pipx_log="$tmpdir/pipx.log"
+: >"$pipx_log"
+
+# Invoked indirectly by pipx_reinstall_broken_package.
+# shellcheck disable=SC2329
+pipx()
+{
+    local cmd="${1:-}"
+    shift || true
+    printf '%s' "$cmd" >>"$pipx_log"
+    printf ' %s' "$@" >>"$pipx_log"
+    printf '\n' >>"$pipx_log"
+    case "$cmd" in
+        uninstall)
+            if [[ "${PIPX_UNINSTALL_FAIL:-0}" == "1" ]]; then
+                return 1
+            fi
+            return 0
+            ;;
+        install)
+            if [[ "${PIPX_INSTALL_FAIL:-0}" == "1" ]]; then
+                return 1
+            fi
+            return 0
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+write_metadata()
+{
+    local venv="$1" pinned="$2" package_or_url="$3" pip_args_json="$4"
+    mkdir -p "$venv"
+    cat >"$venv/pipx_metadata.json" <<EOF
+{
+  "main_package": {
+    "package": "uv",
+    "package_or_url": "$package_or_url",
+    "pip_args": $pip_args_json,
+    "pinned": $pinned,
+    "apps": ["uv", "uvx"]
+  }
+}
+EOF
+}
+
+# Fixture: broken venv with apps to stash.
+fixture_venv="$PIPX_HOME/venvs/uv"
+mkdir -p "$fixture_venv/bin" "$PIPX_BIN_DIR"
+printf '#!/bin/sh\necho stashed-uv\n' >"$fixture_venv/bin/uv"
+printf '#!/bin/sh\necho stashed-uvx\n' >"$fixture_venv/bin/uvx"
+chmod +x "$fixture_venv/bin/uv" "$fixture_venv/bin/uvx"
+ln -sf "$fixture_venv/bin/uv" "$PIPX_BIN_DIR/uv"
+ln -sf "$fixture_venv/bin/uvx" "$PIPX_BIN_DIR/uvx"
+write_metadata "$fixture_venv" false 'uv==0.13.14' '["--index-url", "https://example.invalid/simple"]'
+ln -sf /nonexistent/python3.12-missing "$fixture_venv/bin/python"
+
+: >"$pipx_log"
+unset PIPX_UNINSTALL_FAIL PIPX_INSTALL_FAIL
+rc=0
+pipx_reinstall_broken_package uv "$fixture_venv/bin/uv" || rc=$?
+assert_exit_0 'reinstall succeeds with stub pipx' "$rc"
+
+# Expect uninstall then install with recorded source, --python, and pip-args.
+mapfile -t pipx_lines <"$pipx_log"
+assert_eq 'first pipx call is uninstall' "${pipx_lines[0]-}" 'uninstall uv'
+assert_contains 'install uses recorded package_or_url' "${pipx_lines[1]-}" 'install uv==0.13.14'
+assert_contains 'install selects init_tool_python3' "${pipx_lines[1]-}" "--python $init_tool_python3"
+assert_contains 'install forwards pip_args' "${pipx_lines[1]-}" '--pip-args'
+assert_contains 'install forwards index-url' "${pipx_lines[1]-}" 'https://example.invalid/simple'
+if [[ ${#pipx_lines[@]} -eq 2 ]]; then
+    pass_case 'exactly uninstall then install'
+else
+    fail_case "exactly uninstall then install (got ${#pipx_lines[@]} lines)"
+fi
+
+# Uninstall failure must not install.
+: >"$pipx_log"
+PIPX_UNINSTALL_FAIL=1
+rc=0
+pipx_reinstall_broken_package uv "$fixture_venv/bin/uv" || rc=$?
+assert_exit_nonzero 'uninstall failure is non-zero' "$rc"
+mapfile -t pipx_lines <"$pipx_log"
+assert_eq 'only uninstall attempted' "${#pipx_lines[@]}" '1'
+assert_eq 'only uninstall line' "${pipx_lines[0]-}" 'uninstall uv'
+unset PIPX_UNINSTALL_FAIL
+
+# Install failure restores stashed binaries.
+printf '#!/bin/sh\necho stashed-uv\n' >"$fixture_venv/bin/uv"
+printf '#!/bin/sh\necho stashed-uvx\n' >"$fixture_venv/bin/uvx"
+chmod +x "$fixture_venv/bin/uv" "$fixture_venv/bin/uvx"
+ln -sfn "$fixture_venv/bin/uv" "$PIPX_BIN_DIR/uv"
+ln -sfn "$fixture_venv/bin/uvx" "$PIPX_BIN_DIR/uvx"
+: >"$pipx_log"
+PIPX_INSTALL_FAIL=1
+# Simulate uninstall removing the symlinks (real pipx does).
+# shellcheck disable=SC2329
+pipx()
+{
+    local cmd="${1:-}"
+    shift || true
+    printf '%s' "$cmd" >>"$pipx_log"
+    printf ' %s' "$@" >>"$pipx_log"
+    printf '\n' >>"$pipx_log"
+    case "$cmd" in
+        uninstall)
+            rm -f "$PIPX_BIN_DIR/uv" "$PIPX_BIN_DIR/uvx"
+            return 0
+            ;;
+        install)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+rc=0
+pipx_reinstall_broken_package uv "$fixture_venv/bin/uv" || rc=$?
+assert_exit_nonzero 'install failure is non-zero' "$rc"
+if [[ -x "$PIPX_BIN_DIR/uv" && -x "$PIPX_BIN_DIR/uvx" ]]; then
+    pass_case 'failed install restores uv and uvx binaries'
+else
+    fail_case 'failed install restores uv and uvx binaries'
+fi
+got="$("$PIPX_BIN_DIR/uv")"
+assert_eq 'restored uv still runs' "$got" 'stashed-uv'
+unset PIPX_INSTALL_FAIL
+
+# Pinned package refuses before uninstall.
+write_metadata "$fixture_venv" true 'uv' '[]'
+printf '#!/bin/sh\necho stashed-uv\n' >"$fixture_venv/bin/uv"
+chmod +x "$fixture_venv/bin/uv"
+ln -sfn "$fixture_venv/bin/uv" "$PIPX_BIN_DIR/uv"
+: >"$pipx_log"
+# Restore simple stub
+# shellcheck disable=SC2329
+pipx()
+{
+    local cmd="${1:-}"
+    shift || true
+    printf '%s' "$cmd" >>"$pipx_log"
+    printf ' %s' "$@" >>"$pipx_log"
+    printf '\n' >>"$pipx_log"
+    return 0
+}
+rc=0
+out="$(pipx_reinstall_broken_package uv "$fixture_venv/bin/uv" 2>&1)" || rc=$?
+assert_exit_nonzero 'pinned package refuses recovery' "$rc"
+assert_contains 'pinned message names unpin' "$out" 'pipx unpin uv'
+if [[ ! -s "$pipx_log" ]]; then
+    pass_case 'pinned refuse does not call pipx'
+else
+    fail_case "pinned refuse does not call pipx (log=$(cat "$pipx_log"))"
+fi
+
+test_summary

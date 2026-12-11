@@ -4550,7 +4550,7 @@ function detect_uv_update_strategy()
         # shellcheck disable=SC2119
         if ! pipx_is_usable; then
             printf 'pipx-bootstrap\tuv'
-        elif pipx_venv_missing_pip "$resolved_uv_path"; then
+        elif pipx_venv_needs_reinstall "$resolved_uv_path"; then
             printf 'pipx-reinstall\tuv'
         else
             printf 'pipx\tuv'
@@ -7619,7 +7619,12 @@ function pipx_update_command()
     printf 'update_pipx'
 }
 
-function pipx_venv_missing_pip()
+# True when a pipx-managed tool's venv cannot be upgraded in place: broken or
+# missing interpreter (typical after a system Python upgrade), or no usable pip.
+# Formerly pipx_venv_missing_pip — that helper returned false on a dead
+# interpreter, so detect_uv_update_strategy chose "pipx upgrade" and pipx
+# printed "invalid python interpreter".
+function pipx_venv_needs_reinstall()
 {
     local resolved_tool_path venv_dir venv_python
 
@@ -7629,10 +7634,157 @@ function pipx_venv_missing_pip()
 
     venv_dir="${resolved_tool_path%/bin/*}"
     venv_python="$venv_dir/bin/python"
-    [[ -x "$venv_python" ]] || return 1
+
+    # Broken/missing symlink → pipx: "invalid python interpreter"
+    if [[ ! -e "$venv_python" || ! -x "$venv_python" ]]; then
+        return 0
+    fi
+
+    # Present but cannot run (stale binary / loader failure)
+    if ! "$venv_python" -c 'import sys' > /dev/null 2>&1; then
+        return 0
+    fi
 
     "$venv_python" -m pip --version > /dev/null 2>&1 || return 0
     return 1
+}
+
+# Compat alias for older call sites / muscle memory.
+function pipx_venv_missing_pip()
+{
+    pipx_venv_needs_reinstall "$@"
+}
+
+# Print: pinned<TAB>package_or_url<TAB>pip_args_json<TAB>apps_csv for a pipx venv.
+# Returns 1 when metadata is missing or unreadable.
+function pipx_venv_main_package_info()
+{
+    local venv_dir meta py
+
+    venv_dir="${1:-}"
+    [[ -n "$venv_dir" && -d "$venv_dir" ]] || return 1
+    meta="$venv_dir/pipx_metadata.json"
+    [[ -f "$meta" ]] || return 1
+    py="${init_tool_python3:-python3}"
+    command -v "$py" > /dev/null 2>&1 || py=python3
+
+    "$py" - "$meta" <<'PY'
+import json
+import sys
+
+meta = json.load(open(sys.argv[1], encoding="utf-8"))
+main = meta.get("main_package") or {}
+pinned = "1" if main.get("pinned") else "0"
+package_or_url = main.get("package_or_url") or main.get("package") or ""
+pip_args = main.get("pip_args")
+if not isinstance(pip_args, list):
+    pip_args = []
+apps = main.get("apps")
+if not isinstance(apps, list):
+    apps = []
+apps_csv = ",".join(str(a) for a in apps if a)
+print(f"{pinned}\t{package_or_url}\t{json.dumps(pip_args)}\t{apps_csv}")
+PY
+}
+
+# Reinstall a pipx package whose venv interpreter is unusable.
+# Prefers recorded package_or_url / pip_args; refuses pinned installs; stashes
+# exposed app binaries so a failed install can restore them without needing the
+# package on PATH. $1 = package name, $2 = optional resolved tool path.
+function pipx_reinstall_broken_package()
+{
+    local package_name tool_path venv_dir py info pinned package_or_url pip_args_json apps rest
+    local bin_dir stash app src dest pip_args_str install_rc
+    local -a restore_apps=()
+
+    package_name="${1:-}"
+    tool_path="${2:-}"
+    [[ -n "$package_name" ]] || return 1
+
+    py="${init_tool_python3:-python3}"
+    if [[ -n "$tool_path" && "$tool_path" == *"/pipx/venvs/"*"/bin/"* ]]; then
+        venv_dir="${tool_path%/bin/*}"
+    else
+        venv_dir="${PIPX_HOME:-$HOME/.local/share/pipx}/venvs/$package_name"
+    fi
+
+    package_or_url="$package_name"
+    pip_args_json='[]'
+    apps="$package_name"
+    if info="$(pipx_venv_main_package_info "$venv_dir" 2> /dev/null)"; then
+        pinned="${info%%$'\t'*}"
+        rest="${info#*$'\t'}"
+        package_or_url="${rest%%$'\t'*}"
+        rest="${rest#*$'\t'}"
+        pip_args_json="${rest%%$'\t'*}"
+        apps="${rest#*$'\t'}"
+        if [[ "$pinned" == "1" ]]; then
+            printf '%s is pinned; run: pipx unpin %s\n' "$package_name" "$package_name" >&2
+            return 1
+        fi
+        [[ -n "$package_or_url" ]] || package_or_url="$package_name"
+        [[ -n "$apps" ]] || apps="$package_name"
+    fi
+
+    bin_dir="${PIPX_BIN_DIR:-$HOME/.local/bin}"
+    stash="$(mktemp -d "${TMPDIR:-/tmp}/pipx-reinstall.XXXXXX")" || return 1
+
+    # shellcheck disable=SC2206
+    restore_apps=(${apps//,/ })
+    for app in "${restore_apps[@]}"; do
+        [[ -n "$app" ]] || continue
+        src=""
+        if [[ -L "$bin_dir/$app" ]]; then
+            dest="$("$py" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$bin_dir/$app" 2> /dev/null || true)"
+            if [[ -n "$dest" && -x "$dest" && "$dest" == "$venv_dir/"* ]]; then
+                src="$dest"
+            fi
+        elif [[ -x "$venv_dir/bin/$app" ]]; then
+            src="$venv_dir/bin/$app"
+        fi
+        [[ -n "$src" ]] || continue
+        cp -a "$src" "$stash/$app" || {
+            rm -rf "$stash"
+            return 1
+        }
+    done
+
+    pip_args_str=
+    if [[ "$pip_args_json" != "[]" && -n "$pip_args_json" ]]; then
+        pip_args_str="$(
+            "$py" -c 'import json,shlex,sys; print(" ".join(shlex.quote(a) for a in json.loads(sys.argv[1])))' \
+                "$pip_args_json" 2> /dev/null || true
+        )"
+    fi
+
+    if ! pipx uninstall "$package_name"; then
+        rm -rf "$stash"
+        return 1
+    fi
+
+    if [[ -n "$pip_args_str" ]]; then
+        pipx install "$package_or_url" --python "$py" --pip-args "$pip_args_str"
+        install_rc=$?
+    else
+        pipx install "$package_or_url" --python "$py"
+        install_rc=$?
+    fi
+
+    if [[ $install_rc -ne 0 ]]; then
+        mkdir -p "$bin_dir"
+        for app in "${restore_apps[@]}"; do
+            [[ -n "$app" && -e "$stash/$app" ]] || continue
+            cp -a "$stash/$app" "$bin_dir/$app"
+            chmod +x "$bin_dir/$app" 2> /dev/null || true
+        done
+        printf 'pipx install failed; restored %s app binaries under %s\n' \
+            "$package_name" "$bin_dir" >&2
+        rm -rf "$stash"
+        return "$install_rc"
+    fi
+
+    rm -rf "$stash"
+    return 0
 }
 
 function corepack_command_path()
@@ -11956,7 +12108,11 @@ function update_uv()
             update_pipx && pipx upgrade "$package_name"
             ;;
         pipx-reinstall)
-            pipx reinstall "$package_name"
+            # pipx reinstall fails when metadata lacks preinstall history
+            # (common for installs that predate tracking); uninstall+install
+            # with the current interpreter is the reliable fix. Honors pin /
+            # recorded source, and restores app binaries if install fails.
+            pipx_reinstall_broken_package "$package_name" "$tool_path" || return
             ;;
         pipx)
             pipx upgrade "$package_name"
@@ -12003,7 +12159,7 @@ function uv_update_command()
             printf 'update_pipx && pipx upgrade %s' "$package_name"
             ;;
         pipx-reinstall)
-            printf 'pipx reinstall %s' "$package_name"
+            printf 'pipx_reinstall_broken_package %s' "$package_name"
             ;;
         pipx)
             printf 'pipx upgrade %s' "$package_name"
