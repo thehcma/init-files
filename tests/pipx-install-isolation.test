@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# update_pipx installs pipx from a throwaway venv so pip's conflict check does not
+# see a host virtualenv that still requires filelock<4 (pipx 1.20+ needs filelock>=4.2).
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+eval "$(sed -n '/^function _init_pipx_install_python()/,/^}/p' "${root}/bashrc")"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+cat > "${work}/python" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -m && "${2:-}" == venv ]]; then
+    dest="${3:-}"
+    if [[ -n "${STUB_VENV_FAIL:-}" ]]; then
+        exit 1
+    fi
+    mkdir -p "${dest}/bin"
+    if [[ -n "${STUB_PIP_FAIL:-}" ]]; then
+        printf '#!/usr/bin/env bash\nexit 1\n' > "${dest}/bin/python"
+    else
+        printf '#!/usr/bin/env bash\n[[ "${1:-}" == -m && "${2:-}" == pip ]]\n' > "${dest}/bin/python"
+    fi
+    chmod +x "${dest}/bin/python"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "${work}/python"
+
+# shellcheck disable=SC2034  # read by _init_pipx_install_python, eval'd from bashrc above
+init_tool_python3="${work}/python"
+got="$(_init_pipx_install_python "${work}/venv")"
+assert_eq 'a clean venv interpreter is used for the pipx install' "$got" "${work}/venv/bin/python"
+
+got="$(STUB_VENV_FAIL=1 _init_pipx_install_python "${work}/venv-fail")"
+assert_eq 'a missing python3-venv falls back to the host interpreter' "$got" "${work}/python"
+assert_eq 'a failed venv leaves nothing behind' "$([[ -e "${work}/venv-fail" ]] && echo yes || echo no)" 'no'
+
+got="$(STUB_PIP_FAIL=1 _init_pipx_install_python "${work}/venv-nopip")"
+assert_eq 'a venv without pip falls back to the host interpreter' "$got" "${work}/python"
+assert_eq 'a venv without pip is removed' "$([[ -e "${work}/venv-nopip" ]] && echo yes || echo no)" 'no'
+
+update_body="$(sed -n '/^function update_pipx()/,/^}/p' "${root}/bashrc")"
+assert_contains 'update_pipx installs through the clean interpreter' "$update_body" '_init_pipx_install_python'
+# shellcheck disable=SC2016  # literal source text, not an expansion
+assert_contains 'the pip flag probe uses that same interpreter' "$update_body" 'pip_supports_install_flag --no-warn-script-location "$pip_python"'
+
+# Run update_pipx with the network and the real pip replaced. The log records which
+# interpreter executed `pip install`, which a source-text check cannot see.
+# The wrapper heredoc inside update_pipx contains a flush-left brace, so cut at the next function.
+eval "$(sed -n '/^function pip_supports_install_flag()/,/^}/p' "${root}/bashrc")"
+eval "$(awk '
+    /^function update_pipx\(\)/ { p = 1 }
+    p && /^function / && !/^function update_pipx/ { exit }
+    p { print }
+' "${root}/bashrc")"
+install_log="${work}/install.log"
+log_q="$(printf '%q' "$install_log")"
+venv_py="${work}/venv-python"
+work_q="$(printf '%q' "$venv_py")"
+cat > "$venv_py" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"--help"* ]]; then
+    printf '%s\n' --no-warn-script-location
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == --version ]]; then
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == install ]]; then
+    printf '%s\n' "\$0" >> ${log_q}
+    exit 0
+fi
+exit 1
+EOF
+cat > "${work}/python" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"--help"* ]]; then
+    printf '%s\n' --no-warn-script-location
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == venv ]]; then
+    if [[ -n "\${STUB_VENV_FAIL:-}" ]]; then
+        exit 1
+    fi
+    dest="\${3:-}"
+    mkdir -p "\${dest}/bin"
+    cp ${work_q} "\${dest}/bin/python"
+    chmod +x "\${dest}/bin/python"
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == install ]]; then
+    printf '%s\n' "\$0" >> ${log_q}
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "${work}/python" "$venv_py"
+
+invalidate_tool_version_cache() { :; }
+python3_meets_minimum() { return 0; }
+python3_has_pip() { return 0; }
+migrate_pipx_host_layout() { :; }
+rewrite_stale_pipx_wrappers() { :; }
+fetch_latest_tool_version() { printf '1.20.0\n'; }
+pipx_metadata_version() { printf '1.20.0\n'; }
+pipx_host_dir() { printf '%s\n' "${HOME}/.local/opt/pipx/test-host"; }
+pip_bootstrap_instructions() { :; }
+
+run_update() {
+    local home="${work}/home-${1}"
+    : >"$install_log"
+    HOME="$home" update_pipx >/dev/null
+    cat "$install_log"
+}
+
+venv_used="$(run_update venv)"
+assert_eq 'pip install runs on the venv interpreter' "$(basename "$(dirname "$venv_used")")" 'bin'
+assert_contains 'the venv interpreter lives under pip-env' "$venv_used" '/pip-env/bin/python'
+assert_eq 'a version check is not recorded as an install' "$(printf '%s\n' "$venv_used" | grep -c '/pip-env/bin/python')" '1'
+
+host_used="$(STUB_VENV_FAIL=1 run_update host)"
+assert_eq 'pip install falls back to the host interpreter' "$host_used" "${work}/python"
+
+test_summary

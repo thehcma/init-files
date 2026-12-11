@@ -20,8 +20,9 @@ shell_file_eligible() {
       return 1
       ;;
   esac
+  # stacking-tool is the one-word gh-stack marker, not a shell script.
   case "$base" in
-    .gitignore|CODEOWNERS|LICENSE|COPYING)
+    .gitignore|CODEOWNERS|LICENSE|COPYING|stacking-tool)
       return 1
       ;;
   esac

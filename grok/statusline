@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Grok Build status-line hook. The bashrc `grok` wrapper points
+# ~/.grok/config.toml [ui.status_line] here when that table is unset.
+# Grok reads the table at startup.
+#
+# Grok writes one JSON object to stdin and shows stdout as its own status
+# row. This script prints nothing, so that row stays hidden, and writes the
+# short session id to the iTerm pane (user.agentsession and the tab title).
+# OSC has to reach the tty: stdout is captured by Grok and never drawn by iTerm.
+#
+# INIT_FILES_ITERM_TTY, when set to a writable path, is the device written
+# (tests). Otherwise the tty is this process's own ancestors — the same rule
+# as cursor/statusline, so one pane is never updated from another.
+
+payload="$(cat || true)"
+[[ -n "$payload" ]] || exit 0
+
+# Prefer the interpreter the grok wrapper recorded. Fall back to PATH.
+# /usr/bin/python3 is the same shim with or without the Command Line Tools.
+# xcode-select -p says whether running that shim would open the install dialog.
+_statusline_python_is_clt_stub()
+{
+    [[ "$1" == /usr/bin/python3 ]] || return 1
+    [[ "$(uname -s)" == Darwin ]] || return 1
+    xcode-select -p >/dev/null 2>&1 && return 1
+    return 0
+}
+py="${INIT_FILES_PYTHON3:-}"
+if [[ -z "$py" || ! -x "$py" ]] || _statusline_python_is_clt_stub "$py"; then
+    py="$(command -v python3 2>/dev/null || true)"
+fi
+if [[ -z "$py" || ! -x "$py" ]] || _statusline_python_is_clt_stub "$py"; then
+    exit 0
+fi
+
+export _INIT_FILES_STATUSLINE_PAYLOAD="$payload"
+# -I: do not put the project directory on sys.path.
+label="$("$py" -I - <<'PY'
+import json, os, sys
+
+raw = os.environ.get("_INIT_FILES_STATUSLINE_PAYLOAD", "")
+try:
+    data = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+
+sid = data.get("session_id") or ""
+if not isinstance(sid, str) or not sid:
+    raise SystemExit(0)
+name = data.get("session_name") or ""
+if not isinstance(name, str):
+    name = ""
+name = "".join(ch for ch in name if ch >= " " and ch != "\x7f").strip()[:40]
+short = sid[:8]
+sys.stdout.write(f"{short}:{name}" if name else short)
+PY
+)" || exit 0
+
+[[ -n "$label" ]] || exit 0
+label="${label//$'\033'/}"
+label="${label//$'\007'/}"
+label="${label//$'\n'/}"
+[[ -n "$label" ]] || exit 0
+
+_init_files_find_tty()
+{
+    # This process tree only — never other iTerm tabs or panes.
+    local pid="$$" tty ppid i=0
+    while [[ -n "$pid" && "$pid" -gt 1 && $i -lt 16 ]]; do
+        tty="$(ps -o tty= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+        if [[ -n "$tty" && "$tty" != "??" && -c "/dev/$tty" && -w "/dev/$tty" ]]; then
+            printf '%s' "/dev/$tty"
+            return 0
+        fi
+        ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+        [[ -z "$ppid" || "$ppid" == "$pid" ]] && break
+        pid="$ppid"
+        i=$((i + 1))
+    done
+    return 1
+}
+
+_init_files_tty_osc()
+{
+    local ttydev own
+    if [[ -n "${INIT_FILES_ITERM_TTY:-}" && -w "${INIT_FILES_ITERM_TTY}" ]]; then
+        ttydev="${INIT_FILES_ITERM_TTY}"
+    else
+        ttydev="$(_init_files_find_tty 2>/dev/null || true)"
+        if [[ -z "$ttydev" ]]; then
+            own="$(ps -o tty= -p $$ 2>/dev/null | tr -d '[:space:]')"
+            if [[ -n "$own" && "$own" != "??" && -w /dev/tty ]]; then
+                ttydev=/dev/tty
+            fi
+        fi
+    fi
+    if [[ -n "$ttydev" ]]; then
+        # A regular file (the test hook) must accumulate every OSC write.
+        # A tty consumes each write; truncating it would not replay them.
+        if [[ -n "${INIT_FILES_ITERM_TTY:-}" && "$ttydev" == "${INIT_FILES_ITERM_TTY}" && ! -c "$ttydev" ]]; then
+            printf '%s' "$1" >>"$ttydev" 2>/dev/null || true
+        else
+            printf '%s' "$1" >"$ttydev" 2>/dev/null || true
+        fi
+    fi
+}
+
+if command -v base64 >/dev/null 2>&1; then
+    b64="$(printf '%s' "$label" | base64 | tr -d '\n')"
+    _init_files_tty_osc "$(printf '\033]1337;SetUserVar=%s=%s\007' agentsession "$b64")"
+    b64="$(printf '' | base64 | tr -d '\n')"
+    _init_files_tty_osc "$(printf '\033]1337;SetBadgeFormat=%s\007' "$b64")"
+fi
+_init_files_tty_osc "$(printf '\033]0;%s\007' "$label")"
+_init_files_tty_osc "$(printf '\033]1;%s\007' "$label")"
+_init_files_tty_osc "$(printf '\033]2;%s\007' "$label")"
+exit 0

@@ -136,7 +136,8 @@ _iterm2_is_macos_admin()
         dseditgroup -o checkmember -m "$user" admin >/dev/null 2>&1 && return 0
         return 1
     fi
-    id -Gn 2>/dev/null | grep -qw admin
+    # Here-string: grep -q in a pipe races under pipefail (SC2337).
+    grep -qw admin <<< "$(id -Gn 2>/dev/null || true)"
 }
 
 # Offer user-local Meslo zip install when meslo-nerd fonts are missing (TTY).

@@ -251,6 +251,9 @@ done
 
 log()
 {
+    # Read by init_files_log in lib/error. That source is SC1091, so shellcheck
+    # cannot see the use.
+    # shellcheck disable=SC2034
     init_files_log_quiet=$quiet
     init_files_log "$@"
 }
@@ -767,7 +770,8 @@ is_macos_admin()
 
     # Effective groups of this session decide whether sudo works; a directory
     # record (dseditgroup) can say "admin" while the session cannot elevate.
-    id -Gn 2>/dev/null | grep -Eq '(^|[[:space:]])admin([[:space:]]|$)'
+    # Here-string: grep -q in a pipe races under pipefail (SC2337).
+    grep -Eq '(^|[[:space:]])admin([[:space:]]|$)' <<< "$(id -Gn 2>/dev/null || true)"
 }
 
 # Print a forwardable Homebrew handoff for IT / an admin (MDM non-admin Macs).
@@ -1881,6 +1885,10 @@ maybe_offer_local_release_installs()
             [[ "$name" == "$tool" ]] && { missing=1; break; }
         done
         (( missing == 1 )) || continue
+        # CodeRabbit is dev tooling. Do not offer it on a --no-dev host.
+        if [[ $no_dev -eq 1 && "$tool" == coderabbit ]]; then
+            continue
+        fi
 
         printf '\n%s missing (optional). Install the latest release to ~/.local (no admin needed)?\n' "$tool" >&2
         if prompt_yn "Install ${tool} locally now? [Y/n]"; then
@@ -1918,8 +1926,8 @@ if ((${#VERIFY_FAILED[@]} > 0)); then
 fi
 
 maybe_offer_local_release_installs
-# Interactive runs only: print (never apply) the CodeRabbit agent-skills install plan.
-if [[ $quiet -eq 0 && $force -eq 0 && -t 0 && -t 2 ]]; then
+# Interactive dev hosts only: print (never apply) the CodeRabbit agent-skills plan.
+if [[ $quiet -eq 0 && $force -eq 0 && $no_dev -eq 0 && -t 0 && -t 2 ]]; then
     init_files_coderabbit_skills_preview ""
 fi
 maybe_offer_brew_for_missing

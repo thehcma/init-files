@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# Grok iTerm session chrome: statusline OSC payload, config install, launch classification.
+# shellcheck disable=SC2317
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
+    eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
+done
+
+statusline="${root}/grok/statusline"
+chmod +x "$statusline"
+
+decode_agentsession() {
+    python3 - "$1" <<'PY'
+import base64, re, sys
+data = open(sys.argv[1], "rb").read()
+match = re.search(br"SetUserVar=agentsession=([A-Za-z0-9+/=]*)", data)
+if not match:
+    sys.exit(0)
+print(base64.b64decode(match.group(1)).decode())
+PY
+}
+
+printf '\n=== statusline writes the short id to the iTerm user var ===\n'
+ttyfile="${tmp}/tty"
+: >"$ttyfile"
+out="$(printf '%s' '{"session_id":"98d8f73b-d343-4185-8539-55c8fe6814c4","session_name":"Fix Grok iTerm"}' \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline")"
+assert_eq 'stdout stays empty so Grok hides its own row' "$out" ''
+assert_eq 'pane label is short id plus name' "$(decode_agentsession "$ttyfile")" '98d8f73b:Fix Grok iTerm'
+assert_contains 'tab title carries the same label' "$(cat "$ttyfile")" $']0;98d8f73b:Fix Grok iTerm'
+
+printf '\n=== statusline without a name, and with no session, stays quiet ===\n'
+: >"$ttyfile"
+printf '%s' '{"session_id":"abcdef01-2222-3333-4444-555555555555"}' \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'id alone when unnamed' "$(decode_agentsession "$ttyfile")" 'abcdef01'
+
+printf 'UNTOUCHED' >"$ttyfile"
+printf '%s' '{"cwd":"/tmp"}' | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'missing session_id does not touch the tty' "$(cat "$ttyfile")" 'UNTOUCHED'
+
+long='1234567890123456789012345678901234567890EXTRA'
+: >"$ttyfile"
+printf '%s' "{\"session_id\":\"abcdef01-2222-3333-4444-555555555555\",\"session_name\":\"${long}\"}" \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'name is capped at 40 characters' "$(decode_agentsession "$ttyfile")" \
+    'abcdef01:1234567890123456789012345678901234567890'
+
+printf '\n=== which grok invocations own the pane ===\n'
+if _init_files_grok_is_session_launch; then pass_case 'bare grok is a session'; else fail_case 'bare grok is a session'; fi
+if _init_files_grok_is_session_launch --resume abc; then pass_case 'resume is a session'; else fail_case 'resume is a session'; fi
+if _init_files_grok_is_session_launch --model grok-4 'fix the pane'; then pass_case 'model plus prompt is a session'; else fail_case 'model plus prompt is a session'; fi
+if _init_files_grok_is_session_launch agent; then pass_case 'grok agent is a session'; else fail_case 'grok agent is a session'; fi
+if _init_files_grok_is_session_launch models; then fail_case 'models is not a session'; else pass_case 'models is not a session'; fi
+if _init_files_grok_is_session_launch --help; then fail_case 'help flag is not a session'; else pass_case 'help flag is not a session'; fi
+if _init_files_grok_is_session_launch --cwd /tmp models; then fail_case 'cwd plus models is not a session'; else pass_case 'cwd plus models is not a session'; fi
+if _init_files_grok_is_session_launch -p update; then pass_case 'single-turn prompt is a session'; else fail_case 'single-turn prompt is a session'; fi
+if _init_files_grok_is_session_launch --single update; then pass_case 'single flag prompt is a session'; else fail_case 'single flag prompt is a session'; fi
+if _init_files_grok_is_session_launch --worktree models; then pass_case 'worktree name is a session'; else fail_case 'worktree name is a session'; fi
+if _init_files_grok_is_session_launch --debug models; then fail_case 'boolean flag plus models is not a session'; else pass_case 'boolean flag plus models is not a session'; fi
+
+printf '\n=== statusline config is installed once, and a chosen row is kept ===\n'
+mkdir -p "${tmp}/clone/grok" "${tmp}/home"
+printf '#!/bin/bash\n' >"${tmp}/clone/grok/statusline"
+chmod +x "${tmp}/clone/grok/statusline"
+export init_files_dir="${tmp}/clone"
+export GROK_HOME="${tmp}/home"
+printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+_init_files_ensure_grok_iterm_statusline
+cfg="$(<"${tmp}/home/config.toml")"
+assert_contains 'installs the command' "$cfg" "command = \"${tmp}/clone/grok/statusline\""
+assert_eq 'appends the table only once' "$(grep -c '\[ui.status_line\]' "${tmp}/home/config.toml")" '1'
+
+kept="$(<"${tmp}/home/config.toml")"
+printf '%s\n' '[ui.status_line]' 'type = "builtin"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an existing status line table is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ui]' 'status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an inline status_line under [ui] is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' 'ui.status_line.type = "command"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a dotted status line key is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ ui.status_line ]' 'type = "builtin"' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a spaced status line header is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '# [ui.status_line]' '[ui]' 'note = "keep [ui.status_line] in a string"' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_contains 'a comment or string does not count as a status line' "$(<"${tmp}/home/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+
+printf '%s\n' 'ui = { mouse_reporting_toggle = true }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an inline ui table is not extended' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' 'ui = { status_line = { type = "disabled" } }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'status_line inside an inline ui table is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '"ui"."status_line" = { type = "command", command = "custom" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a quoted dotted status line is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '"\u0075i"."status_line" = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an escaped quoted key is the same table' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "agent.system_prompt_label = '''" '[other]' "'''" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a header inside a multiline string is not a table' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "agent.system_prompt_label = '''foo'''' # owner's \"\"\" note" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a four-quote closer does not mask the next key' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ui]' 'palette = [' ' [1, 2, 3]' ']' 'status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a multiline array is not a table header' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' '[ui]' 'labels = [' '  """first' 'last""", ]' 'status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a multiline string inside an array does not hide the status line' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "agent.system_prompt_label = '''foo'''''" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a five-quote closer does not mask the next key' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "# command = \"${tmp}/clone/grok/statusline\"" >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+if grep -Fxq "command = \"${tmp}/clone/grok/statusline\"" "${tmp}/home/config.toml"; then
+    pass_case 'a commented statusline path does not block install'
+else
+    fail_case 'a commented statusline path does not block install'
+fi
+
+# U+1F600 as UTF-8 octets, so the test file stays ASCII and bash 3.2 can build the path.
+grin="$(printf '\360\237\230\200')"
+emoji_root="${tmp}/e-${grin}"
+mkdir -p "${emoji_root}/grok"
+printf '#!/bin/bash\n' >"${emoji_root}/grok/statusline"
+chmod +x "${emoji_root}/grok/statusline"
+saved_dir="$init_files_dir"
+init_files_dir="$emoji_root"
+printf '%s\n' 'mouse = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+init_files_dir="$saved_dir"
+emoji_cfg="$(<"${tmp}/home/config.toml")"
+assert_contains 'a non-BMP path is written as itself' "$emoji_cfg" "$grin"
+assert_eq 'a non-BMP path is not a surrogate escape' "$(printf '%s\n' "$emoji_cfg" | grep -c 'ud83d' || true)" '0'
+python3 - "${tmp}/home/config.toml" <<'PY'
+import io, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+low = text.lower()
+if "\\ud83d" in low:
+    sys.exit(1)
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+tomllib.load(io.BytesIO(text.encode()))
+PY
+pass_case 'a non-BMP path is TOML tomllib accepts'
+
+py_log="${tmp}/python-used"
+mkdir -p "${tmp}/bin"
+real_python="$(command -v python3)"
+real_python_q="$(printf '%q' "$real_python")"
+cat >"${tmp}/bin/python3" <<EOF
+#!/bin/bash
+printf '%s\n' "\$0" >>"\${PYTHON_USED:?}"
+exec ${real_python_q} "\$@"
+EOF
+chmod +x "${tmp}/bin/python3"
+mkdir -p "${tmp}/xcode-fail" "${tmp}/xcode-ok"
+printf '%s\n' '#!/bin/bash' 'exit 1' >"${tmp}/xcode-fail/xcode-select"
+printf '%s\n' '#!/bin/bash' 'echo /Library/Developer/CommandLineTools' 'exit 0' >"${tmp}/xcode-ok/xcode-select"
+chmod +x "${tmp}/xcode-fail/xcode-select" "${tmp}/xcode-ok/xcode-select"
+if PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub "${tmp}/bin/python3"; then
+    fail_case 'another python is not the Command Line Tools shim'
+else
+    pass_case 'another python is not the Command Line Tools shim'
+fi
+if [[ "$(uname -s)" == Darwin ]]; then
+    if PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+        pass_case 'missing Command Line Tools makes /usr/bin/python3 unsafe'
+    else
+        fail_case 'missing Command Line Tools makes /usr/bin/python3 unsafe'
+    fi
+    if PATH="${tmp}/xcode-ok:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+        fail_case 'installed Command Line Tools keep /usr/bin/python3 usable'
+    else
+        pass_case 'installed Command Line Tools keep /usr/bin/python3 usable'
+    fi
+    export PYTHON_USED="$py_log"
+    export init_tool_python3=/usr/bin/python3
+    : >"$py_log"
+    printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
+    PATH="${tmp}/bin:${tmp}/xcode-fail:${PATH}" _init_files_ensure_grok_iterm_statusline
+    assert_eq 'the Command Line Tools shim is skipped for the PATH interpreter' "$(cat "$py_log")" "${tmp}/bin/python3"
+    assert_contains 'PATH python is used when the recorded one is the shim' "$(<"${tmp}/home/config.toml")" \
+        "command = \"${tmp}/clone/grok/statusline\""
+elif PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+    fail_case 'non-macOS does not treat /usr/bin/python3 as the Command Line Tools shim'
+else
+    pass_case 'non-macOS does not treat /usr/bin/python3 as the Command Line Tools shim'
+fi
+export PYTHON_USED="$py_log"
+: >"$py_log"
+export init_tool_python3="${tmp}/bin/python3"
+printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'the recorded interpreter edits the config' "$(cat "$py_log")" "${tmp}/bin/python3"
+unset init_tool_python3 PYTHON_USED
+rm -f "${tmp}/bin/python3"
+
+mkdir -p "${tmp}/real" "${tmp}/linked"
+printf '%s\n' '[ui]' 'x = 1' >"${tmp}/real/config.toml"
+ln -s ../real/config.toml "${tmp}/linked/config.toml"
+GROK_HOME="${tmp}/linked"
+_init_files_ensure_grok_iterm_statusline
+assert_contains 'a relative symlink is edited at its target' "$(<"${tmp}/real/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+if [[ -L "${tmp}/linked/config.toml" ]]; then
+    pass_case 'the config path stays a symlink'
+else
+    fail_case 'the config path stays a symlink'
+fi
+GROK_HOME="${tmp}/home"
+
+printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline &
+_init_files_ensure_grok_iterm_statusline &
+wait
+assert_eq 'two first launches append one table' "$(grep -c '\[ui.status_line\]' "${tmp}/home/config.toml")" '1'
+
+printf '\n=== grok() owns the pane only for a session ===\n'
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/grok" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"${GROK_STUB_LOG:?}"
+exit 4
+EOF
+chmod +x "${tmp}/bin/grok"
+export PATH="${tmp}/bin:${PATH}"
+export GROK_STUB_LOG="${tmp}/direct"
+chrome_log="${tmp}/chrome"
+_init_files_run_agent_with_chrome_cleanup()
+{
+    printf '%s\n' "${init_files_iterm_agent_active-}" >>"$chrome_log"
+    return 9
+}
+
+export init_files_iterm_agent_active=prior
+: >"$chrome_log"
+: >"$GROK_STUB_LOG"
+rc=0
+grok --resume id || rc=$?
+assert_eq 'a session returns the chrome helper status' "$rc" '9'
+assert_eq 'a session marks the pane active while it runs' "$(head -n 1 "$chrome_log")" '1'
+assert_eq 'a session restores the previous active flag' "${init_files_iterm_agent_active}" 'prior'
+assert_eq 'a session does not exec grok directly' "$(cat "$GROK_STUB_LOG")" ''
+
+unset init_files_iterm_agent_active
+: >"$chrome_log"
+rc=0
+grok || rc=$?
+assert_eq 'a bare grok returns the chrome helper status' "$rc" '9'
+if [[ -z "${init_files_iterm_agent_active+x}" ]]; then
+    pass_case 'a bare grok clears the active flag it set'
+else
+    fail_case 'a bare grok clears the active flag it set'
+fi
+
+export init_files_iterm_agent_active=prior
+: >"$chrome_log"
+: >"$GROK_STUB_LOG"
+rc=0
+grok models || rc=$?
+assert_eq 'models runs the binary' "$rc" '4'
+assert_eq 'models does not touch the pane flag' "$(cat "$chrome_log")" ''
+assert_eq 'models leaves the previous active flag' "${init_files_iterm_agent_active}" 'prior'
+assert_eq 'models forwards the subcommand' "$(cat "$GROK_STUB_LOG")" 'models'
+
+# The first install in this section is still the one-shot append.
+assert_contains 'the first install is still present' "$kept" "command = \"${tmp}/clone/grok/statusline\""
+
+test_summary

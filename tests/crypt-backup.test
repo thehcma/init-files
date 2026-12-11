@@ -18,7 +18,10 @@ if ! command -v gpg > /dev/null 2>&1; then
     exit 0
 fi
 
-tmp="$(mktemp -d)"
+# GnuPG's agent socket must fit in sockaddr_un (104 bytes on macOS).
+# pre-pr-checks sets a long TMPDIR, and mktemp follows it, so the socket
+# would be too long and gpg would exit 2. Keep this tree on /tmp.
+tmp="$(mktemp -d /tmp/crypt-backup.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 
 eval "$(sed -n '/^function _init_crypt_backup()/,/^}/p' "${root}/bashrc")"

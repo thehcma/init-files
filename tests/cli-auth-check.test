@@ -179,4 +179,32 @@ assert_not_contains 'declined unset is not success' "$out" 'login renewed.'
 out="$(printf 'y\n' | init_files_cli_auth_offer_login gh 'gh auth login' 2>&1)"
 assert_contains 'no token: plain renewed' "$out" 'gh login renewed.'
 
+printf '\n=== coderabbit is not offered on a no-dev host ===\n'
+run_problems_nodev() {
+  (
+    PATH="$work/bin:/usr/bin:/bin"
+    _init_files_is_no_dev_host() { return 0; }
+    init_files_coderabbit_cli() { [[ -x "$work/bin/coderabbit" ]] && printf '%s\n' "$work/bin/coderabbit"; }
+    # shellcheck disable=SC1091
+    source "$root/lib/cli_auth_check"
+    init_files_cli_auth_problems
+  )
+}
+run_check_nodev() {
+  (
+    PATH="$work/bin:/usr/bin:/bin"
+    _init_files_is_no_dev_host() { return 0; }
+    init_files_coderabbit_cli() { [[ -x "$work/bin/coderabbit" ]] && printf '%s\n' "$work/bin/coderabbit"; }
+    # shellcheck disable=SC1091
+    source "$root/lib/cli_auth_check"
+    init_files_cli_auth_check --force 2>&1
+  )
+}
+make_stub gh 1
+make_stub coderabbit 1
+nodev_out="$(run_problems_nodev)"
+assert_contains 'no-dev still reports gh' "$nodev_out" 'gh|auth check failed'
+assert_not_contains 'no-dev does not report coderabbit' "$nodev_out" 'coderabbit'
+assert_eq 'no-dev check is silent even with --force' "$(run_check_nodev)" ''
+
 test_summary

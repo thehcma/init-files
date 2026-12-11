@@ -7171,11 +7171,12 @@ EOF
 
 function pip_supports_install_flag()
 {
-    local flag
+    local flag py
 
     flag="$1"
-    command -v "$init_tool_python3" > /dev/null 2>&1 || return 1
-    "$init_tool_python3" -m pip install --help 2> /dev/null | grep -q -- "$flag"
+    py="${2:-$init_tool_python3}"
+    command -v "$py" > /dev/null 2>&1 || return 1
+    "$py" -m pip install --help 2> /dev/null | grep -q -- "$flag"
 }
 
 function pipx()
@@ -10716,6 +10717,407 @@ function agent()
     "$bin" "$@"
 }
 
+# True when this `grok` argv starts a session whose id should show in the iTerm
+# pane. Management subcommands (models, login, help, …) do not.
+function _init_files_grok_is_session_launch()
+{
+    local a prev=""
+    [[ $# -eq 0 ]] && return 0
+    for a in "$@"; do
+        case "$prev" in
+            --add-dir|--agent|--agents|--allow|--allowed-tools|--allowedTools|--cwd|\
+            --debug-file|--deny|--disallowed-tools|--disallowedTools|--json-schema|\
+            --leader-socket|--model|-m|--max-turns|--output-format|--permission-mode|\
+            --prompt-file|--prompt-json|--reasoning-effort|--effort|--rules|--sandbox|\
+            --single|-p|--system-prompt|--system-prompt-file|--system-prompt-override|\
+            --tools|--worktree|-w|--worktree-ref|--ref)
+                prev=""
+                continue
+                ;;
+        esac
+        case "$a" in
+            --)
+                return 0
+                ;;
+            --help|-h|--version|-v)
+                return 1
+                ;;
+            --resume|--resume=*|-r|--continue|-c|--session-id|--session-id=*|-s)
+                return 0
+                ;;
+            --*=*)
+                ;;
+            -*)
+                prev="$a"
+                ;;
+            about|agent-host|ah|automations|bedrock|clone|cloud|completions|doctor|\
+            du|disk-usage|env|export|generate-rule|rule|help|inspect|leader|login|\
+            logout|mcp|memory|models|plugin|sessions|setup|team|trace|update|usage|\
+            version|v|whoami|worker|worktree|wrap)
+                return 1
+                ;;
+            *)
+                return 0
+                ;;
+        esac
+    done
+    return 0
+}
+
+# True when this path is /usr/bin/python3 on a Mac with no Command Line Tools.
+# The shim is the same file either way; xcode-select -p is what says the tools
+# are installed. Running the shim without them opens an install dialog.
+function _init_files_python_is_clt_stub()
+{
+    [[ "${1:-}" == /usr/bin/python3 ]] || return 1
+    [[ "$(uname -s)" == Darwin ]] || return 1
+    xcode-select -p >/dev/null 2>&1 && return 1
+    return 0
+}
+
+# Recorded init_tool_python3, else the first python3 on PATH. Never the stub.
+function _init_files_python3()
+{
+    local py="${init_tool_python3:-}"
+    if [[ -n "$py" && -x "$py" ]] && ! _init_files_python_is_clt_stub "$py"; then
+        printf '%s' "$py"
+        return 0
+    fi
+    py="$(command -v python3 2>/dev/null || true)"
+    if [[ -n "$py" && -x "$py" ]] && ! _init_files_python_is_clt_stub "$py"; then
+        printf '%s' "$py"
+        return 0
+    fi
+    return 1
+}
+
+# Point Grok's status-line command at grok/statusline when the user has not
+# chosen one. Grok reads the setting at startup. An existing status line is
+# left alone, including a quoted dotted key and status_line inside an inline
+# ui table. An inline ui = { ... } is never extended: TOML would reject a
+# later [ui.status_line] header. Follow one symlink so a linked config.toml
+# is edited at its target. Check and append under one flock so two first
+# launches cannot both append.
+function _init_files_ensure_grok_iterm_statusline()
+{
+    local home cfg cmd target dir py
+    home="${GROK_HOME:-$HOME/.grok}"
+    cfg="${home}/config.toml"
+    if [[ -L "$cfg" ]]; then
+        target="$(readlink "$cfg" 2>/dev/null || true)"
+        if [[ -n "$target" ]]; then
+            if [[ "$target" != /* ]]; then
+                dir="$(dirname "$cfg")"
+                target="${dir}/${target}"
+            fi
+            cfg="$target"
+        fi
+    fi
+    cmd="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/grok/statusline"
+    [[ -x "$cmd" ]] || return 0
+    py="$(_init_files_python3)" || return 0
+    # The statusline hook is a child of grok, so it inherits this.
+    export INIT_FILES_PYTHON3="$py"
+    # -I: do not put the caller's cwd on sys.path (a json.py there would run).
+    "$py" -I - "$cfg" "$cmd" <<'PY' || return 0
+import fcntl, json, os, sys
+
+def strip_comment(line):
+    out = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "#":
+            break
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+def toml_basic_escape(text, i):
+    # i points at the character after the backslash. Literal strings do not call this.
+    if i >= len(text):
+        return "\\", i
+    c = text[i]
+    simple = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+    if c in simple:
+        return simple[c], i + 1
+    width = 4 if c == "u" else 8 if c == "U" else 0
+    if width and i + width < len(text):
+        hexpart = text[i + 1:i + 1 + width]
+        if len(hexpart) == width and all(h in "0123456789abcdefABCDEF" for h in hexpart):
+            try:
+                return chr(int(hexpart, 16)), i + 1 + width
+            except ValueError:
+                pass
+    return c, i + 1
+
+def dotted_parts(name):
+    parts = []
+    buf = []
+    quote = ""
+    i = 0
+    while i < len(name):
+        c = name[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(name):
+                ch, i = toml_basic_escape(name, i + 1)
+                buf.append(ch)
+                continue
+            if c == quote:
+                quote = ""
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            i += 1
+            continue
+        if c == ".":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+def table_parts(header):
+    name = header.strip()
+    if name.startswith("[[") and name.endswith("]]"):
+        name = name[2:-2]
+    elif name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    else:
+        return None
+    return dotted_parts(name)
+
+def is_status_line(parts):
+    return len(parts) >= 2 and parts[0] == "ui" and parts[1] == "status_line"
+
+def mask_multiline(text):
+    # Blank ''' and """ strings, delimiters included, keeping newlines. A later
+    # line that looks like [table] is not a header, and a ] after the closer
+    # still counts. Single-line quotes stay, so quoted keys still parse.
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("'''", i) or text.startswith('"""', i):
+            delim = text[i:i + 3]
+            out.append("   ")
+            i += 3
+            basic = delim == '"""'
+            while i < n:
+                if basic and text[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if text.startswith(delim, i):
+                    out.append("   ")
+                    i += 3
+                    # A run of four or five quotes ends the string. The extra one
+                    # or two are content, same as tomllib. Leaving them starts a
+                    # new quote and can mask a later status line.
+                    extra = 0
+                    while extra < 2 and i < n and text[i] == delim[0]:
+                        out.append(" ")
+                        i += 1
+                        extra += 1
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        c = text[i]
+        if c == "#":
+            while i < n and text[i] != "\n":
+                out.append(text[i])
+                i += 1
+            continue
+        if c == '"' or c == "'":
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n and text[i] != "\n":
+                if quote == '"' and text[i] == "\\" and i + 1 < n:
+                    out.append(text[i])
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                out.append(text[i])
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+def bracket_delta(text):
+    # Net [{ minus ]} outside quotes. A value that stays open spans later lines,
+    # and those lines are not table headers.
+    depth = 0
+    i = 0
+    n = len(text)
+    quote = ""
+    while i < n:
+        c = text[i]
+        if quote:
+            if quote == '"' and c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            i += 1
+            continue
+        if c == "#":
+            break
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+        i += 1
+    return depth
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while len(view):
+        n = os.write(fd, view)
+        if not n:
+            raise OSError("short write")
+        view = view[n:]
+
+# present: a status line is already set.
+# blocked: ui is an inline table, which a later [ui.status_line] cannot extend.
+# absent: safe to append our table.
+def classify_status_line(text):
+    table = []
+    depth = 0
+    for raw in mask_multiline(text).splitlines():
+        line = strip_comment(raw).strip()
+        if not line:
+            continue
+        if depth > 0:
+            depth += bracket_delta(line)
+            if depth < 0:
+                depth = 0
+            continue
+        if line.startswith("["):
+            parts = table_parts(line)
+            if parts is None:
+                continue
+            table = parts
+            if is_status_line(table):
+                return "present"
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        kparts = dotted_parts(key.strip())
+        if is_status_line(table + kparts):
+            return "present"
+        if not table and kparts == ["ui"] and value.strip().startswith("{"):
+            return "blocked"
+        depth = bracket_delta(value)
+        if depth < 0:
+            depth = 0
+    return "absent"
+
+def main():
+    path, cmd = sys.argv[1], sys.argv[2]
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        # A commented-out path is not a status line. classify_status_line already
+        # ignores comments; a raw substring match would skip the install.
+        if classify_status_line(text) != "absent":
+            return
+        # ensure_ascii would emit surrogate escapes for a non-BMP path, which TOML rejects.
+        payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd, ensure_ascii=False) + "\n"
+        end = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            write_all(fd, payload.encode())
+        except Exception:
+            try:
+                os.ftruncate(fd, end)
+            except Exception:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write("grok: could not update status line config: %s\n" % exc)
+    sys.exit(0)
+PY
+}
+
+# Run Grok, show its short session id in the iTerm pane while it is alive, and
+# clear that chrome on exit. Child shells inherit init_files_iterm_agent_active
+# so they do not wipe user.agentsession when they report the host label.
+function grok()
+{
+    local bin prev_active="" rc=0
+    bin="$(type -P grok 2>/dev/null || true)"
+    if [[ -z "$bin" ]]; then
+        printf 'grok: Grok Build CLI not found on PATH\n' >&2
+        return 127
+    fi
+    if ! _init_files_grok_is_session_launch "$@"; then
+        "$bin" "$@"
+        return
+    fi
+    _init_files_ensure_grok_iterm_statusline
+    prev_active="${init_files_iterm_agent_active:-}"
+    export init_files_iterm_agent_active=1
+    _init_files_run_agent_with_chrome_cleanup "$bin" "$@"
+    rc=$?
+    if [[ -n "$prev_active" ]]; then
+        export init_files_iterm_agent_active="$prev_active"
+    else
+        unset init_files_iterm_agent_active
+    fi
+    return "$rc"
+}
+
 function _init_files_agent_sessions_py()
 {
     local repo_dir
@@ -11895,9 +12297,33 @@ function update_pnpm()
     pnpm --version
 }
 
+# Print a Python whose pip can install pipx without seeing the host's packages.
+# pipx 1.20+ requires filelock>=4.2. `pip install --target` still conflict-checks
+# the interpreter it runs from, so a host virtualenv that wants filelock<4 (20.36.1)
+# makes pip report an error even though the target tree is separate. A throwaway
+# venv has neither package. Where python3-venv is missing, use the host interpreter.
+function _init_pipx_install_python()
+{
+    local dest
+
+    dest="${1:-}"
+    if [[ -n "$dest" && "$dest" == /* && "$dest" != / ]] \
+        && "$init_tool_python3" -m venv "$dest" > /dev/null 2>&1 \
+        && [[ -x "$dest/bin/python" ]] \
+        && "$dest/bin/python" -m pip --version > /dev/null 2>&1
+    then
+        printf '%s\n' "$dest/bin/python"
+        return 0
+    fi
+    if [[ -n "$dest" && "$dest" == /* && "$dest" != / ]]; then
+        rm -rf "$dest"
+    fi
+    printf '%s\n' "$init_tool_python3"
+}
+
 function update_pipx()
 {
-    local current_link install_dir installed_version old_install package_spec pipx_host_dir tmp_dir
+    local current_link install_dir installed_version old_install package_spec pip_python pipx_host_dir tmp_dir
 
     invalidate_tool_version_cache
 
@@ -11943,14 +12369,15 @@ function update_pipx()
         return 1
     }
 
+    pip_python="$(_init_pipx_install_python "$tmp_dir/pip-env")"
     {
         local -a pip_install_args
 
         pip_install_args=(--upgrade --target "$install_dir/site")
-        if pip_supports_install_flag --no-warn-script-location; then
+        if pip_supports_install_flag --no-warn-script-location "$pip_python"; then
             pip_install_args+=(--no-warn-script-location)
         fi
-        env -u PIP_PREFIX "$init_tool_python3" -m pip install "${pip_install_args[@]}" "$package_spec"
+        env -u PIP_PREFIX "$pip_python" -m pip install "${pip_install_args[@]}" "$package_spec"
     } || {
         rm -rf "$tmp_dir"
         if ! python3_has_pip; then

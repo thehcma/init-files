@@ -46,12 +46,12 @@ assert_contains 'prefers GNU stat -c for report mtime' "$text" \
     'report_mtime=$(stat -c %Y "$report_file" 2>/dev/null || stat -f %m "$report_file" 2>/dev/null || echo 0)'
 assert_contains 'batch footer mentions update_tools' "$text" 'upgrade all (this account): update_tools'
 # add_tool_update_notice / tool_status_line must not emit per-tool suggested commands.
-if sed -n '/^function add_tool_update_notice()$/,/^}$/p' "$bashrc" | grep -q 'suggested command:'; then
+if grep -q 'suggested command:' <<< "$(sed -n '/^function add_tool_update_notice()$/,/^}$/p' "$bashrc")"; then
     fail_case 'add_tool_update_notice has no suggested-command line'
 else
     pass_case 'add_tool_update_notice has no suggested-command line'
 fi
-if sed -n '/^function tool_status_line()$/,/^}$/p' "$bashrc" | grep -q 'suggested command:'; then
+if grep -q 'suggested command:' <<< "$(sed -n '/^function tool_status_line()$/,/^}$/p' "$bashrc")"; then
     fail_case 'tool_status_line has no suggested-command line'
 else
     pass_case 'tool_status_line has no suggested-command line'
