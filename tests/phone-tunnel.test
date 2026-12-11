@@ -61,6 +61,7 @@ printf 'user=u0_a9\nhost=127.0.0.1\nport=8022\nsocket=/tmp/cm-termux-bonjour_hos
     > "${scope_home}/.config/init-files/phone-tunnel.bonjour_host"
 printf 'user=u0_a1\nhost=10.0.0.1\nport=8022\nsocket=/tmp/cm-termux-my_box\n' \
     > "${scope_home}/.config/init-files/phone-tunnel.my_box"
+# shellcheck disable=SC2016  # the bash -c script must expand $1 in the child shell, not here
 scope_out="$(env -u XDG_CONFIG_HOME HOME="$scope_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
     bash -c '. "$1"; phone_tunnel_migrate_legacy_state; printf "key=%s\n" "$phone_tunnel_host_key"; printf "socket=%s\n" "$phone_tunnel_default_socket"' \
     _ "${root}/lib/phone_tunnel")"
@@ -87,6 +88,7 @@ case "${1:-} ${2:-}" in
     *) exit 1 ;;
 esac
 EOF
+# shellcheck disable=SC2016  # the bash -c script must expand $1 in the child shell, not here
 env -u XDG_CONFIG_HOME HOME="$hy_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
     bash -c '. "$1"; phone_tunnel_migrate_legacy_state' _ "${root}/lib/phone_tunnel"
 assert_eq 'the underscored state file was renamed' "$([[ -f "${hy_home}/.config/init-files/phone-tunnel.my_box" ]] && echo yes || echo no)" 'no'
