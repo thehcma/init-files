@@ -10823,6 +10823,36 @@ def mask_multiline(text):
         i += 1
     return "".join(out)
 
+def bracket_delta(text):
+    # Net [{ minus ]} outside quotes. A value that stays open spans later lines,
+    # and those lines are not table headers.
+    depth = 0
+    i = 0
+    n = len(text)
+    quote = ""
+    while i < n:
+        c = text[i]
+        if quote:
+            if quote == '"' and c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in "\"'":
+            quote = c
+            i += 1
+            continue
+        if c == "#":
+            break
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+        i += 1
+    return depth
+
 def write_all(fd, data):
     view = memoryview(data)
     while len(view):
@@ -10836,9 +10866,15 @@ def write_all(fd, data):
 # absent: safe to append our table.
 def classify_status_line(text):
     table = []
+    depth = 0
     for raw in mask_multiline(text).splitlines():
         line = strip_comment(raw).strip()
         if not line:
+            continue
+        if depth > 0:
+            depth += bracket_delta(line)
+            if depth < 0:
+                depth = 0
             continue
         if line.startswith("["):
             parts = table_parts(line)
@@ -10856,6 +10892,9 @@ def classify_status_line(text):
             return "present"
         if not table and kparts == ["ui"] and value.strip().startswith("{"):
             return "blocked"
+        depth = bracket_delta(value)
+        if depth < 0:
+            depth = 0
     return "absent"
 
 def main():

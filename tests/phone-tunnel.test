@@ -144,16 +144,17 @@ held_dir="${held_home}/.config/init-files"
 mkdir -p "$held_dir"
 printf 'user=u0_a6\nhost=127.0.0.1\nport=8022\nsocket=/tmp/cm-termux-bonjour_host\n' \
     > "${held_dir}/phone-tunnel.bonjour_host"
-mkdir -p "${held_dir}/.phone-tunnel.migrate.lock"
-printf '%s\n' "$$" > "${held_dir}/.phone-tunnel.migrate.lock/pid"
+mkdir -p "${held_dir}/.phone-tunnel.migrate.my-box.lock"
+printf '%s\n' "$$" > "${held_dir}/.phone-tunnel.migrate.my-box.lock/pid"
 # shellcheck disable=SC2016  # the bash -c script must expand $1 in the child shell, not here
 held_out="$(env -u XDG_CONFIG_HOME HOME="$held_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
-    bash -c '. "$1"; phone_tunnel_migrate_legacy_state; printf "state=%s\n" "$phone_tunnel_state_file"' \
+    bash -c '. "$1"; phone_tunnel_migrate_legacy_state; printf "ec=%s\nstate=%s\n" "$?" "$phone_tunnel_state_file"' \
     _ "${root}/lib/phone_tunnel" 2>"${work}/held.err")"
-assert_contains 'a held lock leaves reads on the new path' "$held_out" "state=${held_dir}/phone-tunnel.my-box"
+assert_contains 'a held lock asks for a retry' "$held_out" 'ec=1'
+assert_contains 'a held lock leaves the path unchanged' "$held_out" "state=${held_dir}/phone-tunnel.my-box"
+assert_contains 'a held lock says to retry' "$(cat "${work}/held.err")" 'migration still in progress; retry'
 assert_eq 'a held lock does not rename the old file' "$([[ -f "${held_dir}/phone-tunnel.bonjour_host" ]] && echo yes || echo no)" 'yes'
 assert_eq 'a held lock does not create the new file' "$([[ -e "${held_dir}/phone-tunnel.my-box" ]] && echo yes || echo no)" 'no'
-assert_eq 'a held lock is not a failed rename' "$(cat "${work}/held.err")" ''
 
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"

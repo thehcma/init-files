@@ -82,7 +82,9 @@ phone_tunnel_migrate_legacy_state()
         # shellcheck disable=SC1091
         source "${BASH_SOURCE[0]%/*}/tool_version_cache"
     fi
-    lock_dir="${state_dir}/.phone-tunnel.migrate.lock"
+    # Per host: on an NFS home the pid inside the lock is another machine's, and a local
+    # kill -0 would treat that live owner as dead and take the lock.
+    lock_dir="${state_dir}/.phone-tunnel.migrate.${phone_tunnel_host_key}.lock"
     # A directory we cannot write is not a place to spin: leave the old file where it is.
     if [[ -w "$state_dir" ]]; then
         waited=0
@@ -96,9 +98,10 @@ phone_tunnel_migrate_legacy_state()
             waited=$((waited + 1))
         done
         if (( locked != 1 )); then
-            # Another migration still holds the lock and may rename the old file
-            # onto this path. Reading the old path would miss that rename.
-            return 0
+            # The holder may still rename the old file. Callers must not treat the
+            # missing new file as "no phone" and leave a master on the old socket.
+            printf 'phone_tunnel: migration still in progress; retry\n' >&2
+            return 1
         fi
     fi
     if (( locked == 1 )) && [[ -e "$phone_tunnel_state_file" ]]; then
