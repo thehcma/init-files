@@ -1881,6 +1881,10 @@ maybe_offer_local_release_installs()
             [[ "$name" == "$tool" ]] && { missing=1; break; }
         done
         (( missing == 1 )) || continue
+        # CodeRabbit is dev tooling. Do not offer it on a --no-dev host.
+        if [[ $no_dev -eq 1 && "$tool" == coderabbit ]]; then
+            continue
+        fi
 
         printf '\n%s missing (optional). Install the latest release to ~/.local (no admin needed)?\n' "$tool" >&2
         if prompt_yn "Install ${tool} locally now? [Y/n]"; then
@@ -1918,8 +1922,8 @@ if ((${#VERIFY_FAILED[@]} > 0)); then
 fi
 
 maybe_offer_local_release_installs
-# Interactive runs only: print (never apply) the CodeRabbit agent-skills install plan.
-if [[ $quiet -eq 0 && $force -eq 0 && -t 0 && -t 2 ]]; then
+# Interactive dev hosts only: print (never apply) the CodeRabbit agent-skills plan.
+if [[ $quiet -eq 0 && $force -eq 0 && $no_dev -eq 0 && -t 0 && -t 2 ]]; then
     init_files_coderabbit_skills_preview ""
 fi
 maybe_offer_brew_for_missing

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Grok iTerm session chrome: statusline OSC payload, config install, launch classification.
+# shellcheck disable=SC2317
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for fn in _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline; do
+    eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
+done
+
+statusline="${root}/grok/statusline"
+chmod +x "$statusline"
+
+decode_agentsession() {
+    python3 - "$1" <<'PY'
+import base64, re, sys
+data = open(sys.argv[1], "rb").read()
+match = re.search(br"SetUserVar=agentsession=([A-Za-z0-9+/=]*)", data)
+if not match:
+    sys.exit(0)
+print(base64.b64decode(match.group(1)).decode())
+PY
+}
+
+printf '\n=== statusline writes the short id to the iTerm user var ===\n'
+ttyfile="${tmp}/tty"
+: >"$ttyfile"
+out="$(printf '%s' '{"session_id":"98d8f73b-d343-4185-8539-55c8fe6814c4","session_name":"Fix Grok iTerm"}' \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline")"
+assert_eq 'stdout stays empty so Grok hides its own row' "$out" ''
+assert_eq 'pane label is short id plus name' "$(decode_agentsession "$ttyfile")" '98d8f73b:Fix Grok iTerm'
+assert_contains 'tab title carries the same label' "$(cat "$ttyfile")" $']0;98d8f73b:Fix Grok iTerm'
+
+printf '\n=== statusline without a name, and with no session, stays quiet ===\n'
+: >"$ttyfile"
+printf '%s' '{"session_id":"abcdef01-2222-3333-4444-555555555555"}' \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'id alone when unnamed' "$(decode_agentsession "$ttyfile")" 'abcdef01'
+
+printf 'UNTOUCHED' >"$ttyfile"
+printf '%s' '{"cwd":"/tmp"}' | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'missing session_id does not touch the tty' "$(cat "$ttyfile")" 'UNTOUCHED'
+
+long='1234567890123456789012345678901234567890EXTRA'
+: >"$ttyfile"
+printf '%s' "{\"session_id\":\"abcdef01-2222-3333-4444-555555555555\",\"session_name\":\"${long}\"}" \
+    | INIT_FILES_ITERM_TTY="$ttyfile" "$statusline" >/dev/null
+assert_eq 'name is capped at 40 characters' "$(decode_agentsession "$ttyfile")" \
+    'abcdef01:1234567890123456789012345678901234567890'
+
+printf '\n=== which grok invocations own the pane ===\n'
+if _init_files_grok_is_session_launch; then pass_case 'bare grok is a session'; else fail_case 'bare grok is a session'; fi
+if _init_files_grok_is_session_launch --resume abc; then pass_case 'resume is a session'; else fail_case 'resume is a session'; fi
+if _init_files_grok_is_session_launch --model grok-4 'fix the pane'; then pass_case 'model plus prompt is a session'; else fail_case 'model plus prompt is a session'; fi
+if _init_files_grok_is_session_launch agent; then pass_case 'grok agent is a session'; else fail_case 'grok agent is a session'; fi
+if _init_files_grok_is_session_launch models; then fail_case 'models is not a session'; else pass_case 'models is not a session'; fi
+if _init_files_grok_is_session_launch --help; then fail_case 'help flag is not a session'; else pass_case 'help flag is not a session'; fi
+if _init_files_grok_is_session_launch --cwd /tmp models; then fail_case 'cwd plus models is not a session'; else pass_case 'cwd plus models is not a session'; fi
+
+printf '\n=== statusline config is installed once, and a chosen row is kept ===\n'
+mkdir -p "${tmp}/clone/grok" "${tmp}/home"
+printf '#!/bin/bash\n' >"${tmp}/clone/grok/statusline"
+chmod +x "${tmp}/clone/grok/statusline"
+export init_files_dir="${tmp}/clone"
+export GROK_HOME="${tmp}/home"
+printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+_init_files_ensure_grok_iterm_statusline
+cfg="$(<"${tmp}/home/config.toml")"
+assert_contains 'installs the command' "$cfg" "command = \"${tmp}/clone/grok/statusline\""
+assert_eq 'appends the table only once' "$(grep -c '\[ui.status_line\]' "${tmp}/home/config.toml")" '1'
+
+printf '%s\n' '[ui.status_line]' 'type = "builtin"' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_not_contains 'an existing status line is left alone' "$(<"${tmp}/home/config.toml")" 'init-files/grok/statusline'
+
+test_summary

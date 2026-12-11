@@ -210,7 +210,10 @@ assert_contains 'update_coderabbit previews with the CLI it just installed' "$ba
 # shellcheck disable=SC2016  # literal source text to match, not an expansion
 assert_contains 'provision sources the lib' "$provision_text" '. "${repo_dir}/lib/coderabbit_skills"'
 # shellcheck disable=SC2016  # literal source text to match, not an expansion
-assert_contains 'provision previews only on interactive runs' "$provision_text" \
-  '[[ $quiet -eq 0 && $force -eq 0 && -t 0 && -t 2 ]]'
+assert_contains 'provision previews only on interactive dev-host runs' "$provision_text" \
+  '[[ $quiet -eq 0 && $force -eq 0 && $no_dev -eq 0 && -t 0 && -t 2 ]]'
+# shellcheck disable=SC2016  # literal source text to match, not an expansion
+assert_contains 'provision does not offer coderabbit on --no-dev' "$provision_text" \
+  '[[ $no_dev -eq 1 && "$tool" == coderabbit ]]'
 
 test_summary

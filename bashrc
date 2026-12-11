@@ -10564,6 +10564,113 @@ function agent()
     "$bin" "$@"
 }
 
+# True when this `grok` argv starts a session whose id should show in the iTerm
+# pane. Management subcommands (models, login, help, …) do not.
+function _init_files_grok_is_session_launch()
+{
+    local a prev=""
+    [[ $# -eq 0 ]] && return 0
+    for a in "$@"; do
+        case "$prev" in
+            --add-dir|--agent|--agents|--allow|--cwd|--debug-file|--deny|\
+            --disallowed-tools|--json-schema|--leader-socket|--model|-m|--max-turns|\
+            --output-format|--permission-mode|--prompt-file|--prompt-json|\
+            --reasoning-effort|--effort|--rules|--sandbox|--system-prompt|\
+            --system-prompt-file|--system-prompt-override|--tools|--worktree-ref|--ref)
+                prev=""
+                continue
+                ;;
+        esac
+        case "$a" in
+            --)
+                return 0
+                ;;
+            --help|-h|--version|-v)
+                return 1
+                ;;
+            --resume|--resume=*|-r|--continue|-c|--session-id|--session-id=*|-s)
+                return 0
+                ;;
+            --*=*)
+                ;;
+            -*)
+                prev="$a"
+                ;;
+            about|agent-host|ah|automations|bedrock|clone|cloud|completions|doctor|\
+            du|disk-usage|env|export|generate-rule|rule|help|inspect|leader|login|\
+            logout|mcp|memory|models|plugin|sessions|setup|team|trace|update|usage|\
+            version|v|whoami|worker|worktree|wrap)
+                return 1
+                ;;
+            *)
+                return 0
+                ;;
+        esac
+    done
+    return 0
+}
+
+# Point Grok's status-line command at grok/statusline when the user has not
+# chosen one. Grok reads [ui.status_line] at startup. An existing table is
+# left alone. Follow one symlink so a linked config.toml is edited at its target.
+function _init_files_ensure_grok_iterm_statusline()
+{
+    local home cfg cmd target dir
+    home="${GROK_HOME:-$HOME/.grok}"
+    cfg="${home}/config.toml"
+    if [[ -L "$cfg" ]]; then
+        target="$(readlink "$cfg" 2>/dev/null || true)"
+        if [[ -n "$target" ]]; then
+            if [[ "$target" != /* ]]; then
+                dir="$(dirname "$cfg")"
+                target="${dir}/${target}"
+            fi
+            cfg="$target"
+        fi
+    fi
+    cmd="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/grok/statusline"
+    [[ -x "$cmd" ]] || return 0
+    if [[ -f "$cfg" ]] && grep -q -F 'init-files/grok/statusline' "$cfg"; then
+        return 0
+    fi
+    if [[ -f "$cfg" ]] && grep -q -F '[ui.status_line]' "$cfg"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$cfg")" 2>/dev/null || return 0
+    {
+        printf '\n'
+        printf '%s\n' '[ui.status_line]' 'type = "command"' "command = \"${cmd}\""
+    } >> "$cfg" 2>/dev/null || return 0
+}
+
+# Run Grok, show its short session id in the iTerm pane while it is alive, and
+# clear that chrome on exit. Child shells inherit init_files_iterm_agent_active
+# so they do not wipe user.agentsession when they report the host label.
+function grok()
+{
+    local bin prev_active="" rc=0
+    bin="$(type -P grok 2>/dev/null || true)"
+    if [[ -z "$bin" ]]; then
+        printf 'grok: Grok Build CLI not found on PATH\n' >&2
+        return 127
+    fi
+    if ! _init_files_grok_is_session_launch "$@"; then
+        "$bin" "$@"
+        return
+    fi
+    _init_files_ensure_grok_iterm_statusline
+    prev_active="${init_files_iterm_agent_active:-}"
+    export init_files_iterm_agent_active=1
+    _init_files_run_agent_with_chrome_cleanup "$bin" "$@"
+    rc=$?
+    if [[ -n "$prev_active" ]]; then
+        export init_files_iterm_agent_active="$prev_active"
+    else
+        unset init_files_iterm_agent_active
+    fi
+    return "$rc"
+}
+
 function _init_files_agent_sessions_py()
 {
     local repo_dir
