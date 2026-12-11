@@ -30,9 +30,20 @@ home="${work}/home"
 stubs="${work}/stubs"
 mkdir -p "${home}/.ssh" "$stubs"
 unset XDG_CONFIG_HOME
-# State and socket are scoped per host (shared NFS homes), same derivation as lib/phone_tunnel.
-hkey="$(hostname -s 2> /dev/null | tr -c 'A-Za-z0-9\n' '_')"
-hkey="${hkey:-host}"
+# Same scope key as lib/phone_tunnel (macOS ComputerName). hostname -s is the Bonjour name and
+# can change during the suite, which would make this file and the tool disagree.
+# shellcheck disable=SC1091
+source "${script_dir}/../lib/phone_tunnel"
+# Assigned in lib/phone_tunnel. The source above is SC1091, so shellcheck cannot see it.
+# shellcheck disable=SC2154
+hkey="$phone_tunnel_host_key"
+if [[ "$(uname -s)" == Darwin ]]; then
+    cn="$(/usr/sbin/scutil --get ComputerName 2>/dev/null || true)"
+    cn="${cn%%.*}"
+    cn="${cn//[^A-Za-z0-9._-]/_}"
+    [[ -n "$cn" ]] || cn="unknown-host"
+    assert_eq 'the scope key is the ComputerName' "$hkey" "$cn"
+fi
 
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"

@@ -7,9 +7,47 @@
 # Defaults and the state path are read by the scripts that source this file.
 # shellcheck disable=SC2034
 phone_tunnel_default_port=8022
+
+# SYNC: bashrc, provision_init_files, and bootstrap_host (_init_files_raw_host_label and
+# _init_files_sanitize_host). phone_tunnel cannot source bashrc. The scope key is macOS
+# ComputerName, not `hostname -s`: Bonjour can rename this machine (saratoga vs saratoga-3)
+# while a LAN scan is running, and a state file written under one name is then invisible.
+_init_files_raw_host_label()
+{
+    local scutil_bin name
+    if [[ "${OSTYPE:-}" == darwin* ]]; then
+        scutil_bin="$(command -v scutil 2>/dev/null || true)"
+        [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
+        if [[ -x "$scutil_bin" ]]; then
+            name="$("$scutil_bin" --get ComputerName 2>/dev/null || true)"
+            if [[ -n "$name" ]]; then
+                printf '%s\n' "$name"
+                return 0
+            fi
+        fi
+    fi
+    if [[ "${OSTYPE:-}" == linux-android* ]]; then
+        # Termux: every device's hostname is "localhost", so key per-host state on the model.
+        name="$(getprop ro.product.model 2>/dev/null || true)"
+        if [[ -n "$name" ]]; then
+            printf 'termux-%s\n' "$name"
+            return 0
+        fi
+    fi
+    hostname -s 2>/dev/null || hostname 2>/dev/null || echo host
+}
+
+_init_files_sanitize_host()
+{
+    local host="${1:-}"
+    host="${host%%.*}"
+    host="${host//[^A-Za-z0-9._-]/_}"
+    [[ -n "$host" ]] || host="unknown-host"
+    printf '%s\n' "$host"
+}
+
 # shellcheck disable=SC2034
-phone_tunnel_host_key="$(hostname -s 2> /dev/null | tr -c 'A-Za-z0-9\n' '_')"
-phone_tunnel_host_key="${phone_tunnel_host_key:-host}"
+phone_tunnel_host_key="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
 # Homes may be NFS-shared, but a control socket only works on the machine that made it: scope the
 # socket and the remembered state per host (same reason tools.<hostname> is).
 phone_tunnel_default_socket="${HOME}/.ssh/cm-termux-${phone_tunnel_host_key}"

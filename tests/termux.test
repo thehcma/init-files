@@ -111,6 +111,7 @@ host_key_from()
 assert_eq 'bashrc host key on Termux' "$(host_key_from "$bashrc")" 'termux-Pixel_7_Pro'
 assert_eq 'provision host key matches bashrc' "$(host_key_from "$provision")" "$(host_key_from "$bashrc")"
 assert_eq 'bootstrap_host host key matches bashrc' "$(host_key_from "${root}/bootstrap_host")" "$(host_key_from "$bashrc")"
+assert_eq 'phone_tunnel host key matches bashrc' "$(host_key_from "${root}/lib/phone_tunnel")" "$(host_key_from "$bashrc")"
 
 printf '\n=== Nerd font: Termux draws with one file, ~/.termux/font.ttf ===\n'
 installer="${root}/iterm2/install_meslo_nerd_font"
