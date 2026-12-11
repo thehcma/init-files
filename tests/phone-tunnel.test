@@ -95,6 +95,48 @@ assert_eq 'the underscored state file was renamed' "$([[ -f "${hy_home}/.config/
 assert_contains 'a hyphenated host keeps its remembered user' "$(cat "${hy_home}/.config/init-files/phone-tunnel.my-box")" 'user=u0_a4'
 assert_contains 'a hyphenated host keeps its old socket' "$(cat "${hy_home}/.config/init-files/phone-tunnel.my-box")" 'socket=/tmp/cm-termux-my_box'
 
+# ComputerName's underscored form is not this machine's old key. On a shared home it can be
+# another machine's file, so it stays put when hostname -s and LocalHostName do not match it.
+foreign_home="${work}/foreign"
+mkdir -p "${foreign_home}/.config/init-files"
+printf 'user=u0_a7\nhost=10.1.1.1\nport=8022\nsocket=/tmp/cm-termux-work_mac\n' \
+    > "${foreign_home}/.config/init-files/phone-tunnel.my_box"
+cat > "${scope_bin}/hostname" <<'EOF'
+#!/usr/bin/env bash
+printf 'bonjour-host\n'
+EOF
+cat > "${scope_bin}/scutil" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+    "--get ComputerName") printf 'my-box\n' ;;
+    "--get LocalHostName") printf 'bonjour-host\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+# shellcheck disable=SC2016  # the bash -c script must expand $1 in the child shell, not here
+env -u XDG_CONFIG_HOME HOME="$foreign_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    bash -c '. "$1"; phone_tunnel_migrate_legacy_state' _ "${root}/lib/phone_tunnel"
+assert_contains 'another machine'\''s underscored ComputerName file stays' \
+    "$(cat "${foreign_home}/.config/init-files/phone-tunnel.my_box")" 'user=u0_a7'
+assert_eq 'that file was not renamed onto this machine' \
+    "$([[ -e "${foreign_home}/.config/init-files/phone-tunnel.my-box" ]] && echo yes || echo no)" 'no'
+
+# The directory can be read but not written. The old file stays, and state reads use it.
+ro_home="${work}/ro"
+ro_dir="${ro_home}/.config/init-files"
+mkdir -p "$ro_dir"
+printf 'user=u0_a8\nhost=127.0.0.1\nport=8022\nsocket=/tmp/cm-termux-bonjour_host\n' \
+    > "${ro_dir}/phone-tunnel.bonjour_host"
+chmod a-w "$ro_dir"
+# shellcheck disable=SC2016  # the bash -c script must expand $1 in the child shell, not here
+ro_out="$(env -u XDG_CONFIG_HOME HOME="$ro_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    bash -c '. "$1"; phone_tunnel_migrate_legacy_state; printf "state=%s\n" "$phone_tunnel_state_file"' \
+    _ "${root}/lib/phone_tunnel" 2>"${work}/ro.err")"
+chmod u+w "$ro_dir"
+assert_contains 'a failed rename keeps the old path' "$ro_out" "state=${ro_dir}/phone-tunnel.bonjour_host"
+assert_contains 'a failed rename says so' "$(cat "${work}/ro.err")" 'could not rename'
+assert_contains 'the old file is still readable' "$(cat "${ro_dir}/phone-tunnel.bonjour_host")" 'user=u0_a8'
+
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"
 mkdir -p "$keys"

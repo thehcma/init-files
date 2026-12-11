@@ -63,22 +63,50 @@ phone_tunnel_legacy_host_key()
     printf '%s\n' "$raw"
 }
 
-# Rename phone-tunnel.<old> onto the current key when the new file is absent. The socket path
-# stored in the file is left as-is, so status/stop still find a master that is already up.
+# Rename phone-tunnel.<old> onto the current key when the new file is absent. The old key is
+# this machine's hostname -s, and on macOS its LocalHostName (the Bonjour name hostname -s
+# follows). ComputerName is not a candidate: the previous release never stored state under it,
+# and on a shared home that underscored name can be another machine's file. The socket path
+# stored in the file is left as-is. A failed rename is reported and later reads stay on the old file.
 phone_tunnel_migrate_legacy_state()
 {
-    local state_dir scutil_bin name key legacy_file seen=" "
+    local state_dir scutil_bin name key legacy_file seen=" " lock_dir waited locked=0
     local -a names=()
 
     [[ -e "$phone_tunnel_state_file" ]] && return 0
     state_dir="${phone_tunnel_state_file%/*}"
+    [[ -n "$state_dir" && "$state_dir" != "$phone_tunnel_state_file" ]] || return 0
+    mkdir -p "$state_dir" 2>/dev/null || true
+
+    if ! declare -F init_files_mkdir_lock >/dev/null 2>&1; then
+        # shellcheck disable=SC1091
+        source "${BASH_SOURCE[0]%/*}/tool_version_cache"
+    fi
+    lock_dir="${state_dir}/.phone-tunnel.migrate.lock"
+    # A directory we cannot write is not a place to spin: leave the old file where it is.
+    if [[ -w "$state_dir" ]]; then
+        waited=0
+        while (( waited < 20 )); do
+            if init_files_mkdir_lock "$lock_dir" 30; then
+                locked=1
+                break
+            fi
+            [[ -e "$phone_tunnel_state_file" ]] && return 0
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+    fi
+    if (( locked == 1 )) && [[ -e "$phone_tunnel_state_file" ]]; then
+        init_files_mkdir_unlock "$lock_dir"
+        return 0
+    fi
+
     names+=("$(hostname -s 2>/dev/null || true)")
     if [[ "${OSTYPE:-}" == darwin* ]]; then
         scutil_bin="$(command -v scutil 2>/dev/null || true)"
         [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
         if [[ -x "$scutil_bin" ]]; then
             names+=("$("$scutil_bin" --get LocalHostName 2>/dev/null || true)")
-            names+=("$("$scutil_bin" --get ComputerName 2>/dev/null || true)")
         fi
     fi
     for name in "${names[@]+"${names[@]}"}"; do
@@ -89,11 +117,22 @@ phone_tunnel_migrate_legacy_state()
         seen+=" ${key} "
         legacy_file="${state_dir}/phone-tunnel.${key}"
         if [[ -f "$legacy_file" && ! -e "$phone_tunnel_state_file" ]]; then
-            mkdir -p "$state_dir"
-            mv "$legacy_file" "$phone_tunnel_state_file" 2>/dev/null || true
+            if (( locked == 1 )) && mv "$legacy_file" "$phone_tunnel_state_file" 2>/dev/null; then
+                init_files_mkdir_unlock "$lock_dir"
+                return 0
+            fi
+            printf 'phone_tunnel: could not rename %s onto %s; reading the old file\n' \
+                "$legacy_file" "$phone_tunnel_state_file" >&2
+            phone_tunnel_state_file="$legacy_file"
+            if (( locked == 1 )); then
+                init_files_mkdir_unlock "$lock_dir"
+            fi
             return 0
         fi
     done
+    if (( locked == 1 )); then
+        init_files_mkdir_unlock "$lock_dir"
+    fi
     return 0
 }
 

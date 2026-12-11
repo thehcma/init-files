@@ -127,6 +127,16 @@ before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
 assert_eq 'a quoted dotted status line is left unchanged' "$before" "$(<"${tmp}/home/config.toml")"
 
+printf '%s\n' '"\u0075i"."status_line" = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'an escaped quoted key is the same table' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "agent.system_prompt_label = '''" '[other]' "'''" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a header inside a multiline string is not a table' "$before" "$(<"${tmp}/home/config.toml")"
+
 py_log="${tmp}/python-used"
 mkdir -p "${tmp}/bin"
 real_python="$(command -v python3)"

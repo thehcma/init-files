@@ -56,4 +56,77 @@ assert_contains 'update_pipx installs through the clean interpreter' "$update_bo
 # shellcheck disable=SC2016  # literal source text, not an expansion
 assert_contains 'the pip flag probe uses that same interpreter' "$update_body" 'pip_supports_install_flag --no-warn-script-location "$pip_python"'
 
+# Run update_pipx with the network and the real pip replaced. The log records which
+# interpreter executed `pip install`, which a source-text check cannot see.
+# The wrapper heredoc inside update_pipx contains a flush-left brace, so cut at the next function.
+eval "$(sed -n '/^function pip_supports_install_flag()/,/^}/p' "${root}/bashrc")"
+eval "$(awk '
+    /^function update_pipx\(\)/ { p = 1 }
+    p && /^function / && !/^function update_pipx/ { exit }
+    p { print }
+' "${root}/bashrc")"
+install_log="${work}/install.log"
+log_q="$(printf '%q' "$install_log")"
+venv_py="${work}/venv-python"
+work_q="$(printf '%q' "$venv_py")"
+cat > "$venv_py" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"--help"* ]]; then
+    printf '%s\n' --no-warn-script-location
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip ]]; then
+    printf '%s\n' "\$0" >> ${log_q}
+    exit 0
+fi
+exit 1
+EOF
+cat > "${work}/python" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"--help"* ]]; then
+    printf '%s\n' --no-warn-script-location
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == venv ]]; then
+    if [[ -n "\${STUB_VENV_FAIL:-}" ]]; then
+        exit 1
+    fi
+    dest="\${3:-}"
+    mkdir -p "\${dest}/bin"
+    cp ${work_q} "\${dest}/bin/python"
+    chmod +x "\${dest}/bin/python"
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip ]]; then
+    printf '%s\n' "\$0" >> ${log_q}
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "${work}/python" "$venv_py"
+
+invalidate_tool_version_cache() { :; }
+python3_meets_minimum() { return 0; }
+python3_has_pip() { return 0; }
+migrate_pipx_host_layout() { :; }
+rewrite_stale_pipx_wrappers() { :; }
+fetch_latest_tool_version() { printf '1.20.0\n'; }
+pipx_metadata_version() { printf '1.20.0\n'; }
+pipx_host_dir() { printf '%s\n' "${HOME}/.local/opt/pipx/test-host"; }
+pip_bootstrap_instructions() { :; }
+
+run_update() {
+    local home="${work}/home-${1}"
+    : >"$install_log"
+    HOME="$home" update_pipx >/dev/null
+    cat "$install_log"
+}
+
+venv_used="$(run_update venv)"
+assert_eq 'pip install runs on the venv interpreter' "$(basename "$(dirname "$venv_used")")" 'bin'
+assert_contains 'the venv interpreter lives under pip-env' "$venv_used" '/pip-env/bin/python'
+
+host_used="$(STUB_VENV_FAIL=1 run_update host)"
+assert_eq 'pip install falls back to the host interpreter' "$host_used" "${work}/python"
+
 test_summary

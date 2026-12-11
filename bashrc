@@ -10697,6 +10697,24 @@ def strip_comment(line):
         i += 1
     return "".join(out)
 
+def toml_basic_escape(text, i):
+    # i points at the character after the backslash. Literal strings do not call this.
+    if i >= len(text):
+        return "\\", i
+    c = text[i]
+    simple = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+    if c in simple:
+        return simple[c], i + 1
+    width = 4 if c == "u" else 8 if c == "U" else 0
+    if width and i + width < len(text):
+        hexpart = text[i + 1:i + 1 + width]
+        if len(hexpart) == width and all(h in "0123456789abcdefABCDEF" for h in hexpart):
+            try:
+                return chr(int(hexpart, 16)), i + 1 + width
+            except ValueError:
+                pass
+    return c, i + 1
+
 def dotted_parts(name):
     parts = []
     buf = []
@@ -10706,8 +10724,8 @@ def dotted_parts(name):
         c = name[i]
         if quote:
             if c == "\\" and quote == '"' and i + 1 < len(name):
-                buf.append(name[i + 1])
-                i += 2
+                ch, i = toml_basic_escape(name, i + 1)
+                buf.append(ch)
                 continue
             if c == quote:
                 quote = ""
@@ -10747,12 +10765,70 @@ def table_parts(header):
 def is_status_line(parts):
     return len(parts) >= 2 and parts[0] == "ui" and parts[1] == "status_line"
 
+def mask_multiline(text):
+    # Blank the body of ''' and """ strings, keeping newlines, so a later line that
+    # looks like [table] is not a header. Single-line quotes stay, so quoted keys still parse.
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("'''", i) or text.startswith('"""', i):
+            delim = text[i:i + 3]
+            out.append(delim)
+            i += 3
+            basic = delim == '"""'
+            while i < n:
+                if basic and text[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if text.startswith(delim, i):
+                    out.append(delim)
+                    i += 3
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        c = text[i]
+        if c == "#":
+            while i < n and text[i] != "\n":
+                out.append(text[i])
+                i += 1
+            continue
+        if c == '"' or c == "'":
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n and text[i] != "\n":
+                if quote == '"' and text[i] == "\\" and i + 1 < n:
+                    out.append(text[i])
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                out.append(text[i])
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while len(view):
+        n = os.write(fd, view)
+        if not n:
+            raise OSError("short write")
+        view = view[n:]
+
 # present: a status line is already set.
 # blocked: ui is an inline table, which a later [ui.status_line] cannot extend.
 # absent: safe to append our table.
 def classify_status_line(text):
     table = []
-    for raw in text.splitlines():
+    for raw in mask_multiline(text).splitlines():
         line = strip_comment(raw).strip()
         if not line:
             continue
@@ -10791,7 +10867,15 @@ def main():
         if "init-files/grok/statusline" in text or classify_status_line(text) != "absent":
             return
         payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd) + "\n"
-        os.write(fd, payload.encode())
+        end = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            write_all(fd, payload.encode())
+        except Exception:
+            try:
+                os.ftruncate(fd, end)
+            except Exception:
+                pass
+            raise
     finally:
         os.close(fd)
 
