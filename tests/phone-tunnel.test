@@ -37,13 +37,61 @@ source "${script_dir}/../lib/phone_tunnel"
 # Assigned in lib/phone_tunnel. The source above is SC1091, so shellcheck cannot see it.
 # shellcheck disable=SC2154
 hkey="$phone_tunnel_host_key"
-if [[ "$(uname -s)" == Darwin ]]; then
-    cn="$(/usr/sbin/scutil --get ComputerName 2>/dev/null || true)"
-    cn="${cn%%.*}"
-    cn="${cn//[^A-Za-z0-9._-]/_}"
-    [[ -n "$cn" ]] || cn="unknown-host"
-    assert_eq 'the scope key is the ComputerName' "$hkey" "$cn"
-fi
+
+# ComputerName wins over hostname -s, and a state file from the old key is renamed.
+# The old key turned '-' and '.' into '_'. The socket path inside the file stays, so a
+# master that is already up is still the one status/stop close.
+scope_home="${work}/scope"
+scope_bin="${work}/scope-bin"
+mkdir -p "$scope_bin" "${scope_home}/.config/init-files"
+cat > "${scope_bin}/hostname" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -s ]]; then printf 'bonjour-host\n'; else printf 'bonjour-host.local\n'; fi
+EOF
+cat > "${scope_bin}/scutil" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+    "--get ComputerName") printf 'my-box\n' ;;
+    "--get LocalHostName") printf 'bonjour-host\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "${scope_bin}/hostname" "${scope_bin}/scutil"
+printf 'user=u0_a9\nhost=127.0.0.1\nport=8022\nsocket=/tmp/cm-termux-bonjour_host\n' \
+    > "${scope_home}/.config/init-files/phone-tunnel.bonjour_host"
+printf 'user=u0_a1\nhost=10.0.0.1\nport=8022\nsocket=/tmp/cm-termux-my_box\n' \
+    > "${scope_home}/.config/init-files/phone-tunnel.my_box"
+scope_out="$(env -u XDG_CONFIG_HOME HOME="$scope_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    bash -c '. "$1"; phone_tunnel_migrate_legacy_state; printf "key=%s\n" "$phone_tunnel_host_key"; printf "socket=%s\n" "$phone_tunnel_default_socket"' \
+    _ "${root}/lib/phone_tunnel")"
+assert_contains 'ComputerName wins over the Bonjour hostname' "$scope_out" 'key=my-box'
+assert_contains 'the default socket uses ComputerName, hyphens kept' "$scope_out" "socket=${scope_home}/.ssh/cm-termux-my-box"
+assert_eq 'the Bonjour state file was renamed' "$([[ -f "${scope_home}/.config/init-files/phone-tunnel.bonjour_host" ]] && echo yes || echo no)" 'no'
+assert_contains 'the renamed file keeps the remembered user' "$(cat "${scope_home}/.config/init-files/phone-tunnel.my-box")" 'user=u0_a9'
+assert_contains 'the renamed file keeps the old socket path' "$(cat "${scope_home}/.config/init-files/phone-tunnel.my-box")" 'socket=/tmp/cm-termux-bonjour_host'
+assert_contains 'a second legacy file is not the one that was moved' "$(cat "${scope_home}/.config/init-files/phone-tunnel.my_box")" 'user=u0_a1'
+
+# No Bonjour file: the hyphenated ComputerName under the old tr (my_box) is still picked up.
+hy_home="${work}/hy"
+mkdir -p "${hy_home}/.config/init-files"
+printf 'user=u0_a4\nhost=127.0.0.1\nport=8022\nsocket=/tmp/cm-termux-my_box\n' \
+    > "${hy_home}/.config/init-files/phone-tunnel.my_box"
+cat > "${scope_bin}/hostname" <<'EOF'
+#!/usr/bin/env bash
+printf 'my-box\n'
+EOF
+cat > "${scope_bin}/scutil" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+    "--get ComputerName"|"--get LocalHostName") printf 'my-box\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+env -u XDG_CONFIG_HOME HOME="$hy_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    bash -c '. "$1"; phone_tunnel_migrate_legacy_state' _ "${root}/lib/phone_tunnel"
+assert_eq 'the underscored state file was renamed' "$([[ -f "${hy_home}/.config/init-files/phone-tunnel.my_box" ]] && echo yes || echo no)" 'no'
+assert_contains 'a hyphenated host keeps its remembered user' "$(cat "${hy_home}/.config/init-files/phone-tunnel.my-box")" 'user=u0_a4'
+assert_contains 'a hyphenated host keeps its old socket' "$(cat "${hy_home}/.config/init-files/phone-tunnel.my-box")" 'socket=/tmp/cm-termux-my_box'
 
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"

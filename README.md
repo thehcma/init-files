@@ -540,7 +540,7 @@ Discovery: the last working host is offered first; otherwise the /24 around this
 `known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match.
 The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered per machine in `~/.config/init-files/phone-tunnel.<host>`
 (the control socket defaults to `~/.ssh/cm-termux-<host>`, since a socket only works on the machine that made it and homes may be NFS-shared).
-`<host>` is the same scope key as the prompt (macOS ComputerName, not the Bonjour name).
+`<host>` is the same scope key as the prompt (macOS ComputerName, not the Bonjour name). A state file left under the old key is renamed the next time `phone_tunnel` or `ssh_phone_via_tunnel` runs; the socket path recorded in it is kept, so a master that is already up can still be closed.
 The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done.
 On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
 

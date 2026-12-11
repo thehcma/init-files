@@ -53,6 +53,50 @@ phone_tunnel_host_key="$(_init_files_sanitize_host "$(_init_files_raw_host_label
 phone_tunnel_default_socket="${HOME}/.ssh/cm-termux-${phone_tunnel_host_key}"
 phone_tunnel_state_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/phone-tunnel.${phone_tunnel_host_key}"
 
+# Previous release: `hostname -s | tr -c 'A-Za-z0-9\n' '_'` (empty → host). Hyphens and dots
+# became underscores, and on macOS the name was the Bonjour name rather than ComputerName.
+phone_tunnel_legacy_host_key()
+{
+    local raw
+    raw="$(printf '%s\n' "${1-}" | tr -c 'A-Za-z0-9\n' '_')"
+    [[ -n "$raw" ]] || raw=host
+    printf '%s\n' "$raw"
+}
+
+# Rename phone-tunnel.<old> onto the current key when the new file is absent. The socket path
+# stored in the file is left as-is, so status/stop still find a master that is already up.
+phone_tunnel_migrate_legacy_state()
+{
+    local state_dir scutil_bin name key legacy_file seen=" "
+    local -a names=()
+
+    [[ -e "$phone_tunnel_state_file" ]] && return 0
+    state_dir="${phone_tunnel_state_file%/*}"
+    names+=("$(hostname -s 2>/dev/null || true)")
+    if [[ "${OSTYPE:-}" == darwin* ]]; then
+        scutil_bin="$(command -v scutil 2>/dev/null || true)"
+        [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
+        if [[ -x "$scutil_bin" ]]; then
+            names+=("$("$scutil_bin" --get LocalHostName 2>/dev/null || true)")
+            names+=("$("$scutil_bin" --get ComputerName 2>/dev/null || true)")
+        fi
+    fi
+    for name in "${names[@]+"${names[@]}"}"; do
+        [[ -n "$name" ]] || continue
+        key="$(phone_tunnel_legacy_host_key "$name")"
+        [[ "$key" == "$phone_tunnel_host_key" ]] && continue
+        [[ "$seen" == *" ${key} "* ]] && continue
+        seen+=" ${key} "
+        legacy_file="${state_dir}/phone-tunnel.${key}"
+        if [[ -f "$legacy_file" && ! -e "$phone_tunnel_state_file" ]]; then
+            mkdir -p "$state_dir"
+            mv "$legacy_file" "$phone_tunnel_state_file" 2>/dev/null || true
+            return 0
+        fi
+    done
+    return 0
+}
+
 # Foot-gun checks (see .cursor/rules/interactive-input.mdc): these values end up on an ssh
 # command line. Hosts and users may not start with "-", so they cannot be read as ssh options.
 phone_tunnel_valid_host()

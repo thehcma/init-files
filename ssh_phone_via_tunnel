@@ -37,6 +37,7 @@ ssh_phone_via_tunnel_main()
 {
     local socket="" force_tty=0 user host port
 
+    phone_tunnel_migrate_legacy_state
     while (( $# > 0 )); do
         case "$1" in
             -h | --help) ssh_phone_via_tunnel_usage; return 0 ;;
