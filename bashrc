@@ -10766,15 +10766,16 @@ def is_status_line(parts):
     return len(parts) >= 2 and parts[0] == "ui" and parts[1] == "status_line"
 
 def mask_multiline(text):
-    # Blank the body of ''' and """ strings, keeping newlines, so a later line that
-    # looks like [table] is not a header. Single-line quotes stay, so quoted keys still parse.
+    # Blank ''' and """ strings, delimiters included, keeping newlines. A later
+    # line that looks like [table] is not a header, and a ] after the closer
+    # still counts. Single-line quotes stay, so quoted keys still parse.
     out = []
     i = 0
     n = len(text)
     while i < n:
         if text.startswith("'''", i) or text.startswith('"""', i):
             delim = text[i:i + 3]
-            out.append(delim)
+            out.append("   ")
             i += 3
             basic = delim == '"""'
             while i < n:
@@ -10783,7 +10784,7 @@ def mask_multiline(text):
                     i += 2
                     continue
                 if text.startswith(delim, i):
-                    out.append(delim)
+                    out.append("   ")
                     i += 3
                     # A run of four or five quotes ends the string. The extra one
                     # or two are content, same as tomllib. Leaving them starts a

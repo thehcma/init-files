@@ -156,6 +156,23 @@ assert_contains 'a held lock says to retry' "$(cat "${work}/held.err")" 'migrati
 assert_eq 'a held lock does not rename the old file' "$([[ -f "${held_dir}/phone-tunnel.bonjour_host" ]] && echo yes || echo no)" 'yes'
 assert_eq 'a held lock does not create the new file' "$([[ -e "${held_dir}/phone-tunnel.my-box" ]] && echo yes || echo no)" 'no'
 
+# --help returns before migration, so a lock another process still holds does not block it.
+set +e
+help_out="$(env -u XDG_CONFIG_HOME HOME="$held_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    "$tool" --help 2>"${work}/held-help.err")"
+help_ec=$?
+via_help="$(env -u XDG_CONFIG_HOME HOME="$held_home" OSTYPE=darwin25 PATH="${scope_bin}:${PATH}" \
+    "${root}/ssh_phone_via_tunnel" --help 2>"${work}/held-via-help.err")"
+via_ec=$?
+set -e
+assert_eq 'phone_tunnel --help exits 0 while migration is locked' "$help_ec" '0'
+assert_contains 'phone_tunnel --help still prints usage while migration is locked' "$help_out" 'Usage: phone_tunnel'
+assert_eq 'phone_tunnel --help does not complain about the lock' "$([[ -s "${work}/held-help.err" ]] && echo yes || echo no)" 'no'
+assert_eq 'ssh_phone_via_tunnel --help exits 0 while migration is locked' "$via_ec" '0'
+assert_contains 'ssh_phone_via_tunnel --help still prints usage while migration is locked' "$via_help" 'Usage: ssh_phone_via_tunnel'
+assert_eq 'ssh_phone_via_tunnel --help does not complain about the lock' "$([[ -s "${work}/held-via-help.err" ]] && echo yes || echo no)" 'no'
+assert_eq 'help does not rename the old file' "$([[ -f "${held_dir}/phone-tunnel.bonjour_host" ]] && echo yes || echo no)" 'yes'
+
 # A real (passphrase-less, throwaway) key pair so ssh-keygen -lf works on the .pub; the agent is faked.
 keys="${work}/keys"
 mkdir -p "$keys"

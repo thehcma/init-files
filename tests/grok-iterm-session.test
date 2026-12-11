@@ -147,6 +147,11 @@ before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
 assert_eq 'a multiline array is not a table header' "$before" "$(<"${tmp}/home/config.toml")"
 
+printf '%s\n' '[ui]' 'labels = [' '  """first' 'last""", ]' 'status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a multiline string inside an array does not hide the status line' "$before" "$(<"${tmp}/home/config.toml")"
+
 printf '%s\n' "agent.system_prompt_label = '''foo'''''" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
 before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
@@ -154,8 +159,11 @@ assert_eq 'a five-quote closer does not mask the next key' "$before" "$(<"${tmp}
 
 printf '%s\n' "# command = \"${tmp}/clone/grok/statusline\"" >"${tmp}/home/config.toml"
 _init_files_ensure_grok_iterm_statusline
-assert_contains 'a commented statusline path does not block install' "$(<"${tmp}/home/config.toml")" \
-    "command = \"${tmp}/clone/grok/statusline\""
+if grep -Fxq "command = \"${tmp}/clone/grok/statusline\"" "${tmp}/home/config.toml"; then
+    pass_case 'a commented statusline path does not block install'
+else
+    fail_case 'a commented statusline path does not block install'
+fi
 
 # U+1F600 as UTF-8 octets, so the test file stays ASCII and bash 3.2 can build the path.
 grin="$(printf '\360\237\230\200')"
