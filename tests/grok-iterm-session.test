@@ -147,6 +147,39 @@ before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
 assert_eq 'a five-quote closer does not mask the next key' "$before" "$(<"${tmp}/home/config.toml")"
 
+printf '%s\n' "# command = \"${tmp}/clone/grok/statusline\"" >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+assert_contains 'a commented statusline path does not block install' "$(<"${tmp}/home/config.toml")" \
+    "command = \"${tmp}/clone/grok/statusline\""
+
+# U+1F600 as UTF-8 octets, so the test file stays ASCII and bash 3.2 can build the path.
+grin="$(printf '\360\237\230\200')"
+emoji_root="${tmp}/e-${grin}"
+mkdir -p "${emoji_root}/grok"
+printf '#!/bin/bash\n' >"${emoji_root}/grok/statusline"
+chmod +x "${emoji_root}/grok/statusline"
+saved_dir="$init_files_dir"
+init_files_dir="$emoji_root"
+printf '%s\n' 'mouse = true' >"${tmp}/home/config.toml"
+_init_files_ensure_grok_iterm_statusline
+init_files_dir="$saved_dir"
+emoji_cfg="$(<"${tmp}/home/config.toml")"
+assert_contains 'a non-BMP path is written as itself' "$emoji_cfg" "$grin"
+assert_eq 'a non-BMP path is not a surrogate escape' "$(printf '%s\n' "$emoji_cfg" | grep -c 'ud83d' || true)" '0'
+python3 - "${tmp}/home/config.toml" <<'PY'
+import io, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+low = text.lower()
+if "\\ud83d" in low:
+    sys.exit(1)
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+tomllib.load(io.BytesIO(text.encode()))
+PY
+pass_case 'a non-BMP path is TOML tomllib accepts'
+
 py_log="${tmp}/python-used"
 mkdir -p "${tmp}/bin"
 real_python="$(command -v python3)"

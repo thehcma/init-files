@@ -10872,9 +10872,12 @@ def main():
                 break
             chunks.append(chunk)
         text = b"".join(chunks).decode("utf-8", "replace")
-        if "init-files/grok/statusline" in text or classify_status_line(text) != "absent":
+        # A commented-out path is not a status line. classify_status_line already
+        # ignores comments; a raw substring match would skip the install.
+        if classify_status_line(text) != "absent":
             return
-        payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd) + "\n"
+        # ensure_ascii would emit surrogate escapes for a non-BMP path, which TOML rejects.
+        payload = '\n[ui.status_line]\ntype = "command"\ncommand = ' + json.dumps(cmd, ensure_ascii=False) + "\n"
         end = os.lseek(fd, 0, os.SEEK_CUR)
         try:
             write_all(fd, payload.encode())
