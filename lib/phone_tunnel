@@ -95,6 +95,11 @@ phone_tunnel_migrate_legacy_state()
             sleep 0.1
             waited=$((waited + 1))
         done
+        if (( locked != 1 )); then
+            # Another migration still holds the lock and may rename the old file
+            # onto this path. Reading the old path would miss that rename.
+            return 0
+        fi
     fi
     if (( locked == 1 )) && [[ -e "$phone_tunnel_state_file" ]]; then
         init_files_mkdir_unlock "$lock_dir"

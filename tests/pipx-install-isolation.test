@@ -75,7 +75,10 @@ if [[ "\$*" == *"--help"* ]]; then
     printf '%s\n' --no-warn-script-location
     exit 0
 fi
-if [[ "\${1:-}" == -m && "\${2:-}" == pip ]]; then
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == --version ]]; then
+    exit 0
+fi
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == install ]]; then
     printf '%s\n' "\$0" >> ${log_q}
     exit 0
 fi
@@ -97,7 +100,7 @@ if [[ "\${1:-}" == -m && "\${2:-}" == venv ]]; then
     chmod +x "\${dest}/bin/python"
     exit 0
 fi
-if [[ "\${1:-}" == -m && "\${2:-}" == pip ]]; then
+if [[ "\${1:-}" == -m && "\${2:-}" == pip && "\${3:-}" == install ]]; then
     printf '%s\n' "\$0" >> ${log_q}
     exit 0
 fi
@@ -125,6 +128,7 @@ run_update() {
 venv_used="$(run_update venv)"
 assert_eq 'pip install runs on the venv interpreter' "$(basename "$(dirname "$venv_used")")" 'bin'
 assert_contains 'the venv interpreter lives under pip-env' "$venv_used" '/pip-env/bin/python'
+assert_eq 'a version check is not recorded as an install' "$(printf '%s\n' "$venv_used" | grep -c '/pip-env/bin/python')" '1'
 
 host_used="$(STUB_VENV_FAIL=1 run_update host)"
 assert_eq 'pip install falls back to the host interpreter' "$host_used" "${work}/python"

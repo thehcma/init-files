@@ -137,6 +137,16 @@ before="$(<"${tmp}/home/config.toml")"
 _init_files_ensure_grok_iterm_statusline
 assert_eq 'a header inside a multiline string is not a table' "$before" "$(<"${tmp}/home/config.toml")"
 
+printf '%s\n' "agent.system_prompt_label = '''foo'''' # owner's \"\"\" note" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a four-quote closer does not mask the next key' "$before" "$(<"${tmp}/home/config.toml")"
+
+printf '%s\n' "agent.system_prompt_label = '''foo'''''" 'ui.status_line = { type = "disabled" }' >"${tmp}/home/config.toml"
+before="$(<"${tmp}/home/config.toml")"
+_init_files_ensure_grok_iterm_statusline
+assert_eq 'a five-quote closer does not mask the next key' "$before" "$(<"${tmp}/home/config.toml")"
+
 py_log="${tmp}/python-used"
 mkdir -p "${tmp}/bin"
 real_python="$(command -v python3)"

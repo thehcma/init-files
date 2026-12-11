@@ -10785,6 +10785,14 @@ def mask_multiline(text):
                 if text.startswith(delim, i):
                     out.append(delim)
                     i += 3
+                    # A run of four or five quotes ends the string. The extra one
+                    # or two are content, same as tomllib. Leaving them starts a
+                    # new quote and can mask a later status line.
+                    extra = 0
+                    while extra < 2 and i < n and text[i] == delim[0]:
+                        out.append(" ")
+                        i += 1
+                        extra += 1
                     break
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
