@@ -7171,11 +7171,12 @@ EOF
 
 function pip_supports_install_flag()
 {
-    local flag
+    local flag py
 
     flag="$1"
-    command -v "$init_tool_python3" > /dev/null 2>&1 || return 1
-    "$init_tool_python3" -m pip install --help 2> /dev/null | grep -q -- "$flag"
+    py="${2:-$init_tool_python3}"
+    command -v "$py" > /dev/null 2>&1 || return 1
+    "$py" -m pip install --help 2> /dev/null | grep -q -- "$flag"
 }
 
 function pipx()
@@ -12009,9 +12010,33 @@ function update_pnpm()
     pnpm --version
 }
 
+# Print a Python whose pip can install pipx without seeing the host's packages.
+# pipx 1.20+ requires filelock>=4.2. `pip install --target` still conflict-checks
+# the interpreter it runs from, so a host virtualenv that wants filelock<4 (20.36.1)
+# makes pip report an error even though the target tree is separate. A throwaway
+# venv has neither package. Where python3-venv is missing, use the host interpreter.
+function _init_pipx_install_python()
+{
+    local dest
+
+    dest="${1:-}"
+    if [[ -n "$dest" && "$dest" == /* && "$dest" != / ]] \
+        && "$init_tool_python3" -m venv "$dest" > /dev/null 2>&1 \
+        && [[ -x "$dest/bin/python" ]] \
+        && "$dest/bin/python" -m pip --version > /dev/null 2>&1
+    then
+        printf '%s\n' "$dest/bin/python"
+        return 0
+    fi
+    if [[ -n "$dest" && "$dest" == /* && "$dest" != / ]]; then
+        rm -rf "$dest"
+    fi
+    printf '%s\n' "$init_tool_python3"
+}
+
 function update_pipx()
 {
-    local current_link install_dir installed_version old_install package_spec pipx_host_dir tmp_dir
+    local current_link install_dir installed_version old_install package_spec pip_python pipx_host_dir tmp_dir
 
     invalidate_tool_version_cache
 
@@ -12057,14 +12082,15 @@ function update_pipx()
         return 1
     }
 
+    pip_python="$(_init_pipx_install_python "$tmp_dir/pip-env")"
     {
         local -a pip_install_args
 
         pip_install_args=(--upgrade --target "$install_dir/site")
-        if pip_supports_install_flag --no-warn-script-location; then
+        if pip_supports_install_flag --no-warn-script-location "$pip_python"; then
             pip_install_args+=(--no-warn-script-location)
         fi
-        env -u PIP_PREFIX "$init_tool_python3" -m pip install "${pip_install_args[@]}" "$package_spec"
+        env -u PIP_PREFIX "$pip_python" -m pip install "${pip_install_args[@]}" "$package_spec"
     } || {
         rm -rf "$tmp_dir"
         if ! python3_has_pip; then
