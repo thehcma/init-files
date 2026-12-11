@@ -10611,11 +10611,15 @@ function _init_files_grok_is_session_launch()
     return 0
 }
 
-# True when this file is the macOS Command Line Tools stub. Running that
-# stub opens an install dialog, so callers must skip it.
+# True when this path is /usr/bin/python3 on a Mac with no Command Line Tools.
+# The shim is the same file either way; xcode-select -p is what says the tools
+# are installed. Running the shim without them opens an install dialog.
 function _init_files_python_is_clt_stub()
 {
-    [[ -f "${1:-}" ]] && grep -q xcode-select "$1" 2>/dev/null
+    [[ "${1:-}" == /usr/bin/python3 ]] || return 1
+    [[ "$(uname -s)" == Darwin ]] || return 1
+    xcode-select -p >/dev/null 2>&1 && return 1
+    return 0
 }
 
 # Recorded init_tool_python3, else the first python3 on PATH. Never the stub.

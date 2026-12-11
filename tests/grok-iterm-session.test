@@ -137,17 +137,40 @@ printf '%s\n' "\$0" >>"\${PYTHON_USED:?}"
 exec ${real_python_q} "\$@"
 EOF
 chmod +x "${tmp}/bin/python3"
-stub="${tmp}/python-stub"
-printf '%s\n' '#!/bin/bash' 'echo xcode-select' >"$stub"
-chmod +x "$stub"
+mkdir -p "${tmp}/xcode-fail" "${tmp}/xcode-ok"
+printf '%s\n' '#!/bin/bash' 'exit 1' >"${tmp}/xcode-fail/xcode-select"
+printf '%s\n' '#!/bin/bash' 'echo /Library/Developer/CommandLineTools' 'exit 0' >"${tmp}/xcode-ok/xcode-select"
+chmod +x "${tmp}/xcode-fail/xcode-select" "${tmp}/xcode-ok/xcode-select"
+if PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub "${tmp}/bin/python3"; then
+    fail_case 'another python is not the Command Line Tools shim'
+else
+    pass_case 'another python is not the Command Line Tools shim'
+fi
+if [[ "$(uname -s)" == Darwin ]]; then
+    if PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+        pass_case 'missing Command Line Tools makes /usr/bin/python3 unsafe'
+    else
+        fail_case 'missing Command Line Tools makes /usr/bin/python3 unsafe'
+    fi
+    if PATH="${tmp}/xcode-ok:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+        fail_case 'installed Command Line Tools keep /usr/bin/python3 usable'
+    else
+        pass_case 'installed Command Line Tools keep /usr/bin/python3 usable'
+    fi
+    export PYTHON_USED="$py_log"
+    export init_tool_python3=/usr/bin/python3
+    : >"$py_log"
+    printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
+    PATH="${tmp}/bin:${tmp}/xcode-fail:${PATH}" _init_files_ensure_grok_iterm_statusline
+    assert_eq 'the Command Line Tools shim is skipped for the PATH interpreter' "$(cat "$py_log")" "${tmp}/bin/python3"
+    assert_contains 'PATH python is used when the recorded one is the shim' "$(<"${tmp}/home/config.toml")" \
+        "command = \"${tmp}/clone/grok/statusline\""
+elif PATH="${tmp}/xcode-fail:${PATH}" _init_files_python_is_clt_stub /usr/bin/python3; then
+    fail_case 'non-macOS does not treat /usr/bin/python3 as the Command Line Tools shim'
+else
+    pass_case 'non-macOS does not treat /usr/bin/python3 as the Command Line Tools shim'
+fi
 export PYTHON_USED="$py_log"
-export init_tool_python3="$stub"
-: >"$py_log"
-printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"
-PATH="${tmp}/bin:${PATH}" _init_files_ensure_grok_iterm_statusline
-assert_eq 'the Command Line Tools stub is skipped for the PATH interpreter' "$(cat "$py_log")" "${tmp}/bin/python3"
-assert_contains 'PATH python is used when the recorded one is the stub' "$(<"${tmp}/home/config.toml")" \
-    "command = \"${tmp}/clone/grok/statusline\""
 : >"$py_log"
 export init_tool_python3="${tmp}/bin/python3"
 printf '%s\n' '[ui]' 'x = 1' >"${tmp}/home/config.toml"

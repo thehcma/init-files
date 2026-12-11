@@ -16,15 +16,20 @@ payload="$(cat || true)"
 [[ -n "$payload" ]] || exit 0
 
 # Prefer the interpreter the grok wrapper recorded. Fall back to PATH.
-# Never run the macOS Command Line Tools stub (it opens an install dialog).
+# /usr/bin/python3 is the same shim with or without the Command Line Tools.
+# xcode-select -p says whether running that shim would open the install dialog.
+_statusline_python_is_clt_stub()
+{
+    [[ "$1" == /usr/bin/python3 ]] || return 1
+    [[ "$(uname -s)" == Darwin ]] || return 1
+    xcode-select -p >/dev/null 2>&1 && return 1
+    return 0
+}
 py="${INIT_FILES_PYTHON3:-}"
-if [[ -z "$py" || ! -x "$py" ]]; then
+if [[ -z "$py" || ! -x "$py" ]] || _statusline_python_is_clt_stub "$py"; then
     py="$(command -v python3 2>/dev/null || true)"
 fi
-if [[ -z "$py" || ! -x "$py" ]]; then
-    exit 0
-fi
-if [[ -f "$py" ]] && grep -q xcode-select "$py" 2>/dev/null; then
+if [[ -z "$py" || ! -x "$py" ]] || _statusline_python_is_clt_stub "$py"; then
     exit 0
 fi
 
