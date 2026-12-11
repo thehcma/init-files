@@ -4550,7 +4550,7 @@ function detect_uv_update_strategy()
         # shellcheck disable=SC2119
         if ! pipx_is_usable; then
             printf 'pipx-bootstrap\tuv'
-        elif pipx_venv_missing_pip "$resolved_uv_path"; then
+        elif pipx_venv_needs_reinstall "$resolved_uv_path"; then
             printf 'pipx-reinstall\tuv'
         else
             printf 'pipx\tuv'
@@ -7619,7 +7619,12 @@ function pipx_update_command()
     printf 'update_pipx'
 }
 
-function pipx_venv_missing_pip()
+# True when a pipx-managed tool's venv cannot be upgraded in place: broken or
+# missing interpreter (typical after a system Python upgrade), or no usable pip.
+# Formerly pipx_venv_missing_pip — that helper returned false on a dead
+# interpreter, so detect_uv_update_strategy chose "pipx upgrade" and pipx
+# printed "invalid python interpreter".
+function pipx_venv_needs_reinstall()
 {
     local resolved_tool_path venv_dir venv_python
 
@@ -7629,10 +7634,25 @@ function pipx_venv_missing_pip()
 
     venv_dir="${resolved_tool_path%/bin/*}"
     venv_python="$venv_dir/bin/python"
-    [[ -x "$venv_python" ]] || return 1
+
+    # Broken/missing symlink → pipx: "invalid python interpreter"
+    if [[ ! -e "$venv_python" || ! -x "$venv_python" ]]; then
+        return 0
+    fi
+
+    # Present but cannot run (stale binary / loader failure)
+    if ! "$venv_python" -c 'import sys' > /dev/null 2>&1; then
+        return 0
+    fi
 
     "$venv_python" -m pip --version > /dev/null 2>&1 || return 0
     return 1
+}
+
+# Compat alias for older call sites / muscle memory.
+function pipx_venv_missing_pip()
+{
+    pipx_venv_needs_reinstall "$@"
 }
 
 function corepack_command_path()
@@ -11956,7 +11976,11 @@ function update_uv()
             update_pipx && pipx upgrade "$package_name"
             ;;
         pipx-reinstall)
-            pipx reinstall "$package_name"
+            # pipx reinstall fails when metadata lacks preinstall history
+            # (common for installs that predate tracking); uninstall+install
+            # with the current interpreter is the reliable fix.
+            pipx uninstall "$package_name" \
+                && pipx install "$package_name" --python "${init_tool_python3:-python3}"
             ;;
         pipx)
             pipx upgrade "$package_name"
@@ -12003,7 +12027,8 @@ function uv_update_command()
             printf 'update_pipx && pipx upgrade %s' "$package_name"
             ;;
         pipx-reinstall)
-            printf 'pipx reinstall %s' "$package_name"
+            printf 'pipx uninstall %s && pipx install %s --python "${init_tool_python3:-python3}"' \
+                "$package_name" "$package_name"
             ;;
         pipx)
             printf 'pipx upgrade %s' "$package_name"
