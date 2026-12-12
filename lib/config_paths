@@ -188,10 +188,13 @@ init_files_grok_link_lock_acquire()
         if mkdir "$reclaim" 2>/dev/null; then
             printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${reclaim}/owner" || true
             if [[ -d "$lock" ]]; then
-                if [[ ! -f "${lock}/owner" ]]; then
+                # An empty owner file is a writer killed mid-update. Treat it
+                # like a missing file, after one more look so a live writer
+                # can finish the two-line write.
+                if [[ ! -s "${lock}/owner" ]]; then
                     sleep 0.05
                 fi
-                if [[ ! -f "${lock}/owner" ]]; then
+                if [[ ! -s "${lock}/owner" ]]; then
                     rm -rf "$lock"
                 else
                     init_files_grok_link_lock_read_owner "${lock}/owner" || true

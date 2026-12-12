@@ -299,6 +299,17 @@ fi
 assert_eq 'reclaimed ownerless lock records this shell' "$(sed -n '2p' "${bare}/owner")" \
     "$init_files_grok_lock_owner_pid"
 init_files_grok_link_lock_release "$bare"
+blank="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$blank"
+: > "${blank}/owner"
+if init_files_grok_link_lock_acquire "$blank"; then
+    pass_case 'an empty owner file is reclaimed after the grace'
+else
+    fail_case 'an empty owner file is reclaimed after the grace'
+fi
+assert_eq 'reclaimed empty owner records this shell' "$(sed -n '2p' "${blank}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+init_files_grok_link_lock_release "$blank"
 
 printf '\n=== linking does not need python3 ===\n'
 new_home k
