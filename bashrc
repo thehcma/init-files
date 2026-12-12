@@ -9217,6 +9217,11 @@ _init_files_provision_already_current()
     [[ -n "$last" && "$last" == "$head_sha" ]] || return 1
     if declare -F _init_files_deploy_drift_reasons > /dev/null 2>&1; then
         drift="$(_init_files_deploy_drift_reasons 2>/dev/null || true)"
+        # A dangling grok link has no overlay file for provision to restore.
+        # Leave it for the manual drift offer, and do not provision every refresh.
+        if [[ -n "$drift" ]]; then
+            drift="$(printf '%s\n' "$drift" | grep -v '^grok config.toml symlink is dangling ' || true)"
+        fi
         [[ -z "$drift" ]] || return 1
     fi
     return 0
@@ -10451,6 +10456,10 @@ EOF
         printf 'refresh_grok_config: could not lock the grok config link\n' >&2
         return 1
     fi
+    if [[ "${rc:-0}" -eq 3 ]]; then
+        printf 'refresh_grok_config: could not replace ~/.grok/config.toml\n' >&2
+        return 1
+    fi
     if [[ "${rc:-0}" -ne 0 ]]; then
         printf 'refresh_grok_config: ~/.grok/config.toml exists and is not a file/symlink\n' >&2
         return 1
@@ -10948,7 +10957,7 @@ function _init_files_python3()
 # flock so two first launches cannot both append.
 function _init_files_ensure_grok_iterm_statusline()
 {
-    local home cfg cmd target dir py overlay_src followed_overlay
+    local home cfg cmd target dir py overlay_src followed_overlay cfg_dir src_dir
     home="${GROK_HOME:-$HOME/.grok}"
     cfg="${home}/config.toml"
     followed_overlay=0
@@ -10962,8 +10971,13 @@ function _init_files_ensure_grok_iterm_statusline()
             cfg="$target"
             if type init_files_grok_config_source > /dev/null 2>&1; then
                 overlay_src="$(init_files_grok_config_source 2>/dev/null || true)"
-                if [[ -n "$overlay_src" && "$cfg" == "$overlay_src" ]]; then
-                    followed_overlay=1
+                if [[ -n "$overlay_src" ]]; then
+                    cfg_dir="$(cd "$(dirname "$cfg")" 2>/dev/null && pwd -P)" || cfg_dir=""
+                    src_dir="$(cd "$(dirname "$overlay_src")" 2>/dev/null && pwd -P)" || src_dir=""
+                    if [[ -n "$cfg_dir" && -n "$src_dir" \
+                        && "${cfg_dir}/$(basename "$cfg")" == "${src_dir}/$(basename "$overlay_src")" ]]; then
+                        followed_overlay=1
+                    fi
                 fi
             fi
         fi

@@ -9,13 +9,9 @@ Human-oriented install/refresh steps live in [README.md](README.md). Platform is
 At the **start of every agent session**, before acting from assumed conventions:
 
 1. Read this `AGENTS.md` in full.
-2. Read every rule under `.cursor/rules/*.mdc` whose front matter has
-   `alwaysApply: true`, plus any rule whose `globs` match files you will touch.
-   `AGENTS.md` and the `.cursor/rules/` files together are the contract — neither
-   alone is complete.
+2. Read every rule under `.cursor/rules/*.mdc` whose front matter has `alwaysApply: true`, plus any rule whose `globs` match files you will touch. `AGENTS.md` and the `.cursor/rules/` files together are the contract — neither alone is complete.
 
-`CLAUDE.md` (a `@AGENTS.md` import) and `.github/copilot-instructions.md` exist so
-Claude Code and Copilot reach this same guidance; do not put rules in them.
+`CLAUDE.md` (a `@AGENTS.md` import) and `.github/copilot-instructions.md` exist so Claude Code and Copilot reach this same guidance; do not put rules in them.
 
 ---
 
@@ -329,13 +325,9 @@ Flags: `-f` / `--force`, `-q` / `--quiet`, `--no-dev` / `--dev`, `--github-https
 
 When adding a tool bashrc needs:
 
-1. Check whether the tool has a local/no-admin install mechanism (static
-   GitHub-release binary, official no-sudo installer script) before defaulting
-   to brew — see [.cursor/rules/local-install-preference.mdc](.cursor/rules/local-install-preference.mdc).
-   If so, extend `lib/release_install` rather than brew-only `record_tool` hints.
+1. Check whether the tool has a local/no-admin install mechanism (static GitHub-release binary, official no-sudo installer script) before defaulting to brew — see [.cursor/rules/local-install-preference.mdc](.cursor/rules/local-install-preference.mdc). If so, extend `lib/release_install` rather than brew-only `record_tool` hints.
 2. Add `init_tool_*` default / usage in `bashrc`.
-3. Add `record_tool` candidates + hints in `provision_init_files` (local path
-   before brew on modern macOS; older/system vs Linux).
+3. Add `record_tool` candidates + hints in `provision_init_files` (local path before brew on modern macOS; older/system vs Linux).
 4. Keep path acceptance in `lib/tool_path` (do not fork a second verifier in either caller).
 5. Bump `INIT_FILES_TOOLS_REVISION` in `provision_init_files` and `bashrc`.
 6. Re-run `provision_init_files` on the current host and confirm `tools` + hints.

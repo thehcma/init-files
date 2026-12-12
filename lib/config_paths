@@ -45,23 +45,62 @@ init_files_grok_config_source()
     return 1
 }
 
+# Record the pid of the shell running this function in
+# init_files_grok_lock_owner_pid. Call it as a statement. $$ stays the parent
+# shell inside $(...) and in a background job, and bash 3.2 has no BASHPID.
+# A child sh reports this shell as its PPID. Capturing this function with $()
+# is wrong: that substitution exits before the caller can use the pid, and a
+# nested one can exec the child so the recorded pid is the long-lived parent.
+init_files_grok_link_lock_owner()
+{
+    local pidfile
+
+    pidfile="$(mktemp "${TMPDIR:-/tmp}/init-files-grok-owner.XXXXXX")" || return 1
+    sh -c 'printf "%s\n" "$PPID"' >"$pidfile" || {
+        rm -f "$pidfile"
+        return 1
+    }
+    init_files_grok_lock_owner_pid="$(cat "$pidfile")"
+    rm -f "$pidfile"
+    [[ "$init_files_grok_lock_owner_pid" =~ ^[0-9]+$ ]] || return 1
+}
+
 # Exclusive mkdir lock so two repairs cannot share a backup name. A dead
-# holder's pid is cleared; a live holder is waited out. Returns 0 when this
+# holder is moved aside and removed, so the cleanup cannot delete a lock
+# another repair created after the dead pid was noticed. Returns 0 when this
 # process owns the lock.
 init_files_grok_link_lock_acquire()
 {
-    local lock="$1" i holder
+    local lock="$1" i holder owner stale
 
+    init_files_grok_link_lock_owner || return 1
+    owner="$init_files_grok_lock_owner_pid"
     i=0
     while [[ "$i" -lt 50 ]]; do
         if mkdir "$lock" 2>/dev/null; then
-            printf '%s\n' "$$" >"${lock}/pid" || true
+            printf '%s\n' "$owner" >"${lock}/pid" || true
             return 0
         fi
         holder="$(cat "${lock}/pid" 2>/dev/null || true)"
-        if [[ -n "$holder" && "$holder" != "$$" ]] && ! kill -0 "$holder" 2>/dev/null; then
-            rm -rf "$lock"
+        if [[ -n "$holder" ]] && { [[ "$holder" == "$owner" ]] || kill -0 "$holder" 2>/dev/null; }; then
+            i=$((i + 1))
+            sleep 0.05
             continue
+        fi
+        # Empty pid: the owner may still be writing it. Wait a few passes.
+        if [[ -z "$holder" && "$i" -lt 5 ]]; then
+            i=$((i + 1))
+            sleep 0.05
+            continue
+        fi
+        stale="${lock}.stale.${owner}"
+        if mv "$lock" "$stale" 2>/dev/null; then
+            holder="$(cat "${stale}/pid" 2>/dev/null || true)"
+            if [[ -z "$holder" ]] || ! kill -0 "$holder" 2>/dev/null; then
+                rm -rf "$stale"
+            else
+                mv "$stale" "$lock" 2>/dev/null || rm -rf "$stale"
+            fi
         fi
         i=$((i + 1))
         sleep 0.05
@@ -77,7 +116,7 @@ init_files_grok_link_lock_release()
 # Body of init_files_link_grok_config. Caller holds the link lock.
 init_files_link_grok_config_holding_lock()
 {
-    local src="$1" dest="$2" backup_dir="$3"
+    local src="$1" dest="$2" backup_dir="$3" owner="$4"
     local current stamp backup
 
     if [[ -L "$dest" ]]; then
@@ -86,20 +125,20 @@ init_files_link_grok_config_holding_lock()
             printf 'already\n'
             return 0
         fi
-        stamp="$(date +%Y%m%d-%H%M%S).$$"
+        stamp="$(date +%Y%m%d-%H%M%S).${owner}"
         if [[ -e "${dest}.bak.${stamp}.linktarget" ]]; then
             stamp="${stamp}.${RANDOM}"
         fi
         printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget"
         printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
-        rm -f "$dest" || return 1
-        ln -s "$src" "$dest" || return 1
+        rm -f "$dest" || return 3
+        ln -s "$src" "$dest" || return 3
         printf 'repaired\n'
         return 0
     fi
 
     if [[ -f "$dest" ]]; then
-        stamp="$(date +%Y%m%d-%H%M%S).$$"
+        stamp="$(date +%Y%m%d-%H%M%S).${owner}"
         backup="${dest}.bak.${stamp}"
         if [[ -e "$backup" ]]; then
             stamp="${stamp}.${RANDOM}"
@@ -107,16 +146,16 @@ init_files_link_grok_config_holding_lock()
         fi
         # Copy the regular file, then the state copy from that backup, so a
         # symlink swap cannot replace either copy with the overlay contents.
-        cp -p "$dest" "$backup" || return 1
+        cp -p "$dest" "$backup" || return 3
         cp -p "$backup" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
-        rm -f "$dest" || return 1
-        ln -s "$src" "$dest" || return 1
+        rm -f "$dest" || return 3
+        ln -s "$src" "$dest" || return 3
         printf 'backed-up:%s\n' "$backup"
         return 0
     fi
 
     if [[ ! -e "$dest" ]]; then
-        ln -s "$src" "$dest" || return 1
+        ln -s "$src" "$dest" || return 3
         printf 'linked\n'
         return 0
     fi
@@ -131,7 +170,8 @@ init_files_link_grok_config_holding_lock()
 # through the new symlink. Other files under ~/.grok/ stay.
 # stdout is one token: already | linked | repaired | backed-up:<path>
 # Returns 1 when the destination exists and is neither a file nor a symlink.
-# Returns 2 when the link lock cannot be taken. No overlay file: prints
+# Returns 2 when the link lock cannot be taken. Returns 3 when creating the
+# directory, the backup, or the symlink fails. No overlay file: prints
 # nothing and returns 0.
 init_files_link_grok_config()
 {
@@ -140,11 +180,11 @@ init_files_link_grok_config()
     src="$(init_files_grok_config_source)" || return 0
     dest="${HOME}/.grok/config.toml"
     backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
-    mkdir -p "$(dirname "$dest")" "$backup_dir" || return 1
+    mkdir -p "$(dirname "$dest")" "$backup_dir" || return 3
     lock="${backup_dir}/.link.lock"
     init_files_grok_link_lock_acquire "$lock" || return 2
     rc=0
-    init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" || rc=$?
+    init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid" || rc=$?
     init_files_grok_link_lock_release "$lock"
     return "$rc"
 }

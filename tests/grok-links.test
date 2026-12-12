@@ -182,4 +182,48 @@ doctor="$(sed -n '/# 9c) grok config.toml/,/# 10)/p' "${root}/bashrc")"
 assert_eq 'doctor dangling arm does not run refresh_grok_config' \
     "$(grep -c 'dangling.*refresh_grok_config' <<< "$doctor" || true)" 0
 
+printf '\n=== the link lock owner is this process, even inside a substitution ===\n'
+# The helper runs in the lock-holding shell. A $(...) around it exits first
+# and records a dead pid, so the holder calls it as a statement.
+holder="$(
+    init_files_grok_link_lock_owner
+    if [[ "$init_files_grok_lock_owner_pid" == "$$" ]]; then
+        printf 'parent\n'
+    elif kill -0 "$init_files_grok_lock_owner_pid" 2>/dev/null; then
+        printf 'alive\n'
+    else
+        printf 'dead\n'
+    fi
+)"
+assert_eq 'command substitution lock owner is that holder' "$holder" alive
+init_files_grok_link_lock_owner
+assert_eq 'direct lock owner is this shell' "$init_files_grok_lock_owner_pid" "$$"
+bg_owner="${tmp}/bg-owner"
+(
+    init_files_grok_link_lock_owner
+    if [[ "$init_files_grok_lock_owner_pid" != "$$" ]] && kill -0 "$init_files_grok_lock_owner_pid" 2>/dev/null; then
+        printf 'alive\n'
+    else
+        printf 'bad\n'
+    fi
+) >"$bg_owner"
+assert_eq 'subshell lock owner is that subshell' "$(cat "$bg_owner")" alive
+sleep 30 &
+dead_pid=$!
+kill "$dead_pid" 2>/dev/null || true
+wait "$dead_pid" 2>/dev/null || true
+new_home i
+mkdir -p "${HOME}/.state/init-files/grok-backup"
+dead_lock="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$dead_lock"
+printf '%s\n' "$dead_pid" > "${dead_lock}/pid"
+if init_files_grok_link_lock_acquire "$dead_lock"; then
+    pass_case 'a dead lock holder is replaced'
+else
+    fail_case 'a dead lock holder is replaced'
+fi
+assert_eq 'replacement lock records the live owner' "$(cat "${dead_lock}/pid")" "$init_files_grok_lock_owner_pid"
+assert_eq 'replacement lock owner is this shell' "$init_files_grok_lock_owner_pid" "$$"
+init_files_grok_link_lock_release "$dead_lock"
+
 test_summary

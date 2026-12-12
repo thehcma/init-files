@@ -2892,6 +2892,10 @@ link_grok_config_to_overlay()
         init_files_warn "could not lock ~/.grok/config.toml for linking"
         return 0
     fi
+    if [[ "$link_rc" -eq 3 ]]; then
+        init_files_warn "could not replace ~/.grok/config.toml"
+        return 0
+    fi
     if [[ "$link_rc" -ne 0 ]]; then
         init_files_warn "destination ~/.grok/config.toml exists and is not a file or symlink"
         return 0

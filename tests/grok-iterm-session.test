@@ -289,6 +289,14 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     export init_files_dir="${tmp}/clone"
     _init_files_ensure_grok_iterm_statusline
     assert_eq 'a hook outside home is not written into the overlay' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    ln -sfn "../../ov-config/grok/config.toml" "${ov_home}/.grok/config.toml"
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    _init_files_ensure_grok_iterm_statusline
+    assert_contains 'a relative overlay link still uses a home-relative command' \
+        "$(<"${ov_dir}/grok/config.toml")" \
+        'command = "~/.local/share/init-files/grok/statusline"'
 )
 
 printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
