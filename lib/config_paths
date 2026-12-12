@@ -78,6 +78,24 @@ init_files_grok_link_lock_read_owner()
     } <"$1"
 }
 
+# True when the directory is at least 30 seconds old. A live repair finishes
+# in well under that, so an older lock from another host (or from before
+# uname -n changed) is leftover, not in progress.
+init_files_grok_link_lock_is_stale()
+{
+    local mtime now
+
+    # GNU stat -c %Y is the epoch. BSD stat has no -c; its -f %m is the epoch.
+    # GNU stat -f is --file-system and writes a report before it fails, so the
+    # two forms cannot share one command substitution.
+    if ! mtime="$(stat -c %Y "$1" 2>/dev/null)"; then
+        mtime="$(stat -f %m "$1" 2>/dev/null || true)"
+    fi
+    now="$(date +%s)"
+    [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
+    [[ $((now - mtime)) -ge 30 ]]
+}
+
 # True when the last read is a dead pid on this host. Another host is never
 # dead: its pid is not in this process table. An empty file is not dead yet
 # (the owner may still be writing it).
@@ -105,7 +123,9 @@ init_files_grok_link_lock_still_held()
 # host is removed only while this shell holds ${lock}.reclaim, and only after
 # a second read still shows that dead pid. The lock directory itself is never
 # renamed, so a live holder's path is not taken out from under them. Another
-# host's lock is left alone. No python: a --no-dev host may not have one.
+# host's lock is left alone until its directory is 30 seconds old, then
+# reclaimed the same way. A younger foreign lock is reported with that host
+# and the lock path. No python: a --no-dev host may not have one.
 # Returns 0 when this process owns the lock.
 init_files_grok_link_lock_acquire()
 {
@@ -120,6 +140,11 @@ init_files_grok_link_lock_acquire()
     while [[ "$i" -lt 50 ]]; do
         if mkdir "$lock" 2>/dev/null; then
             if printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${lock}/owner"; then
+                # Read by refresh_grok_config and link_grok_config_to_overlay.
+                # shellcheck disable=SC2034
+                init_files_grok_lock_blocked_by=""
+                # shellcheck disable=SC2034
+                init_files_grok_lock_blocked_path=""
                 return 0
             fi
             # A replacement lock may already be in this path. Remove the
@@ -146,9 +171,14 @@ init_files_grok_link_lock_acquire()
         fi
         if ! init_files_grok_link_lock_read_is_dead; then
             if [[ -n "${init_files_grok_lock_read_host:-}" ]]; then
-                i=$((i + 1))
-                sleep 0.05
-                continue
+                # A different host's pid cannot be checked here. Reclaim it
+                # only once the directory is old enough to be leftover.
+                if [[ "${init_files_grok_lock_read_host}" == "$init_files_grok_lock_host" ]] \
+                    || ! init_files_grok_link_lock_is_stale "$lock"; then
+                    i=$((i + 1))
+                    sleep 0.05
+                    continue
+                fi
             fi
         fi
         reclaim="${lock}.reclaim"
@@ -168,15 +198,18 @@ init_files_grok_link_lock_acquire()
             else
                 reclaim_empty_since=-1
             fi
-            if [[ -z "$seen_host" || "$seen_host" == "$init_files_grok_lock_host" ]]; then
-                if [[ -z "$seen_pid" ]] || ! kill -0 "$seen_pid" 2>/dev/null; then
+            if [[ -z "$seen_host" || "$seen_host" == "$init_files_grok_lock_host" ]] \
+                || init_files_grok_link_lock_is_stale "$reclaim"; then
+                if [[ -z "$seen_pid" || "$seen_host" != "$init_files_grok_lock_host" ]] \
+                    || ! kill -0 "$seen_pid" 2>/dev/null; then
                     gone="${reclaim}.dead.${init_files_grok_lock_owner_pid}"
                     rm -rf "$gone"
                     if mv "$reclaim" "$gone" 2>/dev/null; then
                         init_files_grok_link_lock_read_owner "${gone}/owner" || true
                         if [[ "${init_files_grok_lock_read_host:-}" == "$seen_host" \
                             && "${init_files_grok_lock_read_pid:-}" == "$seen_pid" ]] \
-                            && { [[ -z "$seen_pid" ]] || ! kill -0 "$seen_pid" 2>/dev/null; }; then
+                            && { [[ -z "$seen_pid" || "$seen_host" != "$init_files_grok_lock_host" ]] \
+                                || ! kill -0 "$seen_pid" 2>/dev/null; }; then
                             rm -rf "$gone"
                         elif [[ ! -d "$reclaim" ]]; then
                             mv "$gone" "$reclaim" 2>/dev/null || true
@@ -201,7 +234,10 @@ init_files_grok_link_lock_acquire()
                     fi
                 else
                     init_files_grok_link_lock_read_owner "${lock}/owner" || true
-                    if init_files_grok_link_lock_read_is_dead; then
+                    if init_files_grok_link_lock_read_is_dead \
+                        || { [[ -n "${init_files_grok_lock_read_host:-}" \
+                            && "${init_files_grok_lock_read_host}" != "$init_files_grok_lock_host" ]] \
+                            && init_files_grok_link_lock_is_stale "$lock"; }; then
                         rm -rf "$lock"
                     fi
                 fi
@@ -211,6 +247,11 @@ init_files_grok_link_lock_acquire()
         i=$((i + 1))
         sleep 0.05
     done
+    init_files_grok_link_lock_read_owner "${lock}/owner" || true
+    # shellcheck disable=SC2034
+    init_files_grok_lock_blocked_by="${init_files_grok_lock_read_host:-}"
+    # shellcheck disable=SC2034
+    init_files_grok_lock_blocked_path="$lock"
     init_files_grok_lock_path=""
     return 1
 }
@@ -290,6 +331,9 @@ init_files_link_grok_config_holding_lock()
 # replacement run under one lock so a second call cannot overwrite those copies
 # through the new symlink. Other files under ~/.grok/ stay.
 # stdout is one token: already | linked | repaired | backed-up:<path>
+# The same token is left in init_files_grok_link_status. A caller that needs
+# the lock holder (init_files_grok_lock_blocked_by / _path) must run this
+# function in the current shell: a command substitution drops those globals.
 # Returns 1 when the destination exists and is neither a file nor a symlink.
 # Returns 2 when the link lock cannot be taken. Returns 3 when creating the
 # directory, the backup, or the symlink fails. No overlay file: prints
@@ -298,6 +342,7 @@ init_files_link_grok_config()
 {
     local src dest backup_dir lock rc
 
+    init_files_grok_link_status=""
     src="$(init_files_grok_config_source)" || return 0
     dest="${HOME}/.grok/config.toml"
     backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
@@ -305,8 +350,11 @@ init_files_link_grok_config()
     lock="${backup_dir}/.link.lock"
     init_files_grok_link_lock_acquire "$lock" || return 2
     rc=0
-    init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid" || rc=$?
+    init_files_grok_link_status="$(init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid")" || rc=$?
     init_files_grok_link_lock_release "$lock"
+    if [[ "$rc" -eq 0 && -n "$init_files_grok_link_status" ]]; then
+        printf '%s\n' "$init_files_grok_link_status"
+    fi
     return "$rc"
 }
 

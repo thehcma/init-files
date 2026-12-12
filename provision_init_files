@@ -2887,9 +2887,15 @@ link_grok_config_to_overlay()
         return 0
     }
     link_rc=0
-    status="$(init_files_link_grok_config)" || link_rc=$?
+    # Current shell, not a substitution: the lock holder is a global.
+    init_files_link_grok_config >/dev/null || link_rc=$?
+    status="${init_files_grok_link_status:-}"
     if [[ "$link_rc" -eq 2 ]]; then
-        init_files_warn "could not lock ~/.grok/config.toml for linking"
+        if [[ -n "${init_files_grok_lock_blocked_by:-}" && -n "${init_files_grok_lock_blocked_path:-}" ]]; then
+            init_files_warn "could not lock ~/.grok/config.toml for linking (held by ${init_files_grok_lock_blocked_by}; remove ${init_files_grok_lock_blocked_path} if that host is gone)"
+        else
+            init_files_warn "could not lock ~/.grok/config.toml for linking"
+        fi
         return 0
     fi
     if [[ "$link_rc" -eq 3 ]]; then

@@ -10455,9 +10455,16 @@ EOF
         return 0
     fi
 
-    status="$(init_files_link_grok_config)" || rc=$?
+    # Current shell, not a substitution: the lock holder is a global.
+    init_files_link_grok_config >/dev/null || rc=$?
+    status="${init_files_grok_link_status:-}"
     if [[ "${rc:-0}" -eq 2 ]]; then
-        printf 'refresh_grok_config: could not lock the grok config link\n' >&2
+        if [[ -n "${init_files_grok_lock_blocked_by:-}" && -n "${init_files_grok_lock_blocked_path:-}" ]]; then
+            printf 'refresh_grok_config: could not lock the grok config link (held by %s; remove %s if that host is gone)\n' \
+                "$init_files_grok_lock_blocked_by" "$init_files_grok_lock_blocked_path" >&2
+        else
+            printf 'refresh_grok_config: could not lock the grok config link\n' >&2
+        fi
         return 1
     fi
     if [[ "${rc:-0}" -eq 3 ]]; then

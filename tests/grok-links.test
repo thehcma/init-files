@@ -288,7 +288,46 @@ rc=0
 init_files_grok_link_lock_acquire "$foreign" || rc=$?
 assert_eq 'another host is not reclaimed' "$rc" 1
 assert_eq 'other host lock stays' "$(sed -n '1p' "${foreign}/owner")" other-host
+assert_eq 'young foreign lock names the holder' "$init_files_grok_lock_blocked_by" other-host
+assert_eq 'young foreign lock names the path' "$init_files_grok_lock_blocked_path" "$foreign"
 rm -rf "$foreign"
+stale="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$stale"
+printf 'other-host\n%s\n' "$dead_pid" > "${stale}/owner"
+touch -t 202001010000 "$stale"
+if init_files_grok_link_lock_acquire "$stale"; then
+    pass_case 'a stale lock from another host is reclaimed'
+else
+    fail_case 'a stale lock from another host is reclaimed'
+fi
+assert_eq 'stale foreign lock records this host' "$(sed -n '1p' "${stale}/owner")" "$(uname -n)"
+assert_eq 'stale foreign lock records this shell' "$(sed -n '2p' "${stale}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+assert_eq 'a taken lock clears the blocked holder' "${init_files_grok_lock_blocked_by:-}" ''
+init_files_grok_link_lock_release "$stale"
+rm -rf "$stale" "${stale}.reclaim"
+sleep 30 &
+live_pid=$!
+stuck="${HOME}/.state/init-files/grok-backup/.link.lock"
+rm -rf "$stuck" "${stuck}.reclaim"
+mkdir "$stuck"
+printf '%s\n%s\n' "$(uname -n)" "$dead_pid" > "${stuck}/owner"
+mkdir "${stuck}.reclaim"
+printf 'other-host\n%s\n' "$live_pid" > "${stuck}.reclaim/owner"
+touch -t 202001010000 "${stuck}.reclaim"
+if init_files_grok_link_lock_acquire "$stuck"; then
+    pass_case 'a stale reclaim directory from another host is removed'
+else
+    fail_case 'a stale reclaim directory from another host is removed'
+fi
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+init_files_grok_link_lock_release "$stuck"
+if [[ -d "${stuck}.reclaim" ]]; then
+    fail_case 'stale foreign reclaim directory is gone'
+else
+    pass_case 'stale foreign reclaim directory is gone'
+fi
 bare="${HOME}/.state/init-files/grok-backup/.link.lock"
 mkdir "$bare"
 if init_files_grok_link_lock_acquire "$bare"; then
@@ -346,5 +385,22 @@ init_files_link_grok_config_holding_lock \
 chmod u+w "${HOME}/.grok"
 assert_eq 'failed link-target backup returns 3' "$rc" 3
 assert_eq 'failed backup leaves the old link' "$(readlink "${HOME}/.grok/config.toml")" /somewhere/else
+
+printf '\n=== a blocked lock names the holder ===\n'
+new_home m
+with_overlay_config
+saved="$(declare -f init_files_link_grok_config)"
+init_files_link_grok_config() {
+    init_files_grok_lock_blocked_by=other-host
+    init_files_grok_lock_blocked_path="${HOME}/.state/init-files/grok-backup/.link.lock"
+    return 2
+}
+err="$(refresh_grok_config 2>&1 >/dev/null || true)"
+assert_eq 'refresh names the lock holder' "$err" \
+    "refresh_grok_config: could not lock the grok config link (held by other-host; remove ${HOME}/.state/init-files/grok-backup/.link.lock if that host is gone)"
+warn="$(link_grok_config_to_overlay 2>&1 >/dev/null || true)"
+assert_eq 'provision names the lock holder' "$warn" \
+    "WARNING: could not lock ~/.grok/config.toml for linking (held by other-host; remove ${HOME}/.state/init-files/grok-backup/.link.lock if that host is gone)"
+eval "$saved"
 
 test_summary
