@@ -11015,9 +11015,11 @@ function _init_files_grok_canon_path()
 # left alone, including a quoted dotted key and status_line inside an inline
 # ui table. An inline ui = { ... } is never extended: TOML would reject a
 # later [ui.status_line] header. Follow the symlink chain so a linked
-# config.toml is edited at its target. When that target is the shared overlay
-# file, write a ~/ command if the hook lives under $HOME, and skip the write
-# otherwise, so a host path is not stored in the overlay. The configured
+# config.toml is edited at its target. When the resolved file is the shared
+# overlay, including when config.toml itself is not a symlink (GROK_HOME is
+# the overlay directory, or ~/.grok is a symlink to it), write a ~/ command
+# if the hook lives under $HOME, and skip the write otherwise, so a host path
+# is not stored in the overlay. The configured
 # Python is exported either way, because an existing status line still runs
 # the hook. Check and append under one flock so two first launches cannot
 # both append.
@@ -11041,15 +11043,17 @@ function _init_files_ensure_grok_iterm_statusline()
                 return 0
             fi
             cfg="$target"
-            if type init_files_grok_config_source > /dev/null 2>&1; then
-                overlay_src="$(init_files_grok_config_source 2>/dev/null || true)"
-                if [[ -n "$overlay_src" ]]; then
-                    cfg_canon="$(_init_files_grok_canon_path "$cfg" 2>/dev/null || true)"
-                    src_canon="$(_init_files_grok_canon_path "$overlay_src" 2>/dev/null || true)"
-                    if [[ -n "$cfg_canon" && "$cfg_canon" == "$src_canon" ]]; then
-                        followed_overlay=1
-                    fi
-                fi
+        fi
+    fi
+    # Compare after following. A regular file in the overlay, or a file reached
+    # through a directory symlink, is the shared config even though -L is false.
+    if type init_files_grok_config_source > /dev/null 2>&1; then
+        overlay_src="$(init_files_grok_config_source 2>/dev/null || true)"
+        if [[ -n "$overlay_src" ]]; then
+            cfg_canon="$(_init_files_grok_canon_path "$cfg" 2>/dev/null || true)"
+            src_canon="$(_init_files_grok_canon_path "$overlay_src" 2>/dev/null || true)"
+            if [[ -n "$cfg_canon" && "$cfg_canon" == "$src_canon" ]]; then
+                followed_overlay=1
             fi
         fi
     fi
