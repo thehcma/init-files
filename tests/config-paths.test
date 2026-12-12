@@ -19,6 +19,8 @@ source "${root}/lib/config_paths"
 printf '\n=== static: helpers live in lib/ ===\n'
 lib_text="$(<"${root}/lib/config_paths")"
 assert_contains 'defines private config dir' "$lib_text" 'init_files_private_config_dir()'
+assert_contains 'defines grok config source' "$lib_text" 'init_files_grok_config_source()'
+assert_contains 'defines grok config link' "$lib_text" 'init_files_link_grok_config()'
 assert_contains 'defines config ssh dir' "$lib_text" 'init_files_config_ssh_dir()'
 assert_contains 'defines default users env' "$lib_text" 'init_files_config_default_users_env()'
 assert_contains 'defines bashrc.local path' "$lib_text" 'init_files_config_bashrc_local()'

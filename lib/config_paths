@@ -32,6 +32,71 @@ init_files_claude_source()
     printf '%s\n' "${clone_dir}/claude/${name}"
 }
 
+# Canonical ~/.grok/config.toml in the private overlay (grok/config.toml).
+# Optional: failure (no output) when the overlay has no such file.
+init_files_grok_config_source()
+{
+    local src
+    src="$(init_files_private_config_dir)/grok/config.toml"
+    if [[ -f "$src" ]]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+    return 1
+}
+
+# Point ~/.grok/config.toml at the overlay file when that file exists.
+# A previous regular file is copied to ~/.grok/config.toml.bak.<timestamp>
+# and ~/.local/state/init-files/grok-backup/. Other files under ~/.grok/ stay.
+# stdout is one token: already | linked | repaired | backed-up:<path>
+# Returns 1 when the destination exists and is neither a file nor a symlink.
+# No overlay file: prints nothing and returns 0.
+init_files_link_grok_config()
+{
+    local src dest current stamp backup backup_dir
+
+    src="$(init_files_grok_config_source)" || return 0
+    dest="${HOME}/.grok/config.toml"
+    backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
+    mkdir -p "$(dirname "$dest")" || return 1
+
+    if [[ -L "$dest" ]]; then
+        current=$(readlink "$dest" 2>/dev/null || true)
+        if [[ "$current" == "$src" ]]; then
+            printf 'already\n'
+            return 0
+        fi
+        stamp="$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$backup_dir" 2>/dev/null || true
+        printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget"
+        printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
+        rm -f "$dest" || return 1
+        ln -s "$src" "$dest" || return 1
+        printf 'repaired\n'
+        return 0
+    fi
+
+    if [[ -f "$dest" ]]; then
+        stamp="$(date +%Y%m%d-%H%M%S)"
+        backup="${dest}.bak.${stamp}"
+        mkdir -p "$backup_dir" 2>/dev/null || true
+        cp -p "$dest" "$backup" || return 1
+        cp -p "$dest" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
+        rm -f "$dest" || return 1
+        ln -s "$src" "$dest" || return 1
+        printf 'backed-up:%s\n' "$backup"
+        return 0
+    fi
+
+    if [[ ! -e "$dest" ]]; then
+        ln -s "$src" "$dest" || return 1
+        printf 'linked\n'
+        return 0
+    fi
+
+    return 1
+}
+
 # Remembered private-config git URL (one line). Not hostname-scoped (shared home).
 init_files_config_repo_pref_file()
 {

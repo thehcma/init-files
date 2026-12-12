@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# init_files_link_grok_config, refresh_grok_config, provision's
+# link_grok_config_to_overlay, and the deploy-drift check manage
+# ~/.grok/config.toml from the private overlay, in a throwaway HOME.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# shellcheck disable=SC1091
+source "${root}/lib/config_paths"
+
+eval "$(sed -n '/^function refresh_grok_config()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^_init_files_grok_config_status()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^_init_files_deploy_drift_reasons()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^link_grok_config_to_overlay()/,/^}/p' "${root}/provision_init_files")"
+log() { printf 'LOG %s\n' "$*"; }
+
+new_home()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    init_files_dir="${tmp}/repo.$1"
+    export init_files_dir
+    export XDG_STATE_HOME="${HOME}/.state"
+    INIT_FILES_PRIVATE_CONFIG_DIR="${tmp}/overlay.$1"
+    export INIT_FILES_PRIVATE_CONFIG_DIR
+    mkdir -p "$INIT_FILES_PRIVATE_CONFIG_DIR"
+}
+
+with_overlay_config()
+{
+    mkdir -p "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+    printf '[keys]\nvim = "all"\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+}
+
+drift()
+{
+    (set +e; _init_files_deploy_drift_reasons 2>/dev/null | grep '^grok ' || true)
+}
+
+printf '\n=== no overlay file: nothing is linked or flagged ===\n'
+new_home a
+refresh_grok_config > /dev/null
+if [[ ! -e "${HOME}/.grok/config.toml" && ! -L "${HOME}/.grok/config.toml" ]]; then
+    pass_case 'no link without an overlay file'
+else
+    fail_case 'no link without an overlay file'
+fi
+assert_eq 'no drift without an overlay file' "$(drift)" ''
+
+printf '\n=== refresh creates, replaces, and repeats ===\n'
+new_home b
+with_overlay_config
+assert_eq 'missing link flagged' "$(drift | grep -c 'grok config.toml missing')" 1
+refresh_grok_config > /dev/null
+assert_eq 'symlink created' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+out="$(refresh_grok_config)"
+assert_eq 'second run is idempotent' "$(grep -c 'already linked' <<< "$out")" 1
+assert_eq 'correct link is clean' "$(drift)" ''
+
+new_home c
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+printf 'keep\n' > "${HOME}/.grok/auth.json"
+refresh_grok_config > /dev/null
+assert_eq 'regular file replaced by symlink' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+bak="$(find "${HOME}/.grok" -name 'config.toml.bak.*' -type f | head -1)"
+assert_eq 'backup keeps the old content' "$(cat "$bak")" 'local edits'
+assert_eq 'auth.json untouched' "$(cat "${HOME}/.grok/auth.json")" keep
+
+new_home d
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+ln -s /nonexistent "${HOME}/.grok/config.toml"
+refresh_grok_config > /dev/null
+assert_eq 'wrong symlink retargeted' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+
+printf '\n=== provision logs the same link ===\n'
+new_home e
+with_overlay_config
+out="$(link_grok_config_to_overlay)"
+assert_eq 'provision links' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+assert_eq 'provision reports the link' "$(grep -c 'LOG Linked' <<< "$out")" 1
+out="$(link_grok_config_to_overlay)"
+assert_eq 'provision second run is ok' "$(grep -c 'LOG OK' <<< "$out")" 1
+
+printf '\n=== a directory at the path is refused ===\n'
+new_home f
+with_overlay_config
+mkdir -p "${HOME}/.grok/config.toml"
+if refresh_grok_config > /dev/null 2>&1; then
+    fail_case 'directory destination fails'
+else
+    pass_case 'directory destination fails'
+fi
+
+test_summary

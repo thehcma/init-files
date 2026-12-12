@@ -6668,6 +6668,15 @@ function init_files_doctor()
         fi
     done
 
+    # 9c) grok config.toml (private overlay; optional)
+    local grok_status
+    grok_status="$(_init_files_grok_config_status)"
+    case "$grok_status" in
+        ok\ *) _doc_ok "grok config.toml -> ${grok_status#ok }" ;;
+        '') ;;
+        *) _doc_warn "${grok_status}; run: refresh_grok_config" ;;
+    esac
+
     # 10) login-shell bashrc hook
     if type _init_files_login_hook_ok > /dev/null 2>&1; then
         if _init_files_login_hook_ok; then
@@ -8304,8 +8313,41 @@ _init_files_iterm_curated_drift()
     return 0
 }
 
+# ok <path> when ~/.grok/config.toml already points at the overlay file.
+# A drift reason starting with "grok " otherwise. Empty when there is no
+# overlay file and no dangling link (Grok config is optional).
+_init_files_grok_config_status()
+{
+    local grok_src link_target
+    grok_src=""
+    if type init_files_grok_config_source > /dev/null 2>&1; then
+        grok_src="$(init_files_grok_config_source 2>/dev/null || true)"
+    fi
+    if [[ -z "$grok_src" ]]; then
+        if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
+            link_target=$(readlink "${HOME}/.grok/config.toml" 2>/dev/null || true)
+            printf 'grok config.toml symlink is dangling -> %s (no grok/config.toml in the private config overlay)\n' "$link_target"
+        fi
+        return 0
+    fi
+    if [[ -L "${HOME}/.grok/config.toml" ]]; then
+        link_target=$(readlink "${HOME}/.grok/config.toml" 2>/dev/null || true)
+        if [[ "$link_target" == "$grok_src" ]]; then
+            printf 'ok %s\n' "$grok_src"
+            return 0
+        fi
+        printf 'grok config.toml symlink is %s (expected %s)\n' "$link_target" "$grok_src"
+        return 0
+    fi
+    if [[ -e "${HOME}/.grok/config.toml" ]]; then
+        printf 'grok config.toml is not a symlink (expected -> %s)\n' "$grok_src"
+        return 0
+    fi
+    printf 'grok config.toml missing (expected symlink -> %s)\n' "$grok_src"
+}
+
 # Print one drift reason per line (stdout). Empty = no drift.
-# Covers bashrc/vimrc/claude-settings/login hook/iTerm curated prefs + broken tool paths.
+# Covers bashrc/vimrc/claude-settings/grok config/login hook/iTerm curated prefs + broken tool paths.
 _init_files_deploy_drift_reasons()
 {
     local clone_dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}"
@@ -8373,6 +8415,13 @@ _init_files_deploy_drift_reasons()
             printf 'copilot %s missing (expected symlink -> %s)\n' "$copilot_name" "$expected"
         fi
     done
+
+    local grok_status
+    grok_status="$(_init_files_grok_config_status)"
+    case "$grok_status" in
+        ''|ok\ *) ;;
+        *) printf '%s\n' "$grok_status" ;;
+    esac
 
     if ! _init_files_login_hook_ok; then
         printf 'login profile missing init-files bashrc hook (~/.bash_profile / ~/.profile)\n'
@@ -8784,6 +8833,7 @@ _init_files_offer_deploy_repairs()
     local reasons
     local need_bashrc=0 need_vim=0 need_iterm=0 need_login=0 need_tools=0
     local need_completions=0 need_claude=0 need_copilot=0 need_blumkin_config=0
+    local need_grok=0
     local repair_cmd reply
     local no_dev=0
 
@@ -8798,6 +8848,7 @@ _init_files_offer_deploy_repairs()
             vimrc\ *|\~/.vimrc\ *|\~/.gvimrc\ *) need_vim=1 ;;
             claude\ *|\~/.claude/*) need_claude=1 ;;
             copilot\ *|\~/.copilot/*) need_copilot=1 ;;
+            grok\ *|\~/.grok/*) need_grok=1 ;;
             iTerm\ *) need_iterm=1 ;;
             login\ *) need_login=1 ;;
             shell\ completions\ *) need_completions=1 ;;
@@ -8813,28 +8864,38 @@ _init_files_offer_deploy_repairs()
     # Prefer the narrowest fix when only one subsystem drifted.
     if [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_completions -eq 0 && $need_vim -eq 1 && $need_iterm -eq 0 \
-        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 ]]; then
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 0 ]]; then
         repair_cmd='refresh_vimrc'
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_completions -eq 0 && $need_vim -eq 0 && $need_iterm -eq 1 \
-        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 ]]; then
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 0 ]]; then
         repair_cmd='refresh_iterm_settings'
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 1 \
-        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 ]]; then
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 0 ]]; then
         repair_cmd='link_shell_completions'
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
-        && $need_claude -eq 1 && $need_blumkin_config -eq 0 ]]; then
+        && $need_claude -eq 1 && $need_blumkin_config -eq 0 && $need_grok -eq 0 ]]; then
         repair_cmd='refresh_claude_settings'
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
-        && $need_claude -eq 0 && $need_copilot -eq 1 && $need_blumkin_config -eq 0 ]]; then
+        && $need_claude -eq 0 && $need_copilot -eq 1 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 0 ]]; then
         repair_cmd='refresh_copilot_instructions'
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
-        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 1 ]]; then
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 1 \
+        && $need_grok -eq 0 ]]; then
         repair_cmd='link_blumkin_config'
+    elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
+        && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 1 ]]; then
+        repair_cmd='refresh_grok_config'
     elif [[ $no_dev -eq 1 ]]; then
         repair_cmd='refresh_init_files --no-dev'
     else
@@ -8862,6 +8923,11 @@ _init_files_offer_deploy_repairs()
                         ;;
                     link_shell_completions) link_shell_completions ;;
                     link_blumkin_config) link_blumkin_config ;;
+                    refresh_grok_config)
+                        # Interactive repair uses default options.
+                        # shellcheck disable=SC2119
+                        refresh_grok_config
+                        ;;
                     refresh_claude_settings)
                         # Interactive repair uses default options.
                         # shellcheck disable=SC2119
@@ -10326,6 +10392,62 @@ EOF
         fi
     done
     return "$rc"
+}
+
+# Only bare calls appear in this repo; --help works when invoked manually.
+# shellcheck disable=SC2120
+function refresh_grok_config()
+{
+    local src status backup_path
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                cat <<'EOF'
+Usage: refresh_grok_config
+
+Repair the ~/.grok/config.toml symlink into the private config overlay
+(grok/config.toml there). No-op when the overlay has no such file. Backs up a
+non-canonical file to ~/.grok/config.toml.bak.<timestamp> and
+~/.local/state/init-files/grok-backup/. Does not touch any other file under
+~/.grok/ (auth, sessions, memory are local runtime state).
+EOF
+                return 0
+                ;;
+            *)
+                printf 'refresh_grok_config: unknown option: %s\n' "$1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    if ! type init_files_grok_config_source > /dev/null 2>&1 \
+        || ! src="$(init_files_grok_config_source 2>/dev/null)"; then
+        printf 'refresh_grok_config: no grok/config.toml in the private config overlay\n' >&2
+        return 0
+    fi
+
+    if ! status="$(init_files_link_grok_config)"; then
+        printf 'refresh_grok_config: ~/.grok/config.toml exists and is not a file/symlink\n' >&2
+        return 1
+    fi
+    case "$status" in
+        already)
+            printf 'refresh_grok_config: already linked -> %s\n' "$src"
+            ;;
+        linked|repaired)
+            printf 'refresh_grok_config: linked ~/.grok/config.toml -> %s\n' "$src"
+            ;;
+        backed-up:*)
+            backup_path="${status#backed-up:}"
+            printf 'refresh_grok_config: backed up previous ~/.grok/config.toml -> %s\n' "$backup_path"
+            printf 'refresh_grok_config: linked ~/.grok/config.toml -> %s\n' "$src"
+            ;;
+        *)
+            printf 'refresh_grok_config: unexpected status %s\n' "${status:-empty}" >&2
+            return 1
+            ;;
+    esac
 }
 
 # Only bare calls appear in this repo; --help works when invoked manually.
