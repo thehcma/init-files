@@ -7704,7 +7704,7 @@ PY
 # package on PATH. $1 = package name, $2 = optional resolved tool path.
 function pipx_reinstall_broken_package()
 {
-    local package_name tool_path venv_dir py info pinned package_or_url pip_args_json apps rest
+    local package_name tool_path venv_dir venv_dir_real py info pinned package_or_url pip_args_json apps rest
     local bin_dir stash app src dest pip_args_str install_rc
     local -a restore_apps=()
 
@@ -7738,6 +7738,10 @@ function pipx_reinstall_broken_package()
     fi
 
     bin_dir="${PIPX_BIN_DIR:-$HOME/.local/bin}"
+    # os.path.realpath resolves symlink prefixes (/var -> /private/var on macOS,
+    # or a venv reached through a link). The exposed binary is realpath'd too.
+    venv_dir_real="$("$py" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$venv_dir" 2> /dev/null || true)"
+    [[ -n "$venv_dir_real" ]] || venv_dir_real="$venv_dir"
     stash="$(mktemp -d "${TMPDIR:-/tmp}/pipx-reinstall.XXXXXX")" || return 1
 
     # shellcheck disable=SC2206
@@ -7747,7 +7751,7 @@ function pipx_reinstall_broken_package()
         src=""
         if [[ -L "$bin_dir/$app" ]]; then
             dest="$("$py" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$bin_dir/$app" 2> /dev/null || true)"
-            if [[ -n "$dest" && -x "$dest" && "$dest" == "$venv_dir/"* ]]; then
+            if [[ -n "$dest" && -x "$dest" && "$dest" == "$venv_dir_real/"* ]]; then
                 src="$dest"
             fi
         elif [[ -x "$venv_dir/bin/$app" ]]; then
