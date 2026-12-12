@@ -190,9 +190,49 @@ offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
 assert_contains 'repair text says restore' "$offer" 'Restore grok/config.toml in the private config overlay'
 assert_eq 'repair does not offer refresh_grok_config' "$(grep -c 'refresh_grok_config' <<< "$offer" || true)" 0
 
-doctor="$(sed -n '/# 9c) grok config.toml/,/# 10)/p' "${root}/bashrc")"
-assert_eq 'doctor dangling arm does not run refresh_grok_config' \
-    "$(grep -c 'dangling.*refresh_grok_config' <<< "$doctor" || true)" 0
+printf '\n=== a repairable grok drift offers refresh_grok_config ===\n'
+new_home h2
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${init_files_dir}"
+printf 'bashrc\n' > "${init_files_dir}/bashrc"
+ln -s "${init_files_dir}/bashrc" "${HOME}/.bashrc"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'missing link offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+printf 'other\n' > "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'regular file offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+ln -sfn /somewhere/else "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'wrong link offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+
+run_grok_doctor()
+{
+    (
+        grok_doctor_status="$1"
+        # shellcheck disable=SC2329
+        _init_files_grok_config_status() { printf '%s\n' "$grok_doctor_status"; }
+        # shellcheck disable=SC2329
+        _doc_ok() { printf 'OK %s\n' "$*"; }
+        # shellcheck disable=SC2329
+        _doc_warn() { printf 'WARN %s\n' "$*"; }
+        grok_doctor_body()
+        {
+            # shellcheck disable=SC1090
+            eval "$(sed -n '/# 9c) grok config.toml/,/# 10)/p' "${root}/bashrc")"
+        }
+        grok_doctor_body
+    )
+}
+doctor_out="$(run_grok_doctor 'ok /overlay/grok/config.toml')"
+assert_contains 'doctor ok arm names the target' "$doctor_out" 'OK grok config.toml -> /overlay/grok/config.toml'
+assert_eq 'doctor ok arm does not warn' "$(grep -c 'WARN' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor '')"
+assert_eq 'doctor stays quiet when grok is absent' "$doctor_out" ''
+doctor_out="$(run_grok_doctor 'grok config.toml symlink is dangling -> /missing')"
+assert_contains 'doctor dangling arm warns the status' "$doctor_out" 'dangling -> /missing'
+assert_eq 'doctor dangling arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml missing')"
+assert_contains 'doctor repairable arm offers refresh' "$doctor_out" 'run: refresh_grok_config'
 
 printf '\n=== the link lock owner is this process, even inside a substitution ===\n'
 # The helper runs in the lock-holding shell. A $(...) around it exits first

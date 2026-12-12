@@ -109,13 +109,14 @@ init_files_grok_link_lock_still_held()
 # Returns 0 when this process owns the lock.
 init_files_grok_link_lock_acquire()
 {
-    local lock="$1" i reclaim gone seen_host seen_pid empty_since
+    local lock="$1" i reclaim gone seen_host seen_pid empty_since reclaim_empty_since
 
     init_files_grok_link_lock_owner || return 1
     init_files_grok_lock_host="$(uname -n 2>/dev/null || printf 'unknown')"
     init_files_grok_lock_path="$lock"
     i=0
     empty_since=-1
+    reclaim_empty_since=-1
     while [[ "$i" -lt 50 ]]; do
         if mkdir "$lock" 2>/dev/null; then
             if printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${lock}/owner"; then
@@ -155,6 +156,18 @@ init_files_grok_link_lock_acquire()
             init_files_grok_link_lock_read_owner "${reclaim}/owner" || true
             seen_host="${init_files_grok_lock_read_host:-}"
             seen_pid="${init_files_grok_lock_read_pid:-}"
+            if [[ -z "$seen_host" && -z "$seen_pid" ]]; then
+                if [[ "$reclaim_empty_since" -lt 0 ]]; then
+                    reclaim_empty_since=$i
+                fi
+                if [[ $((i - reclaim_empty_since)) -lt 5 ]]; then
+                    i=$((i + 1))
+                    sleep 0.05
+                    continue
+                fi
+            else
+                reclaim_empty_since=-1
+            fi
             if [[ -z "$seen_host" || "$seen_host" == "$init_files_grok_lock_host" ]]; then
                 if [[ -z "$seen_pid" ]] || ! kill -0 "$seen_pid" 2>/dev/null; then
                     gone="${reclaim}.dead.${init_files_grok_lock_owner_pid}"
