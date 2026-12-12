@@ -42,11 +42,15 @@ init_files_grok_config_source()
     if [[ ! -f "$src" ]]; then
         return 1
     fi
-    # A relative overlay path would be stored relative to ~/.grok/. Make it
-    # absolute without pwd -P, which rewrites /var to /private/var on macOS.
+    # A relative overlay path would be stored relative to ~/.grok/. Prefix the
+    # current directory. Do not cd: CDPATH makes cd print a second path, and
+    # pwd -P rewrites /var to /private/var on macOS.
     if [[ "$src" != /* ]]; then
-        dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd)" || return 1
-        src="${dir}/$(basename "$src")"
+        dir="${PWD:-}"
+        if [[ -z "$dir" ]]; then
+            dir="$(pwd)" || return 1
+        fi
+        src="${dir}/${src#./}"
     fi
     printf '%s\n' "$src"
 }
@@ -233,8 +237,26 @@ init_files_grok_link_lock_acquire()
                     # empty lock for the grace period.
                     if [[ "$empty_since" -ge 0 && $((i - empty_since)) -ge 5 ]]; then
                         sleep 0.05
-                        if [[ ! -s "${lock}/owner" ]]; then
-                            rm -rf "$lock"
+                        if [[ -s "${lock}/owner" ]]; then
+                            :
+                        elif [[ -e "${lock}/owner" ]]; then
+                            # Move an empty owner aside. A publish into that
+                            # inode is put back. A publish after the move
+                            # leaves a new file, and rmdir then fails.
+                            gone="${lock}/owner.reclaim.${init_files_grok_lock_owner_pid}"
+                            rm -f "$gone"
+                            if mv "${lock}/owner" "$gone" 2>/dev/null; then
+                                if [[ -s "$gone" ]]; then
+                                    mv "$gone" "${lock}/owner" 2>/dev/null || true
+                                else
+                                    rm -f "$gone"
+                                    rmdir "$lock" 2>/dev/null || true
+                                fi
+                            fi
+                        else
+                            # rmdir fails if the creator published an owner
+                            # after this check. rm -rf would delete that lock.
+                            rmdir "$lock" 2>/dev/null || true
                         fi
                     fi
                 else
@@ -323,11 +345,50 @@ init_files_grok_link_replace()
     fi
 }
 
+# Logical absolute path of an absolute $1, without pwd -P. CDPATH is cleared
+# so cd does not print or search.
+init_files_grok_logical_path()
+{
+    local p="$1" dir
+
+    [[ "$p" == /* ]] || return 1
+    dir="$(CDPATH='' cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+    printf '%s/%s\n' "$dir" "${p##*/}"
+}
+
+# True when resolving $1 walks through $2. Linking $2 at $1 would loop.
+init_files_grok_source_uses_dest()
+{
+    local src="$1" dest="$2" p t dir i dest_logical p_logical
+
+    dest_logical="$(init_files_grok_logical_path "$dest")" || return 0
+    p="$src"
+    i=0
+    while [[ "$i" -lt 8 ]]; do
+        p_logical="$(init_files_grok_logical_path "$p")" || return 0
+        [[ "$p_logical" == "$dest_logical" ]] && return 0
+        [[ -L "$p" ]] || return 1
+        t="$(readlink "$p" 2>/dev/null || true)"
+        [[ -n "$t" ]] || return 0
+        if [[ "$t" != /* ]]; then
+            dir="$(dirname "$p")"
+            t="${dir}/${t}"
+        fi
+        p="$t"
+        i=$((i + 1))
+    done
+    return 0
+}
+
 # Body of init_files_link_grok_config. Caller holds the link lock.
 init_files_link_grok_config_holding_lock()
 {
     local src="$1" dest="$2" backup_dir="$3" owner="$4"
     local current stamp backup replace_rc
+
+    if init_files_grok_source_uses_dest "$src" "$dest"; then
+        return 3
+    fi
 
     if [[ -L "$dest" ]]; then
         current=$(readlink "$dest" 2>/dev/null || true)
@@ -341,7 +402,7 @@ init_files_link_grok_config_holding_lock()
         fi
         init_files_grok_link_lock_still_held || return 2
         printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget" || return 3
-        printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
+        printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" || return 3
         replace_rc=0
         init_files_grok_link_replace "$src" "$dest" "$owner" || replace_rc=$?
         [[ "$replace_rc" -eq 0 ]] || return "$replace_rc"
@@ -360,7 +421,7 @@ init_files_link_grok_config_holding_lock()
         # symlink swap cannot replace either copy with the overlay contents.
         init_files_grok_link_lock_still_held || return 2
         cp -p "$dest" "$backup" || return 3
-        cp -p "$backup" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
+        cp -p "$backup" "${backup_dir}/config.toml.${stamp}" || return 3
         replace_rc=0
         init_files_grok_link_replace "$src" "$dest" "$owner" || replace_rc=$?
         [[ "$replace_rc" -eq 0 ]] || return "$replace_rc"

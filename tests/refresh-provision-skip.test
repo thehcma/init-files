@@ -96,6 +96,24 @@ else
     fail_case 'dangling grok link does not force provision'
 fi
 
+# shellcheck disable=SC2317
+# shellcheck disable=SC2329 # test stub, invoked by the sourced code under test
+_init_files_deploy_drift_reasons() { printf 'grok config.toml is a directory; move it aside\n'; }
+if _init_files_provision_already_current "$sha"; then
+    pass_case 'a grok directory does not force provision'
+else
+    fail_case 'a grok directory does not force provision'
+fi
+
+# shellcheck disable=SC2317
+# shellcheck disable=SC2329 # test stub, invoked by the sourced code under test
+_init_files_deploy_drift_reasons() { printf 'grok config.toml is not a file or symlink; move it aside\n'; }
+if _init_files_provision_already_current "$sha"; then
+    pass_case 'a grok non-file does not force provision'
+else
+    fail_case 'a grok non-file does not force provision'
+fi
+
 mkdir -p "$tmpdir/bin"
 cat >"$tmpdir/bin/grep" <<'EOF'
 #!/bin/sh

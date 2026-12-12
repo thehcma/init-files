@@ -228,6 +228,11 @@ mkdir -p "${HOME}/.grok/config.toml"
 offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
 assert_contains 'a directory tells the operator to move it aside' "$offer" 'Move the directory ~/.grok/config.toml aside'
 assert_eq 'a directory does not offer refresh_grok_config' "$(grep -c 'Run: refresh_grok_config' <<< "$offer" || true)" 0
+rm -rf "${HOME}/.grok/config.toml"
+mkfifo "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'a fifo tells the operator to move it aside' "$offer" 'Move ~/.grok/config.toml aside'
+assert_eq 'a fifo does not offer refresh_grok_config' "$(grep -c 'Run: refresh_grok_config' <<< "$offer" || true)" 0
 
 run_grok_doctor()
 {
@@ -258,6 +263,9 @@ assert_eq 'doctor dangling arm does not offer refresh' "$(grep -c 'refresh_grok_
 doctor_out="$(run_grok_doctor 'grok config.toml is a directory; move it aside')"
 assert_contains 'doctor directory arm warns the status' "$doctor_out" 'is a directory'
 assert_eq 'doctor directory arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml is not a file or symlink; move it aside')"
+assert_contains 'doctor non-file arm warns the status' "$doctor_out" 'is not a file'
+assert_eq 'doctor non-file arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
 doctor_out="$(run_grok_doctor 'grok config.toml missing')"
 assert_contains 'doctor repairable arm offers refresh' "$doctor_out" 'run: refresh_grok_config'
 
@@ -427,6 +435,7 @@ printf '\n=== a blocked lock names the holder ===\n'
 new_home m
 with_overlay_config
 saved="$(declare -f init_files_link_grok_config)"
+# shellcheck disable=SC2329 # stub, invoked by refresh_grok_config
 init_files_link_grok_config() {
     init_files_grok_lock_blocked_by=other-host
     init_files_grok_lock_blocked_path="${HOME}/.state/init-files/grok-backup/.link.lock"
@@ -439,5 +448,84 @@ warn="$(link_grok_config_to_overlay 2>&1 >/dev/null || true)"
 assert_eq 'provision names the lock holder' "$warn" \
     "WARNING: could not lock ~/.grok/config.toml for linking (held by other-host; remove ${HOME}/.state/init-files/grok-backup/.link.lock if that host is gone)"
 eval "$saved"
+
+printf '\n=== a failed repair still names a leftover lock ===\n'
+new_home lockleft
+with_overlay_config
+saved="$(declare -f init_files_link_grok_config)"
+# shellcheck disable=SC2329 # stub, invoked by refresh_grok_config
+init_files_link_grok_config() {
+    # Read by refresh_grok_config after this stub returns.
+    # shellcheck disable=SC2034
+    init_files_grok_lock_release_failed=1
+    init_files_grok_lock_path="${HOME}/.grok/.config.toml.link.lock"
+    return 3
+}
+err="$(refresh_grok_config 2>&1 >/dev/null || true)"
+assert_contains 'refresh reports the failed replace' "$err" 'could not replace ~/.grok/config.toml'
+assert_contains 'refresh names the leftover lock' "$err" \
+    "could not remove the lock ${HOME}/.grok/.config.toml.link.lock"
+warn="$(link_grok_config_to_overlay 2>&1 >/dev/null || true)"
+assert_contains 'provision names the leftover lock' "$warn" \
+    "WARNING: could not remove the lock ${HOME}/.grok/.config.toml.link.lock"
+eval "$saved"
+
+printf '\n=== a failed state backup leaves the regular file ===\n'
+new_home statefail
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+# shellcheck disable=SC2329 # stub, invoked by the linker
+cp() {
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == *grok-backup* ]]; then
+            return 1
+        fi
+    done
+    command cp "$@"
+}
+rc=0
+init_files_link_grok_config >/dev/null || rc=$?
+unset -f cp
+assert_eq 'failed state backup returns 3' "$rc" 3
+assert_eq 'failed state backup leaves the file' "$(cat "${HOME}/.grok/config.toml")" 'local edits'
+if [[ -L "${HOME}/.grok/config.toml" ]]; then
+    fail_case 'failed state backup does not link'
+else
+    pass_case 'failed state backup does not link'
+fi
+
+printf '\n=== an overlay symlink back to the destination is refused ===\n'
+new_home loop
+mkdir -p "${HOME}/.grok" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+ln -s "${HOME}/.grok/config.toml" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+rc=0
+refresh_grok_config >/dev/null 2>&1 || rc=$?
+assert_eq 'circular overlay source fails' "$rc" 1
+assert_eq 'circular source leaves the local file' "$(cat "${HOME}/.grok/config.toml")" 'local edits'
+assert_eq 'circular source stays pointed at the destination' \
+    "$(readlink "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml")" \
+    "${HOME}/.grok/config.toml"
+
+printf '\n=== a relative overlay path ignores CDPATH ===\n'
+rel_oldpwd="$(pwd)"
+cd "$tmp"
+rel="rel-overlay"
+mkdir -p "${tmp}/${rel}/grok"
+printf '[keys]\nvim = "all"\n' > "${tmp}/${rel}/grok/config.toml"
+HOME="${tmp}/cdhome"
+export HOME
+mkdir -p "$HOME"
+export INIT_FILES_PRIVATE_CONFIG_DIR="$rel"
+export XDG_STATE_HOME="${HOME}/.state"
+CDPATH=.
+refresh_grok_config >/dev/null
+unset CDPATH
+cd "$rel_oldpwd"
+assert_eq 'relative overlay target is one path' \
+    "$(readlink "${tmp}/cdhome/.grok/config.toml")" \
+    "${tmp}/${rel}/grok/config.toml"
 
 test_summary

@@ -275,15 +275,9 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     unset GROK_HOME
     export INIT_FILES_PRIVATE_CONFIG_DIR="$ov_dir"
     export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
     _init_files_ensure_grok_iterm_statusline
-    ov_cfg="$(<"${ov_dir}/grok/config.toml")"
-    assert_contains 'overlay status line uses a home-relative command' "$ov_cfg" \
-        'command = "~/.local/share/init-files/grok/statusline"'
-    if grep -q "$ov_home" "${ov_dir}/grok/config.toml"; then
-        fail_case 'overlay status line has no host path'
-    else
-        pass_case 'overlay status line has no host path'
-    fi
+    assert_eq 'an overlay config is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
     printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
     before="$(<"${ov_dir}/grok/config.toml")"
     export init_files_dir="${tmp}/clone"
@@ -293,10 +287,9 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
     ln -sfn "../../ov-config/grok/config.toml" "${ov_home}/.grok/config.toml"
     export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
     _init_files_ensure_grok_iterm_statusline
-    assert_contains 'a relative overlay link still uses a home-relative command' \
-        "$(<"${ov_dir}/grok/config.toml")" \
-        'command = "~/.local/share/init-files/grok/statusline"'
+    assert_eq 'a relative overlay link is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
 
     rm -f "${ov_dir}/grok/config.toml"
     ln -sfn "${ov_dir}/grok/config.toml" "${ov_home}/.grok/config.toml"
@@ -315,29 +308,17 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
     export GROK_HOME="${ov_dir}/grok"
     export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
     _init_files_ensure_grok_iterm_statusline
-    assert_contains 'GROK_HOME on the overlay uses a home-relative command' \
-        "$(<"${ov_dir}/grok/config.toml")" \
-        'command = "~/.local/share/init-files/grok/statusline"'
-    if grep -q "$ov_home" "${ov_dir}/grok/config.toml"; then
-        fail_case 'GROK_HOME on the overlay has no host path'
-    else
-        pass_case 'GROK_HOME on the overlay has no host path'
-    fi
+    assert_eq 'GROK_HOME on the overlay is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
 
     printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
     rm -rf "${ov_home}/.grok"
     ln -s "${ov_dir}/grok" "${ov_home}/.grok"
     unset GROK_HOME
+    before="$(<"${ov_dir}/grok/config.toml")"
     _init_files_ensure_grok_iterm_statusline
-    assert_contains 'a directory symlink to the overlay uses a home-relative command' \
-        "$(<"${ov_dir}/grok/config.toml")" \
-        'command = "~/.local/share/init-files/grok/statusline"'
-    if grep -q "$ov_home" "${ov_dir}/grok/config.toml"; then
-        fail_case 'a directory symlink to the overlay has no host path'
-    else
-        pass_case 'a directory symlink to the overlay has no host path'
-    fi
+    assert_eq 'a directory symlink to the overlay is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
     test_summary
 )
 
