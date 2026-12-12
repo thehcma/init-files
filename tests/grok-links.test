@@ -109,6 +109,18 @@ else
     pass_case 'directory destination fails'
 fi
 
+printf '\n=== a symlink to a directory is replaced, not entered ===\n'
+new_home dirlink
+with_overlay_config
+mkdir -p "${HOME}/.grok/realdir"
+printf 'secret\n' > "${HOME}/.grok/realdir/keep"
+ln -s realdir "${HOME}/.grok/config.toml"
+refresh_grok_config > /dev/null
+assert_eq 'symlink to a directory is retargeted' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+assert_eq 'the directory file stays' "$(cat "${HOME}/.grok/realdir/keep")" 'secret'
+staged="$(find "${HOME}/.grok" "${HOME}/.grok/realdir" -maxdepth 1 -name 'config.toml.link.*' -print)"
+assert_eq 'the staged link is not left behind' "$staged" ''
+
 printf '\n=== quiet provision still warns when the destination is a directory ===\n'
 new_home q
 with_overlay_config

@@ -281,11 +281,14 @@ init_files_grok_link_lock_release()
 }
 
 # Install $src at $dest by renaming a sibling symlink onto it. rename replaces
-# the directory entry and does not follow a symlink already at $dest. A failed
-# stage is removed; the previous dest stays. Returns 2 when the lock is gone.
+# a file or a symlink to a file and does not follow that symlink. mv follows a
+# symlink to a directory and would move the stage inside it, so that symlink
+# is moved aside first (its new name does not exist, so mv does not follow).
+# A failed stage is removed and the previous dest is put back. Returns 2 when
+# the lock is gone.
 init_files_grok_link_replace()
 {
-    local src="$1" dest="$2" owner="$3" stage
+    local src="$1" dest="$2" owner="$3" stage aside
 
     stage="${dest}.link.new.${owner}"
     rm -f "$stage"
@@ -293,6 +296,26 @@ init_files_grok_link_replace()
     if ! init_files_grok_link_lock_still_held; then
         rm -f "$stage"
         return 2
+    fi
+    if [[ -L "$dest" && -d "$dest" ]]; then
+        aside="${dest}.link.aside.${owner}"
+        rm -f "$aside"
+        if ! mv "$dest" "$aside"; then
+            rm -f "$stage"
+            return 3
+        fi
+        if ! init_files_grok_link_lock_still_held; then
+            mv "$aside" "$dest" 2>/dev/null || true
+            rm -f "$stage"
+            return 2
+        fi
+        if ! mv -f "$stage" "$dest"; then
+            mv "$aside" "$dest" 2>/dev/null || true
+            rm -f "$stage"
+            return 3
+        fi
+        rm -f "$aside" || true
+        return 0
     fi
     if ! mv -f "$stage" "$dest"; then
         rm -f "$stage"
