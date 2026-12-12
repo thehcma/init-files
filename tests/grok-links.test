@@ -132,8 +132,15 @@ with_overlay_config
 mkdir -p "${HOME}/.grok"
 printf 'local edits\n' > "${HOME}/.grok/config.toml"
 init_files_link_grok_config >/dev/null &
+pid_a=$!
 init_files_link_grok_config >/dev/null &
-wait
+pid_b=$!
+rc_a=0
+rc_b=0
+wait "$pid_a" || rc_a=$?
+wait "$pid_b" || rc_b=$?
+assert_eq 'first concurrent repair succeeds' "$rc_a" 0
+assert_eq 'second concurrent repair succeeds' "$rc_b" 0
 assert_eq 'concurrent link target' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
 backups="$(find "${HOME}/.grok" "${HOME}/.state" -type f \( -name 'config.toml.bak.*' -o -name 'config.toml.*' \) | sort)"
 if [[ -n "$backups" ]]; then
@@ -149,7 +156,7 @@ while IFS= read -r bak || [[ -n "$bak" ]]; do
     fi
 done <<< "$backups"
 assert_eq 'every backup is the original file' "$bad_backup" 0
-lock="${HOME}/.state/init-files/grok-backup/.link.lock"
+lock="${HOME}/.grok/.config.toml.link.lock"
 if [[ -d "$lock" ]]; then
     fail_case 'link lock is released'
 else
@@ -204,6 +211,11 @@ assert_contains 'regular file offers refresh_grok_config' "$offer" 'Run: refresh
 ln -sfn /somewhere/else "${HOME}/.grok/config.toml"
 offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
 assert_contains 'wrong link offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+rm -rf "${HOME}/.grok/config.toml"
+mkdir -p "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'a directory tells the operator to move it aside' "$offer" 'Move the directory ~/.grok/config.toml aside'
+assert_eq 'a directory does not offer refresh_grok_config' "$(grep -c 'Run: refresh_grok_config' <<< "$offer" || true)" 0
 
 run_grok_doctor()
 {
@@ -231,6 +243,9 @@ assert_eq 'doctor stays quiet when grok is absent' "$doctor_out" ''
 doctor_out="$(run_grok_doctor 'grok config.toml symlink is dangling -> /missing')"
 assert_contains 'doctor dangling arm warns the status' "$doctor_out" 'dangling -> /missing'
 assert_eq 'doctor dangling arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml is a directory; move it aside')"
+assert_contains 'doctor directory arm warns the status' "$doctor_out" 'is a directory'
+assert_eq 'doctor directory arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
 doctor_out="$(run_grok_doctor 'grok config.toml missing')"
 assert_contains 'doctor repairable arm offers refresh' "$doctor_out" 'run: refresh_grok_config'
 
@@ -362,6 +377,7 @@ done
 printf 'local edits\n' > "${HOME}/.grok/config.toml"
 rc=0
 (
+    # shellcheck disable=SC2030 # PATH stays in this subshell; a later case uses the parent PATH
     export PATH="${tmp}/bin-nopy"
     hash -r
     init_files_link_grok_config
@@ -373,16 +389,25 @@ assert_eq 'link target without python3' "$(readlink "${HOME}/.grok/config.toml")
 printf '\n=== a failed link-target backup leaves the symlink ===\n'
 new_home j
 with_overlay_config
-mkdir -p "${HOME}/.grok" "${HOME}/.state/init-files/grok-backup"
+mkdir -p "${HOME}/.grok" "${HOME}/.state/init-files/grok-backup" "${tmp}/bin-date"
 ln -s /somewhere/else "${HOME}/.grok/config.toml"
-chmod a-w "${HOME}/.grok"
+# A reserved name is skipped via a unique suffix, so the fixture makes the
+# backup path's parent missing. That fails the write for root and for a
+# normal user. A chmod a-w directory does not, when the runner is root.
+cat >"${tmp}/bin-date/date" <<'EOF'
+#!/bin/sh
+printf '%s\n' '20200101-000000/no'
+EOF
+chmod +x "${tmp}/bin-date/date"
 rc=0
-init_files_link_grok_config_holding_lock \
+# The python-less case exports PATH only inside its subshell. This prefix is
+# the parent PATH plus the date stub.
+# shellcheck disable=SC2031
+PATH="${tmp}/bin-date:${PATH}" init_files_link_grok_config_holding_lock \
     "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" \
     "${HOME}/.grok/config.toml" \
     "${HOME}/.state/init-files/grok-backup" \
     "$$" 2>/dev/null || rc=$?
-chmod u+w "${HOME}/.grok"
 assert_eq 'failed link-target backup returns 3' "$rc" 3
 assert_eq 'failed backup leaves the old link' "$(readlink "${HOME}/.grok/config.toml")" /somewhere/else
 

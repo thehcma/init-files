@@ -37,12 +37,18 @@ init_files_claude_source()
 init_files_grok_config_source()
 {
     local src
+    local dir
     src="$(init_files_private_config_dir)/grok/config.toml"
-    if [[ -f "$src" ]]; then
-        printf '%s\n' "$src"
-        return 0
+    if [[ ! -f "$src" ]]; then
+        return 1
     fi
-    return 1
+    # A relative overlay path would be stored relative to ~/.grok/. Make it
+    # absolute without pwd -P, which rewrites /var to /private/var on macOS.
+    if [[ "$src" != /* ]]; then
+        dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd)" || return 1
+        src="${dir}/$(basename "$src")"
+    fi
+    printf '%s\n' "$src"
 }
 
 # Record the pid of the shell running this function in
@@ -147,13 +153,12 @@ init_files_grok_link_lock_acquire()
                 init_files_grok_lock_blocked_path=""
                 return 0
             fi
-            # A replacement lock may already be in this path. Remove the
-            # directory only when it is still the ownerless one we created.
-            if [[ -d "$lock" && ! -s "${lock}/owner" ]]; then
-                rm -rf "$lock"
-            fi
-            init_files_grok_lock_path=""
-            return 1
+            # Leave the ownerless directory. rm -rf here can delete a lock
+            # created while the directory is being removed. The grace path
+            # reclaims an ownerless lock.
+            i=$((i + 1))
+            sleep 0.05
+            continue
         fi
         init_files_grok_link_lock_read_owner "${lock}/owner" || true
         if [[ -n "${init_files_grok_lock_read_host:-}" ]]; then
@@ -264,11 +269,34 @@ init_files_grok_link_lock_release()
         init_files_grok_link_lock_read_owner "${lock}/owner" || true
         if [[ "${init_files_grok_lock_read_host:-}" == "${init_files_grok_lock_host:-}" \
             && "${init_files_grok_lock_read_pid:-}" == "${init_files_grok_lock_owner_pid:-}" ]]; then
-            rm -rf "$lock"
+            if ! rm -rf "$lock"; then
+                return 1
+            fi
         fi
     fi
     if [[ "${init_files_grok_lock_path:-}" == "$lock" ]]; then
         init_files_grok_lock_path=""
+    fi
+    return 0
+}
+
+# Install $src at $dest by renaming a sibling symlink onto it. rename replaces
+# the directory entry and does not follow a symlink already at $dest. A failed
+# stage is removed; the previous dest stays. Returns 2 when the lock is gone.
+init_files_grok_link_replace()
+{
+    local src="$1" dest="$2" owner="$3" stage
+
+    stage="${dest}.link.new.${owner}"
+    rm -f "$stage"
+    ln -s "$src" "$stage" || return 3
+    if ! init_files_grok_link_lock_still_held; then
+        rm -f "$stage"
+        return 2
+    fi
+    if ! mv -f "$stage" "$dest"; then
+        rm -f "$stage"
+        return 3
     fi
 }
 
@@ -276,7 +304,7 @@ init_files_grok_link_lock_release()
 init_files_link_grok_config_holding_lock()
 {
     local src="$1" dest="$2" backup_dir="$3" owner="$4"
-    local current stamp backup
+    local current stamp backup replace_rc
 
     if [[ -L "$dest" ]]; then
         current=$(readlink "$dest" 2>/dev/null || true)
@@ -291,8 +319,9 @@ init_files_link_grok_config_holding_lock()
         init_files_grok_link_lock_still_held || return 2
         printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget" || return 3
         printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
-        rm -f "$dest" || return 3
-        ln -s "$src" "$dest" || return 3
+        replace_rc=0
+        init_files_grok_link_replace "$src" "$dest" "$owner" || replace_rc=$?
+        [[ "$replace_rc" -eq 0 ]] || return "$replace_rc"
         printf 'repaired\n'
         return 0
     fi
@@ -309,15 +338,18 @@ init_files_link_grok_config_holding_lock()
         init_files_grok_link_lock_still_held || return 2
         cp -p "$dest" "$backup" || return 3
         cp -p "$backup" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
-        rm -f "$dest" || return 3
-        ln -s "$src" "$dest" || return 3
+        replace_rc=0
+        init_files_grok_link_replace "$src" "$dest" "$owner" || replace_rc=$?
+        [[ "$replace_rc" -eq 0 ]] || return "$replace_rc"
         printf 'backed-up:%s\n' "$backup"
         return 0
     fi
 
     if [[ ! -e "$dest" ]]; then
         init_files_grok_link_lock_still_held || return 2
-        ln -s "$src" "$dest" || return 3
+        replace_rc=0
+        init_files_grok_link_replace "$src" "$dest" "$owner" || replace_rc=$?
+        [[ "$replace_rc" -eq 0 ]] || return "$replace_rc"
         printf 'linked\n'
         return 0
     fi
@@ -343,15 +375,23 @@ init_files_link_grok_config()
     local src dest backup_dir lock rc
 
     init_files_grok_link_status=""
+    # Read by refresh_grok_config and link_grok_config_to_overlay.
+    # shellcheck disable=SC2034
+    init_files_grok_lock_release_failed=0
     src="$(init_files_grok_config_source)" || return 0
     dest="${HOME}/.grok/config.toml"
     backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
     mkdir -p "$(dirname "$dest")" "$backup_dir" || return 3
-    lock="${backup_dir}/.link.lock"
+    # The lock sits beside the config, so two callers with different
+    # XDG_STATE_HOME values still serialize. Backups stay in the state dir.
+    lock="$(dirname "$dest")/.config.toml.link.lock"
     init_files_grok_link_lock_acquire "$lock" || return 2
     rc=0
     init_files_grok_link_status="$(init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid")" || rc=$?
-    init_files_grok_link_lock_release "$lock"
+    if ! init_files_grok_link_lock_release "$lock"; then
+        # shellcheck disable=SC2034
+        init_files_grok_lock_release_failed=1
+    fi
     if [[ "$rc" -eq 0 && -n "$init_files_grok_link_status" ]]; then
         printf '%s\n' "$init_files_grok_link_status"
     fi

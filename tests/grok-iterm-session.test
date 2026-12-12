@@ -16,7 +16,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
+for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_canon_path _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -311,6 +311,7 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     else
         fail_case 'dangling overlay link stays dangling'
     fi
+    test_summary
 )
 
 printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"

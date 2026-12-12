@@ -2922,6 +2922,9 @@ link_grok_config_to_overlay()
             init_files_warn "grok config link returned ${status:-empty}"
             ;;
     esac
+    if [[ "${init_files_grok_lock_release_failed:-0}" -eq 1 ]]; then
+        init_files_warn "linked ~/.grok/config.toml but could not remove the lock ${init_files_grok_lock_path:-}"
+    fi
 }
 link_grok_config_to_overlay
 

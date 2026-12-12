@@ -6675,6 +6675,7 @@ function init_files_doctor()
         ok\ *) _doc_ok "grok config.toml -> ${grok_status#ok }" ;;
         '') ;;
         grok\ config.toml\ symlink\ is\ dangling\ *) _doc_warn "$grok_status" ;;
+        grok\ config.toml\ is\ a\ directory*) _doc_warn "$grok_status" ;;
         *) _doc_warn "${grok_status}; run: refresh_grok_config" ;;
     esac
 
@@ -8344,6 +8345,10 @@ _init_files_grok_config_status()
         printf 'grok config.toml symlink is %s (expected %s)\n' "$link_target" "$grok_src"
         return 0
     fi
+    if [[ -d "${HOME}/.grok/config.toml" ]]; then
+        printf 'grok config.toml is a directory; move it aside\n'
+        return 0
+    fi
     if [[ -e "${HOME}/.grok/config.toml" ]]; then
         printf 'grok config.toml is not a symlink (expected -> %s)\n' "$grok_src"
         return 0
@@ -8838,7 +8843,8 @@ _init_files_offer_deploy_repairs()
     local reasons
     local need_bashrc=0 need_vim=0 need_iterm=0 need_login=0 need_tools=0
     local need_completions=0 need_claude=0 need_copilot=0 need_blumkin_config=0
-    local need_grok=0 need_grok_dangling=0
+    local need_grok=0 need_grok_dangling=0 need_grok_directory=0
+    local grok_manual=""
     local repair_cmd reply
     local no_dev=0
 
@@ -8854,6 +8860,7 @@ _init_files_offer_deploy_repairs()
             claude\ *|\~/.claude/*) need_claude=1 ;;
             copilot\ *|\~/.copilot/*) need_copilot=1 ;;
             grok\ config.toml\ symlink\ is\ dangling\ *) need_grok_dangling=1 ;;
+            grok\ config.toml\ is\ a\ directory*) need_grok_directory=1 ;;
             grok\ *|\~/.grok/*) need_grok=1 ;;
             iTerm\ *) need_iterm=1 ;;
             login\ *) need_login=1 ;;
@@ -8905,9 +8912,17 @@ _init_files_offer_deploy_repairs()
     elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
         && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
         && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
-        && $need_grok -eq 0 && $need_grok_dangling -eq 1 ]]; then
+        && $need_grok -eq 0 && $need_grok_dangling -eq 1 && $need_grok_directory -eq 0 ]]; then
         # refresh_grok_config cannot recreate a missing overlay file.
         repair_cmd=''
+        grok_manual=dangling
+    elif [[ $need_bashrc -eq 0 && $need_login -eq 0 && $need_tools -eq 0 \
+        && $need_vim -eq 0 && $need_iterm -eq 0 && $need_completions -eq 0 \
+        && $need_claude -eq 0 && $need_copilot -eq 0 && $need_blumkin_config -eq 0 \
+        && $need_grok -eq 0 && $need_grok_dangling -eq 0 && $need_grok_directory -eq 1 ]]; then
+        # refresh_grok_config will not replace a directory.
+        repair_cmd=''
+        grok_manual=directory
     elif [[ $no_dev -eq 1 ]]; then
         repair_cmd='refresh_init_files --no-dev'
     else
@@ -8918,7 +8933,11 @@ _init_files_offer_deploy_repairs()
     printf '%s\n' "$reasons" | sed 's/^/  /' >&2
 
     if [[ -z "$repair_cmd" ]]; then
-        printf 'Restore grok/config.toml in the private config overlay, or remove the dangling ~/.grok/config.toml link.\n' >&2
+        if [[ "$grok_manual" == "directory" ]]; then
+            printf 'Move the directory ~/.grok/config.toml aside. refresh_grok_config will not replace a directory.\n' >&2
+        else
+            printf 'Restore grok/config.toml in the private config overlay, or remove the dangling ~/.grok/config.toml link.\n' >&2
+        fi
         return 0
     fi
 
@@ -9214,7 +9233,7 @@ _init_files_write_last_provisioned()
 _init_files_provision_already_current()
 {
     local head_sha="${1:-}"
-    local last drift
+    local last drift filtered grep_rc
 
     [[ -n "$head_sha" ]] || return 1
     last="$(_init_files_read_last_provisioned 2>/dev/null || true)"
@@ -9224,7 +9243,17 @@ _init_files_provision_already_current()
         # A dangling grok link has no overlay file for provision to restore.
         # Leave it for the manual drift offer, and do not provision every refresh.
         if [[ -n "$drift" ]]; then
-            drift="$(printf '%s\n' "$drift" | grep -v '^grok config.toml symlink is dangling ' || true)"
+            grep_rc=0
+            filtered="$(printf '%s\n' "$drift" | grep -v '^grok config.toml symlink is dangling ')" || grep_rc=$?
+            # grep -v exits 1 when every line was the dangling notice.
+            # Any other failure must not look like a clean deploy.
+            if [[ "$grep_rc" -eq 1 ]]; then
+                drift=""
+            elif [[ "$grep_rc" -ne 0 ]]; then
+                return 1
+            else
+                drift="$filtered"
+            fi
         fi
         [[ -z "$drift" ]] || return 1
     fi
@@ -10492,6 +10521,10 @@ EOF
             return 1
             ;;
     esac
+    if [[ "${init_files_grok_lock_release_failed:-0}" -eq 1 ]]; then
+        printf 'refresh_grok_config: linked ~/.grok/config.toml but could not remove the lock %s\n' \
+            "${init_files_grok_lock_path:-}" >&2
+    fi
 }
 
 # Only bare calls appear in this repo; --help works when invoked manually.
@@ -10957,18 +10990,40 @@ function _init_files_python3()
     return 1
 }
 
+# Absolute path of $1 after following symlinks. A relative target is joined to
+# the link's directory, not the working directory.
+function _init_files_grok_canon_path()
+{
+    local p="$1" t dir i
+    i=0
+    while [[ -L "$p" && "$i" -lt 8 ]]; do
+        t="$(readlink "$p" 2>/dev/null || true)"
+        [[ -n "$t" ]] || return 1
+        if [[ "$t" != /* ]]; then
+            dir="$(dirname "$p")"
+            t="${dir}/${t}"
+        fi
+        p="$t"
+        i=$((i + 1))
+    done
+    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
+    printf '%s/%s\n' "$dir" "$(basename "$p")"
+}
+
 # Point Grok's status-line command at grok/statusline when the user has not
 # chosen one. Grok reads the setting at startup. An existing status line is
 # left alone, including a quoted dotted key and status_line inside an inline
 # ui table. An inline ui = { ... } is never extended: TOML would reject a
-# later [ui.status_line] header. Follow one symlink so a linked config.toml
-# is edited at its target. When that target is the shared overlay file, write
-# a ~/ command if the hook lives under $HOME, and skip the write otherwise,
-# so a host path is not stored in the overlay. Check and append under one
-# flock so two first launches cannot both append.
+# later [ui.status_line] header. Follow the symlink chain so a linked
+# config.toml is edited at its target. When that target is the shared overlay
+# file, write a ~/ command if the hook lives under $HOME, and skip the write
+# otherwise, so a host path is not stored in the overlay. The configured
+# Python is exported either way, because an existing status line still runs
+# the hook. Check and append under one flock so two first launches cannot
+# both append.
 function _init_files_ensure_grok_iterm_statusline()
 {
-    local home cfg cmd target dir py overlay_src followed_overlay cfg_dir src_dir
+    local home cfg cmd target dir py overlay_src followed_overlay cfg_canon src_canon write_status
     home="${GROK_HOME:-$HOME/.grok}"
     cfg="${home}/config.toml"
     followed_overlay=0
@@ -10989,10 +11044,9 @@ function _init_files_ensure_grok_iterm_statusline()
             if type init_files_grok_config_source > /dev/null 2>&1; then
                 overlay_src="$(init_files_grok_config_source 2>/dev/null || true)"
                 if [[ -n "$overlay_src" ]]; then
-                    cfg_dir="$(cd "$(dirname "$cfg")" 2>/dev/null && pwd -P)" || cfg_dir=""
-                    src_dir="$(cd "$(dirname "$overlay_src")" 2>/dev/null && pwd -P)" || src_dir=""
-                    if [[ -n "$cfg_dir" && -n "$src_dir" \
-                        && "${cfg_dir}/$(basename "$cfg")" == "${src_dir}/$(basename "$overlay_src")" ]]; then
+                    cfg_canon="$(_init_files_grok_canon_path "$cfg" 2>/dev/null || true)"
+                    src_canon="$(_init_files_grok_canon_path "$overlay_src" 2>/dev/null || true)"
+                    if [[ -n "$cfg_canon" && "$cfg_canon" == "$src_canon" ]]; then
                         followed_overlay=1
                     fi
                 fi
@@ -11001,6 +11055,7 @@ function _init_files_ensure_grok_iterm_statusline()
     fi
     cmd="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/grok/statusline"
     [[ -x "$cmd" ]] || return 0
+    write_status=1
     if [[ "$followed_overlay" -eq 1 ]]; then
         case "$cmd" in
             "$HOME"/*)
@@ -11008,12 +11063,14 @@ function _init_files_ensure_grok_iterm_statusline()
                 # shellcheck disable=SC2088
                 cmd="~/${cmd#"$HOME"/}"
                 ;;
-            *) return 0 ;;
+            *) write_status=0 ;;
         esac
     fi
     py="$(_init_files_python3)" || return 0
-    # The statusline hook is a child of grok, so it inherits this.
+    # The statusline hook is a child of grok, so it inherits this even when
+    # the shared config already has a command and this run does not write.
     export INIT_FILES_PYTHON3="$py"
+    [[ "$write_status" -eq 1 ]] || return 0
     # -I: do not put the caller's cwd on sys.path (a json.py there would run).
     "$py" -I - "$cfg" "$cmd" <<'PY' || return 0
 import fcntl, json, os, sys

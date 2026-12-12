@@ -107,7 +107,10 @@ eval "$(sed -n \
 init_tool_python3="$(command -v python3)"
 export init_tool_python3
 # Reach the venv through a symlink so the stash compares canonical paths
-# (macOS /var vs /private/var, or any linked PIPX_HOME).
+# (macOS /var vs /private/var, or any linked PIPX_HOME). The earlier cases
+# already created $tmpdir/pipx as a directory; replace that before any venv
+# for this case is created, or the link lands inside the directory.
+rm -rf "$tmpdir/pipx"
 mkdir -p "$tmpdir/pipx-real" "$tmpdir/bin"
 ln -sfn "$tmpdir/pipx-real" "$tmpdir/pipx"
 PIPX_HOME="$tmpdir/pipx"

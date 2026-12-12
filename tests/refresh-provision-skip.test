@@ -96,6 +96,18 @@ else
     fail_case 'dangling grok link does not force provision'
 fi
 
+mkdir -p "$tmpdir/bin"
+cat >"$tmpdir/bin/grep" <<'EOF'
+#!/bin/sh
+exit 2
+EOF
+chmod +x "$tmpdir/bin/grep"
+if PATH="$tmpdir/bin:${PATH}" _init_files_provision_already_current "$sha"; then
+    fail_case 'a failed drift filter is not current'
+else
+    pass_case 'a failed drift filter is not current'
+fi
+
 printf '\n=== behavioral: daily-check-due bypasses throttle on local HEAD move ===\n'
 stamp="$tmpdir/last-check"
 now=1000000
