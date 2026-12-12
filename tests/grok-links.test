@@ -249,6 +249,16 @@ init_files_grok_link_lock_acquire "$foreign" || rc=$?
 assert_eq 'another host is not reclaimed' "$rc" 1
 assert_eq 'other host lock stays' "$(sed -n '1p' "${foreign}/owner")" other-host
 rm -rf "$foreign"
+bare="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$bare"
+if init_files_grok_link_lock_acquire "$bare"; then
+    pass_case 'an ownerless lock is reclaimed after the grace'
+else
+    fail_case 'an ownerless lock is reclaimed after the grace'
+fi
+assert_eq 'reclaimed ownerless lock records this shell' "$(sed -n '2p' "${bare}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+init_files_grok_link_lock_release "$bare"
 
 printf '\n=== linking does not need python3 ===\n'
 new_home k
