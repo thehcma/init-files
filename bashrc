@@ -10972,6 +10972,12 @@ function _init_files_ensure_grok_iterm_statusline()
                 dir="$(dirname "$cfg")"
                 target="${dir}/${target}"
             fi
+            # A dangling link has nothing to edit. Creating the missing target
+            # would hide the break and, for an overlay path, write a host
+            # command into the shared file.
+            if [[ ! -e "$target" ]]; then
+                return 0
+            fi
             cfg="$target"
             if type init_files_grok_config_source > /dev/null 2>&1; then
                 overlay_src="$(init_files_grok_config_source 2>/dev/null || true)"

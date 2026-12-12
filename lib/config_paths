@@ -65,52 +65,88 @@ init_files_grok_link_lock_owner()
     [[ "$init_files_grok_lock_owner_pid" =~ ^[0-9]+$ ]] || return 1
 }
 
-# Exclusive mkdir lock so two repairs cannot share a backup name. A dead
-# holder is moved aside and removed, so the cleanup cannot delete a lock
-# another repair created after the dead pid was noticed. Returns 0 when this
-# process owns the lock.
+# Exclusive lock so two repairs cannot share a backup name. A helper process
+# holds an fcntl lock until this shell releases it or exits, so a dead holder
+# cannot block the next repair and a pid from another host is never treated as
+# local. Returns 0 when this process owns the lock. The helper pid is
+# init_files_grok_lock_helper_pid.
 init_files_grok_link_lock_acquire()
 {
-    local lock="$1" i holder owner stale
+    local lock="$1" i ready py helper
 
     init_files_grok_link_lock_owner || return 1
-    owner="$init_files_grok_lock_owner_pid"
+    py="$(command -v python3 2>/dev/null || true)"
+    [[ -n "$py" ]] || return 1
+    ready="${lock}.ready.${init_files_grok_lock_owner_pid}"
+    rm -f "$ready"
+    "$py" - "$lock" "$ready" "$init_files_grok_lock_owner_pid" <<'PY' &
+import os, signal, sys, time
+try:
+    import fcntl
+except ImportError:
+    sys.exit(1)
+path, ready, parent = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+def give_up(_signum, _frame):
+    raise SystemExit(2)
+
+signal.signal(signal.SIGALRM, give_up)
+signal.alarm(5)
+if os.path.isdir(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+signal.alarm(0)
+payload = (os.uname().nodename + " " + str(os.getpid()) + "\n").encode()
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, payload)
+with open(ready, "w", encoding="utf-8") as handle:
+    handle.write("ok\n")
+while True:
+    try:
+        os.kill(parent, 0)
+    except OSError:
+        break
+    time.sleep(0.05)
+PY
+    helper=$!
     i=0
-    while [[ "$i" -lt 50 ]]; do
-        if mkdir "$lock" 2>/dev/null; then
-            printf '%s\n' "$owner" >"${lock}/pid" || true
+    while [[ "$i" -lt 120 ]]; do
+        if [[ -s "$ready" ]] && grep -q '^ok$' "$ready"; then
+            init_files_grok_lock_helper_pid=$helper
+            init_files_grok_lock_ready=$ready
             return 0
         fi
-        holder="$(cat "${lock}/pid" 2>/dev/null || true)"
-        if [[ -n "$holder" ]] && { [[ "$holder" == "$owner" ]] || kill -0 "$holder" 2>/dev/null; }; then
-            i=$((i + 1))
-            sleep 0.05
-            continue
-        fi
-        # Empty pid: the owner may still be writing it. Wait a few passes.
-        if [[ -z "$holder" && "$i" -lt 5 ]]; then
-            i=$((i + 1))
-            sleep 0.05
-            continue
-        fi
-        stale="${lock}.stale.${owner}"
-        if mv "$lock" "$stale" 2>/dev/null; then
-            holder="$(cat "${stale}/pid" 2>/dev/null || true)"
-            if [[ -z "$holder" ]] || ! kill -0 "$holder" 2>/dev/null; then
-                rm -rf "$stale"
-            else
-                mv "$stale" "$lock" 2>/dev/null || rm -rf "$stale"
-            fi
+        if ! kill -0 "$helper" 2>/dev/null; then
+            wait "$helper" 2>/dev/null || true
+            rm -f "$ready"
+            return 1
         fi
         i=$((i + 1))
         sleep 0.05
     done
+    kill "$helper" 2>/dev/null || true
+    wait "$helper" 2>/dev/null || true
+    rm -f "$ready"
     return 1
 }
 
 init_files_grok_link_lock_release()
 {
-    rm -rf "$1"
+    local helper="${init_files_grok_lock_helper_pid:-}"
+
+    if [[ -n "$helper" ]]; then
+        kill "$helper" 2>/dev/null || true
+        wait "$helper" 2>/dev/null || true
+    fi
+    rm -f "${init_files_grok_lock_ready:-}"
+    init_files_grok_lock_helper_pid=
+    init_files_grok_lock_ready=
+    if [[ -n "${1:-}" && -d "$1" ]]; then
+        rm -rf "$1"
+    fi
 }
 
 # Body of init_files_link_grok_config. Caller holds the link lock.
@@ -129,7 +165,7 @@ init_files_link_grok_config_holding_lock()
         if [[ -e "${dest}.bak.${stamp}.linktarget" ]]; then
             stamp="${stamp}.${RANDOM}"
         fi
-        printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget"
+        printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget" || return 3
         printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
         rm -f "$dest" || return 3
         ln -s "$src" "$dest" || return 3

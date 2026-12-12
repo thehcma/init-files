@@ -297,6 +297,20 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     assert_contains 'a relative overlay link still uses a home-relative command' \
         "$(<"${ov_dir}/grok/config.toml")" \
         'command = "~/.local/share/init-files/grok/statusline"'
+
+    rm -f "${ov_dir}/grok/config.toml"
+    ln -sfn "${ov_dir}/grok/config.toml" "${ov_home}/.grok/config.toml"
+    _init_files_ensure_grok_iterm_statusline
+    if [[ -e "${ov_dir}/grok/config.toml" ]]; then
+        fail_case 'a dangling overlay link is not recreated'
+    else
+        pass_case 'a dangling overlay link is not recreated'
+    fi
+    if [[ -L "${ov_home}/.grok/config.toml" && ! -e "${ov_home}/.grok/config.toml" ]]; then
+        pass_case 'dangling overlay link stays dangling'
+    else
+        fail_case 'dangling overlay link stays dangling'
+    fi
 )
 
 printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"

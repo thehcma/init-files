@@ -222,8 +222,38 @@ if init_files_grok_link_lock_acquire "$dead_lock"; then
 else
     fail_case 'a dead lock holder is replaced'
 fi
-assert_eq 'replacement lock records the live owner' "$(cat "${dead_lock}/pid")" "$init_files_grok_lock_owner_pid"
-assert_eq 'replacement lock owner is this shell' "$init_files_grok_lock_owner_pid" "$$"
+if [[ -f "$dead_lock" ]]; then
+    pass_case 'replacement lock is the flock file'
+else
+    fail_case 'replacement lock is the flock file'
+fi
+helper="${init_files_grok_lock_helper_pid:-}"
+if [[ -n "$helper" ]] && kill -0 "$helper" 2>/dev/null; then
+    pass_case 'flock helper is alive while held'
+else
+    fail_case 'flock helper is alive while held'
+fi
 init_files_grok_link_lock_release "$dead_lock"
+if [[ -n "$helper" ]] && kill -0 "$helper" 2>/dev/null; then
+    fail_case 'flock helper exits on release'
+else
+    pass_case 'flock helper exits on release'
+fi
+
+printf '\n=== a failed link-target backup leaves the symlink ===\n'
+new_home j
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${HOME}/.state/init-files/grok-backup"
+ln -s /somewhere/else "${HOME}/.grok/config.toml"
+chmod a-w "${HOME}/.grok"
+rc=0
+init_files_link_grok_config_holding_lock \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" \
+    "${HOME}/.grok/config.toml" \
+    "${HOME}/.state/init-files/grok-backup" \
+    "$$" 2>/dev/null || rc=$?
+chmod u+w "${HOME}/.grok"
+assert_eq 'failed link-target backup returns 3' "$rc" 3
+assert_eq 'failed backup leaves the old link' "$(readlink "${HOME}/.grok/config.toml")" /somewhere/else
 
 test_summary
