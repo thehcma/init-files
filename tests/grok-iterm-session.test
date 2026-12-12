@@ -259,6 +259,38 @@ else
 fi
 GROK_HOME="${tmp}/home"
 
+printf '\n=== a linked overlay config does not store a host path ===\n'
+(
+    # shellcheck disable=SC1091
+    source "${root}/lib/config_paths"
+    ov_home="${tmp}/ovhome"
+    ov_dir="${tmp}/ov-config"
+    mkdir -p "${ov_home}/.grok" "${ov_home}/.local/share/init-files/grok" "${ov_dir}/grok"
+    printf '#!/bin/bash\n' >"${ov_home}/.local/share/init-files/grok/statusline"
+    chmod +x "${ov_home}/.local/share/init-files/grok/statusline"
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    ln -s "${ov_dir}/grok/config.toml" "${ov_home}/.grok/config.toml"
+    HOME="$ov_home"
+    export HOME
+    unset GROK_HOME
+    export INIT_FILES_PRIVATE_CONFIG_DIR="$ov_dir"
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    _init_files_ensure_grok_iterm_statusline
+    ov_cfg="$(<"${ov_dir}/grok/config.toml")"
+    assert_contains 'overlay status line uses a home-relative command' "$ov_cfg" \
+        'command = "~/.local/share/init-files/grok/statusline"'
+    if grep -q "$ov_home" "${ov_dir}/grok/config.toml"; then
+        fail_case 'overlay status line has no host path'
+    else
+        pass_case 'overlay status line has no host path'
+    fi
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    export init_files_dir="${tmp}/clone"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'a hook outside home is not written into the overlay' "$before" "$(<"${ov_dir}/grok/config.toml")"
+)
+
 printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
 _init_files_ensure_grok_iterm_statusline &
 _init_files_ensure_grok_iterm_statusline &

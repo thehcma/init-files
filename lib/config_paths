@@ -45,20 +45,40 @@ init_files_grok_config_source()
     return 1
 }
 
-# Point ~/.grok/config.toml at the overlay file when that file exists.
-# A previous regular file is copied to ~/.grok/config.toml.bak.<timestamp>
-# and ~/.local/state/init-files/grok-backup/. Other files under ~/.grok/ stay.
-# stdout is one token: already | linked | repaired | backed-up:<path>
-# Returns 1 when the destination exists and is neither a file nor a symlink.
-# No overlay file: prints nothing and returns 0.
-init_files_link_grok_config()
+# Exclusive mkdir lock so two repairs cannot share a backup name. A dead
+# holder's pid is cleared; a live holder is waited out. Returns 0 when this
+# process owns the lock.
+init_files_grok_link_lock_acquire()
 {
-    local src dest current stamp backup backup_dir
+    local lock="$1" i holder
 
-    src="$(init_files_grok_config_source)" || return 0
-    dest="${HOME}/.grok/config.toml"
-    backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
-    mkdir -p "$(dirname "$dest")" || return 1
+    i=0
+    while [[ "$i" -lt 50 ]]; do
+        if mkdir "$lock" 2>/dev/null; then
+            printf '%s\n' "$$" >"${lock}/pid" || true
+            return 0
+        fi
+        holder="$(cat "${lock}/pid" 2>/dev/null || true)"
+        if [[ -n "$holder" && "$holder" != "$$" ]] && ! kill -0 "$holder" 2>/dev/null; then
+            rm -rf "$lock"
+            continue
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    return 1
+}
+
+init_files_grok_link_lock_release()
+{
+    rm -rf "$1"
+}
+
+# Body of init_files_link_grok_config. Caller holds the link lock.
+init_files_link_grok_config_holding_lock()
+{
+    local src="$1" dest="$2" backup_dir="$3"
+    local current stamp backup
 
     if [[ -L "$dest" ]]; then
         current=$(readlink "$dest" 2>/dev/null || true)
@@ -66,8 +86,10 @@ init_files_link_grok_config()
             printf 'already\n'
             return 0
         fi
-        stamp="$(date +%Y%m%d-%H%M%S)"
-        mkdir -p "$backup_dir" 2>/dev/null || true
+        stamp="$(date +%Y%m%d-%H%M%S).$$"
+        if [[ -e "${dest}.bak.${stamp}.linktarget" ]]; then
+            stamp="${stamp}.${RANDOM}"
+        fi
         printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget"
         printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
         rm -f "$dest" || return 1
@@ -77,11 +99,16 @@ init_files_link_grok_config()
     fi
 
     if [[ -f "$dest" ]]; then
-        stamp="$(date +%Y%m%d-%H%M%S)"
+        stamp="$(date +%Y%m%d-%H%M%S).$$"
         backup="${dest}.bak.${stamp}"
-        mkdir -p "$backup_dir" 2>/dev/null || true
+        if [[ -e "$backup" ]]; then
+            stamp="${stamp}.${RANDOM}"
+            backup="${dest}.bak.${stamp}"
+        fi
+        # Copy the regular file, then the state copy from that backup, so a
+        # symlink swap cannot replace either copy with the overlay contents.
         cp -p "$dest" "$backup" || return 1
-        cp -p "$dest" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
+        cp -p "$backup" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
         rm -f "$dest" || return 1
         ln -s "$src" "$dest" || return 1
         printf 'backed-up:%s\n' "$backup"
@@ -95,6 +122,31 @@ init_files_link_grok_config()
     fi
 
     return 1
+}
+
+# Point ~/.grok/config.toml at the overlay file when that file exists.
+# A previous regular file is copied to ~/.grok/config.toml.bak.<timestamp>.<pid>
+# and ~/.local/state/init-files/grok-backup/. The check, both copies, and the
+# replacement run under one lock so a second call cannot overwrite those copies
+# through the new symlink. Other files under ~/.grok/ stay.
+# stdout is one token: already | linked | repaired | backed-up:<path>
+# Returns 1 when the destination exists and is neither a file nor a symlink.
+# Returns 2 when the link lock cannot be taken. No overlay file: prints
+# nothing and returns 0.
+init_files_link_grok_config()
+{
+    local src dest backup_dir lock rc
+
+    src="$(init_files_grok_config_source)" || return 0
+    dest="${HOME}/.grok/config.toml"
+    backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
+    mkdir -p "$(dirname "$dest")" "$backup_dir" || return 1
+    lock="${backup_dir}/.link.lock"
+    init_files_grok_link_lock_acquire "$lock" || return 2
+    rc=0
+    init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" || rc=$?
+    init_files_grok_link_lock_release "$lock"
+    return "$rc"
 }
 
 # Remembered private-config git URL (one line). Not hostname-scoped (shared home).

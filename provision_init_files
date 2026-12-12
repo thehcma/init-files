@@ -2880,14 +2880,20 @@ ensure_cc_status_stub
 # (auth, sessions, memory) stay host-local.
 link_grok_config_to_overlay()
 {
-    local src status backup_path
+    local src status backup_path link_rc
 
     src="$(init_files_grok_config_source 2>/dev/null)" || {
         log "Skip grok config.toml: no grok/config.toml in the private config overlay"
         return 0
     }
-    if ! status="$(init_files_link_grok_config)"; then
-        log "WARN     ~/.grok/config.toml exists and is not a file or symlink"
+    link_rc=0
+    status="$(init_files_link_grok_config)" || link_rc=$?
+    if [[ "$link_rc" -eq 2 ]]; then
+        init_files_warn "could not lock ~/.grok/config.toml for linking"
+        return 0
+    fi
+    if [[ "$link_rc" -ne 0 ]]; then
+        init_files_warn "destination ~/.grok/config.toml exists and is not a file or symlink"
         return 0
     fi
     case "$status" in
@@ -2903,7 +2909,7 @@ link_grok_config_to_overlay()
             log "Linked   ~/.grok/config.toml -> $src"
             ;;
         *)
-            log "WARN     grok config link returned ${status:-empty}"
+            init_files_warn "grok config link returned ${status:-empty}"
             ;;
     esac
 }
