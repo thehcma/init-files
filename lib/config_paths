@@ -106,6 +106,21 @@ init_files_grok_link_lock_is_stale()
     [[ $((now - mtime)) -ge 30 ]]
 }
 
+# True when $1 is a live pid. kill -0 is enough on macOS. On Linux a sibling
+# sometimes cannot signal a live pid; /proc/<pid> still exists for it.
+# INIT_FILES_GROK_PROC_ROOT overrides /proc in tests.
+init_files_grok_pid_is_alive()
+{
+    local pid="$1" proc_root
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    if kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    proc_root="${INIT_FILES_GROK_PROC_ROOT:-/proc}"
+    [[ -d "${proc_root}/${pid}" ]]
+}
+
 # True when the last read is a dead pid on this host. Another host is never
 # dead: its pid is not in this process table. An empty file is not dead yet
 # (the owner may still be writing it).
@@ -114,7 +129,7 @@ init_files_grok_link_lock_read_is_dead()
     [[ -n "${init_files_grok_lock_read_host:-}" && -n "${init_files_grok_lock_read_pid:-}" ]] || return 1
     [[ "$init_files_grok_lock_read_host" == "${init_files_grok_lock_host:-}" ]] || return 1
     [[ "$init_files_grok_lock_read_pid" == "${init_files_grok_lock_owner_pid:-}" ]] && return 1
-    kill -0 "$init_files_grok_lock_read_pid" 2>/dev/null && return 1
+    init_files_grok_pid_is_alive "$init_files_grok_lock_read_pid" && return 1
     return 0
 }
 
@@ -210,7 +225,7 @@ init_files_grok_link_lock_acquire()
             if [[ -z "$seen_host" || "$seen_host" == "$init_files_grok_lock_host" ]] \
                 || init_files_grok_link_lock_is_stale "$reclaim"; then
                 if [[ -z "$seen_pid" || "$seen_host" != "$init_files_grok_lock_host" ]] \
-                    || ! kill -0 "$seen_pid" 2>/dev/null; then
+                    || ! init_files_grok_pid_is_alive "$seen_pid"; then
                     gone="${reclaim}.dead.${init_files_grok_lock_owner_pid}"
                     rm -rf "$gone"
                     if mv "$reclaim" "$gone" 2>/dev/null; then
@@ -218,7 +233,7 @@ init_files_grok_link_lock_acquire()
                         if [[ "${init_files_grok_lock_read_host:-}" == "$seen_host" \
                             && "${init_files_grok_lock_read_pid:-}" == "$seen_pid" ]] \
                             && { [[ -z "$seen_pid" || "$seen_host" != "$init_files_grok_lock_host" ]] \
-                                || ! kill -0 "$seen_pid" 2>/dev/null; }; then
+                                || ! init_files_grok_pid_is_alive "$seen_pid"; }; then
                             rm -rf "$gone"
                         elif [[ ! -d "$reclaim" ]]; then
                             mv "$gone" "$reclaim" 2>/dev/null || true
@@ -291,7 +306,12 @@ init_files_grok_link_lock_release()
         init_files_grok_link_lock_read_owner "${lock}/owner" || true
         if [[ "${init_files_grok_lock_read_host:-}" == "${init_files_grok_lock_host:-}" \
             && "${init_files_grok_lock_read_pid:-}" == "${init_files_grok_lock_owner_pid:-}" ]]; then
-            if ! rm -rf "$lock"; then
+            # Drop the owner, then rmdir. rm -rf looks the path up again and
+            # can remove a lock a waiter created after the old one was unlinked.
+            if ! rm -f "${lock}/owner"; then
+                return 1
+            fi
+            if ! rmdir "$lock"; then
                 return 1
             fi
         fi
@@ -450,13 +470,15 @@ init_files_link_grok_config_holding_lock()
 # The same token is left in init_files_grok_link_status. A caller that needs
 # the lock holder (init_files_grok_lock_blocked_by / _path) must run this
 # function in the current shell: a command substitution drops those globals.
-# Returns 1 when the destination exists and is neither a file nor a symlink.
-# Returns 2 when the link lock cannot be taken. Returns 3 when creating the
-# directory, the backup, or the symlink fails. No overlay file: prints
-# nothing and returns 0.
+# The repair itself also stays in this shell. Checking the lock from a
+# command substitution reads a copy of the lock variables, and a background
+# job then treats a live hold as gone. Returns 1 when the destination exists
+# and is neither a file nor a symlink. Returns 2 when the link lock cannot be
+# taken. Returns 3 when creating the directory, the backup, or the symlink
+# fails. No overlay file: prints nothing and returns 0.
 init_files_link_grok_config()
 {
-    local src dest backup_dir lock rc
+    local src dest backup_dir lock rc attempt status_file
 
     init_files_grok_link_status=""
     # Read by refresh_grok_config and link_grok_config_to_overlay.
@@ -469,13 +491,35 @@ init_files_link_grok_config()
     # The lock sits beside the config, so two callers with different
     # XDG_STATE_HOME values still serialize. Backups stay in the state dir.
     lock="$(dirname "$dest")/.config.toml.link.lock"
-    init_files_grok_link_lock_acquire "$lock" || return 2
-    rc=0
-    init_files_grok_link_status="$(init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid")" || rc=$?
-    if ! init_files_grok_link_lock_release "$lock"; then
-        # shellcheck disable=SC2034
-        init_files_grok_lock_release_failed=1
-    fi
+    # A second try covers a repair that took the lock and lost it before the
+    # rename. The destination is unchanged on that path.
+    rc=2
+    attempt=0
+    while [[ "$attempt" -lt 2 ]]; do
+        attempt=$((attempt + 1))
+        if [[ "$attempt" -gt 1 ]]; then
+            sleep 0.05
+        fi
+        init_files_grok_link_lock_acquire "$lock" || continue
+        status_file="$(mktemp "${TMPDIR:-/tmp}/init-files-grok-status.XXXXXX")" || {
+            init_files_grok_link_lock_release "$lock" || init_files_grok_lock_release_failed=1
+            return 3
+        }
+        rc=0
+        init_files_link_grok_config_holding_lock "$src" "$dest" "$backup_dir" "$init_files_grok_lock_owner_pid" >"$status_file" || rc=$?
+        if [[ "$rc" -eq 0 ]]; then
+            init_files_grok_link_status="$(cat "$status_file")"
+        fi
+        rm -f "$status_file"
+        if ! init_files_grok_link_lock_release "$lock"; then
+            # shellcheck disable=SC2034
+            init_files_grok_lock_release_failed=1
+        else
+            # shellcheck disable=SC2034
+            init_files_grok_lock_release_failed=0
+        fi
+        [[ "$rc" -eq 2 ]] || break
+    done
     if [[ "$rc" -eq 0 && -n "$init_files_grok_link_status" ]]; then
         printf '%s\n' "$init_files_grok_link_status"
     fi

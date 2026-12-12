@@ -297,7 +297,7 @@ bg_owner="${tmp}/bg-owner"
 assert_eq 'subshell lock owner is that subshell' "$(cat "$bg_owner")" alive
 sleep 30 &
 dead_pid=$!
-kill "$dead_pid" 2>/dev/null || true
+kill -9 "$dead_pid" 2>/dev/null || true
 wait "$dead_pid" 2>/dev/null || true
 new_home i
 mkdir -p "${HOME}/.state/init-files/grok-backup"
@@ -389,7 +389,7 @@ printf '\n=== linking does not need python3 ===\n'
 new_home k
 with_overlay_config
 mkdir -p "${HOME}/.grok" "${tmp}/bin-nopy"
-for cmd in mkdir ln cp rm cat mv date mktemp sh uname sleep grep sed dirname; do
+for cmd in mkdir ln cp rm rmdir cat mv date mktemp sh uname sleep grep sed dirname; do
     src="$(command -v "$cmd" 2>/dev/null || true)"
     [[ -n "$src" ]] || continue
     ln -s "$src" "${tmp}/bin-nopy/$cmd"
@@ -405,6 +405,11 @@ rc=0
 assert_eq 'link without python3 succeeds' "$rc" 0
 assert_eq 'link target without python3' "$(readlink "${HOME}/.grok/config.toml")" \
     "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+if [[ -d "${HOME}/.grok/.config.toml.link.lock" ]]; then
+    fail_case 'link without python3 releases the lock'
+else
+    pass_case 'link without python3 releases the lock'
+fi
 
 printf '\n=== a failed link-target backup leaves the symlink ===\n'
 new_home j
@@ -527,5 +532,29 @@ cd "$rel_oldpwd"
 assert_eq 'relative overlay target is one path' \
     "$(readlink "${tmp}/cdhome/.grok/config.toml")" \
     "${tmp}/${rel}/grok/config.toml"
+
+printf '\n=== a same-host pid kill cannot signal is still alive ===\n'
+proc_root="${tmp}/fake-proc"
+mkdir -p "${proc_root}/4242"
+init_files_grok_lock_host="$(uname -n)"
+init_files_grok_lock_owner_pid="$$"
+init_files_grok_lock_read_host="$init_files_grok_lock_host"
+init_files_grok_lock_read_pid=4242
+# shellcheck disable=SC2329 # stub, invoked by init_files_grok_pid_is_alive
+kill() { return 1; }
+INIT_FILES_GROK_PROC_ROOT="$proc_root"
+if init_files_grok_link_lock_read_is_dead; then
+    fail_case 'proc entry keeps a same-host pid alive'
+else
+    pass_case 'proc entry keeps a same-host pid alive'
+fi
+rmdir "${proc_root}/4242"
+if init_files_grok_link_lock_read_is_dead; then
+    pass_case 'missing proc entry is a dead pid'
+else
+    fail_case 'missing proc entry is a dead pid'
+fi
+unset -f kill
+unset INIT_FILES_GROK_PROC_ROOT
 
 test_summary
