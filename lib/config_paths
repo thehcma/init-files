@@ -65,87 +65,135 @@ init_files_grok_link_lock_owner()
     [[ "$init_files_grok_lock_owner_pid" =~ ^[0-9]+$ ]] || return 1
 }
 
-# Exclusive lock so two repairs cannot share a backup name. A helper process
-# holds an fcntl lock until this shell releases it or exits, so a dead holder
-# cannot block the next repair and a pid from another host is never treated as
-# local. Returns 0 when this process owns the lock. The helper pid is
-# init_files_grok_lock_helper_pid.
+# Read host and pid from a lock owner file into init_files_grok_lock_read_host
+# and init_files_grok_lock_read_pid. Missing file clears both.
+init_files_grok_link_lock_read_owner()
+{
+    init_files_grok_lock_read_host=""
+    init_files_grok_lock_read_pid=""
+    [[ -f "$1" ]] || return 1
+    {
+        IFS= read -r init_files_grok_lock_read_host || true
+        IFS= read -r init_files_grok_lock_read_pid || true
+    } <"$1"
+}
+
+# True when the last read is a dead pid on this host. Another host is never
+# dead: its pid is not in this process table. An empty file is not dead yet
+# (the owner may still be writing it).
+init_files_grok_link_lock_read_is_dead()
+{
+    [[ -n "${init_files_grok_lock_read_host:-}" && -n "${init_files_grok_lock_read_pid:-}" ]] || return 1
+    [[ "$init_files_grok_lock_read_host" == "${init_files_grok_lock_host:-}" ]] || return 1
+    [[ "$init_files_grok_lock_read_pid" == "${init_files_grok_lock_owner_pid:-}" ]] && return 1
+    kill -0 "$init_files_grok_lock_read_pid" 2>/dev/null && return 1
+    return 0
+}
+
+# True when this shell still owns the lock acquire recorded.
+init_files_grok_link_lock_still_held()
+{
+    [[ -n "${init_files_grok_lock_path:-}" ]] || return 0
+    [[ -d "$init_files_grok_lock_path" ]] || return 1
+    init_files_grok_link_lock_read_owner "${init_files_grok_lock_path}/owner" || return 1
+    [[ "$init_files_grok_lock_read_host" == "${init_files_grok_lock_host:-}" \
+        && "$init_files_grok_lock_read_pid" == "${init_files_grok_lock_owner_pid:-}" ]]
+}
+
+# Exclusive mkdir lock so two repairs cannot share a backup name. The owner
+# file is this host's name and the holding shell's pid. A dead pid on this
+# host is removed only while this shell holds ${lock}.reclaim, and only after
+# a second read still shows that dead pid. The lock directory itself is never
+# renamed, so a live holder's path is not taken out from under them. Another
+# host's lock is left alone. No python: a --no-dev host may not have one.
+# Returns 0 when this process owns the lock.
 init_files_grok_link_lock_acquire()
 {
-    local lock="$1" i ready py helper
+    local lock="$1" i reclaim gone seen_host seen_pid
 
     init_files_grok_link_lock_owner || return 1
-    py="$(command -v python3 2>/dev/null || true)"
-    [[ -n "$py" ]] || return 1
-    ready="${lock}.ready.${init_files_grok_lock_owner_pid}"
-    rm -f "$ready"
-    "$py" - "$lock" "$ready" "$init_files_grok_lock_owner_pid" <<'PY' &
-import os, signal, sys, time
-try:
-    import fcntl
-except ImportError:
-    sys.exit(1)
-path, ready, parent = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
-def give_up(_signum, _frame):
-    raise SystemExit(2)
-
-signal.signal(signal.SIGALRM, give_up)
-signal.alarm(5)
-if os.path.isdir(path):
-    import shutil
-    shutil.rmtree(path, ignore_errors=True)
-fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-fcntl.flock(fd, fcntl.LOCK_EX)
-signal.alarm(0)
-payload = (os.uname().nodename + " " + str(os.getpid()) + "\n").encode()
-os.ftruncate(fd, 0)
-os.lseek(fd, 0, os.SEEK_SET)
-os.write(fd, payload)
-with open(ready, "w", encoding="utf-8") as handle:
-    handle.write("ok\n")
-while True:
-    try:
-        os.kill(parent, 0)
-    except OSError:
-        break
-    time.sleep(0.05)
-PY
-    helper=$!
+    init_files_grok_lock_host="$(uname -n 2>/dev/null || printf 'unknown')"
+    init_files_grok_lock_path="$lock"
     i=0
-    while [[ "$i" -lt 120 ]]; do
-        if [[ -s "$ready" ]] && grep -q '^ok$' "$ready"; then
-            init_files_grok_lock_helper_pid=$helper
-            init_files_grok_lock_ready=$ready
+    while [[ "$i" -lt 50 ]]; do
+        if mkdir "$lock" 2>/dev/null; then
+            printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${lock}/owner" || {
+                rm -rf "$lock"
+                init_files_grok_lock_path=""
+                return 1
+            }
             return 0
         fi
-        if ! kill -0 "$helper" 2>/dev/null; then
-            wait "$helper" 2>/dev/null || true
-            rm -f "$ready"
-            return 1
+        init_files_grok_link_lock_read_owner "${lock}/owner" || true
+        if [[ -z "${init_files_grok_lock_read_host:-}" && "$i" -lt 5 ]]; then
+            i=$((i + 1))
+            sleep 0.05
+            continue
+        fi
+        if ! init_files_grok_link_lock_read_is_dead; then
+            # No owner file after the grace period: the writer died first.
+            if [[ -n "${init_files_grok_lock_read_host:-}" || "$i" -lt 5 ]]; then
+                i=$((i + 1))
+                sleep 0.05
+                continue
+            fi
+        fi
+        reclaim="${lock}.reclaim"
+        if [[ -d "$reclaim" ]]; then
+            init_files_grok_link_lock_read_owner "${reclaim}/owner" || true
+            seen_host="${init_files_grok_lock_read_host:-}"
+            seen_pid="${init_files_grok_lock_read_pid:-}"
+            if [[ -z "$seen_host" || "$seen_host" == "$init_files_grok_lock_host" ]]; then
+                if [[ -z "$seen_pid" ]] || ! kill -0 "$seen_pid" 2>/dev/null; then
+                    gone="${reclaim}.dead.${init_files_grok_lock_owner_pid}"
+                    rm -rf "$gone"
+                    if mv "$reclaim" "$gone" 2>/dev/null; then
+                        init_files_grok_link_lock_read_owner "${gone}/owner" || true
+                        if [[ "${init_files_grok_lock_read_host:-}" == "$seen_host" \
+                            && "${init_files_grok_lock_read_pid:-}" == "$seen_pid" ]] \
+                            && { [[ -z "$seen_pid" ]] || ! kill -0 "$seen_pid" 2>/dev/null; }; then
+                            rm -rf "$gone"
+                        elif [[ ! -d "$reclaim" ]]; then
+                            mv "$gone" "$reclaim" 2>/dev/null || true
+                        fi
+                    fi
+                fi
+            fi
+        fi
+        if mkdir "$reclaim" 2>/dev/null; then
+            printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${reclaim}/owner" || true
+            if [[ -d "$lock" ]]; then
+                if [[ ! -f "${lock}/owner" ]]; then
+                    rm -rf "$lock"
+                else
+                    init_files_grok_link_lock_read_owner "${lock}/owner" || true
+                    if init_files_grok_link_lock_read_is_dead; then
+                        rm -rf "$lock"
+                    fi
+                fi
+            fi
+            rm -rf "$reclaim"
         fi
         i=$((i + 1))
         sleep 0.05
     done
-    kill "$helper" 2>/dev/null || true
-    wait "$helper" 2>/dev/null || true
-    rm -f "$ready"
+    init_files_grok_lock_path=""
     return 1
 }
 
 init_files_grok_link_lock_release()
 {
-    local helper="${init_files_grok_lock_helper_pid:-}"
+    local lock="${1:-}"
 
-    if [[ -n "$helper" ]]; then
-        kill "$helper" 2>/dev/null || true
-        wait "$helper" 2>/dev/null || true
+    if [[ -n "$lock" && -d "$lock" ]]; then
+        init_files_grok_link_lock_read_owner "${lock}/owner" || true
+        if [[ "${init_files_grok_lock_read_host:-}" == "${init_files_grok_lock_host:-}" \
+            && "${init_files_grok_lock_read_pid:-}" == "${init_files_grok_lock_owner_pid:-}" ]]; then
+            rm -rf "$lock"
+        fi
     fi
-    rm -f "${init_files_grok_lock_ready:-}"
-    init_files_grok_lock_helper_pid=
-    init_files_grok_lock_ready=
-    if [[ -n "${1:-}" && -d "$1" ]]; then
-        rm -rf "$1"
+    if [[ "${init_files_grok_lock_path:-}" == "$lock" ]]; then
+        init_files_grok_lock_path=""
     fi
 }
 
@@ -165,6 +213,7 @@ init_files_link_grok_config_holding_lock()
         if [[ -e "${dest}.bak.${stamp}.linktarget" ]]; then
             stamp="${stamp}.${RANDOM}"
         fi
+        init_files_grok_link_lock_still_held || return 2
         printf '%s\n' "$current" > "${dest}.bak.${stamp}.linktarget" || return 3
         printf '%s\n' "$current" > "${backup_dir}/config.toml.${stamp}.linktarget" 2>/dev/null || true
         rm -f "$dest" || return 3
@@ -182,6 +231,7 @@ init_files_link_grok_config_holding_lock()
         fi
         # Copy the regular file, then the state copy from that backup, so a
         # symlink swap cannot replace either copy with the overlay contents.
+        init_files_grok_link_lock_still_held || return 2
         cp -p "$dest" "$backup" || return 3
         cp -p "$backup" "${backup_dir}/config.toml.${stamp}" 2>/dev/null || true
         rm -f "$dest" || return 3
@@ -191,6 +241,7 @@ init_files_link_grok_config_holding_lock()
     fi
 
     if [[ ! -e "$dest" ]]; then
+        init_files_grok_link_lock_still_held || return 2
         ln -s "$src" "$dest" || return 3
         printf 'linked\n'
         return 0

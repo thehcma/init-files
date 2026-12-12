@@ -149,10 +149,22 @@ while IFS= read -r bak || [[ -n "$bak" ]]; do
     fi
 done <<< "$backups"
 assert_eq 'every backup is the original file' "$bad_backup" 0
-if [[ -d "${HOME}/.state/init-files/grok-backup/.link.lock" ]]; then
+lock="${HOME}/.state/init-files/grok-backup/.link.lock"
+if [[ -d "$lock" ]]; then
     fail_case 'link lock is released'
 else
     pass_case 'link lock is released'
+fi
+if init_files_grok_link_lock_acquire "$lock"; then
+    pass_case 'a second acquire works after release'
+    init_files_grok_link_lock_release "$lock"
+    if [[ -d "$lock" ]]; then
+        fail_case 'second acquire is released'
+    else
+        pass_case 'second acquire is released'
+    fi
+else
+    fail_case 'a second acquire works after release'
 fi
 
 printf '\n=== dangling link without an overlay file is manual ===\n'
@@ -216,29 +228,47 @@ new_home i
 mkdir -p "${HOME}/.state/init-files/grok-backup"
 dead_lock="${HOME}/.state/init-files/grok-backup/.link.lock"
 mkdir "$dead_lock"
-printf '%s\n' "$dead_pid" > "${dead_lock}/pid"
+printf '%s\n%s\n' "$(uname -n)" "$dead_pid" > "${dead_lock}/owner"
 if init_files_grok_link_lock_acquire "$dead_lock"; then
     pass_case 'a dead lock holder is replaced'
 else
     fail_case 'a dead lock holder is replaced'
 fi
-if [[ -f "$dead_lock" ]]; then
-    pass_case 'replacement lock is the flock file'
-else
-    fail_case 'replacement lock is the flock file'
-fi
-helper="${init_files_grok_lock_helper_pid:-}"
-if [[ -n "$helper" ]] && kill -0 "$helper" 2>/dev/null; then
-    pass_case 'flock helper is alive while held'
-else
-    fail_case 'flock helper is alive while held'
-fi
+assert_eq 'replacement lock records this shell' "$(sed -n '2p' "${dead_lock}/owner")" "$init_files_grok_lock_owner_pid"
 init_files_grok_link_lock_release "$dead_lock"
-if [[ -n "$helper" ]] && kill -0 "$helper" 2>/dev/null; then
-    fail_case 'flock helper exits on release'
+if [[ -d "$dead_lock" ]]; then
+    fail_case 'release removes the lock directory'
 else
-    pass_case 'flock helper exits on release'
+    pass_case 'release removes the lock directory'
 fi
+foreign="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$foreign"
+printf 'other-host\n%s\n' "$dead_pid" > "${foreign}/owner"
+rc=0
+init_files_grok_link_lock_acquire "$foreign" || rc=$?
+assert_eq 'another host is not reclaimed' "$rc" 1
+assert_eq 'other host lock stays' "$(sed -n '1p' "${foreign}/owner")" other-host
+rm -rf "$foreign"
+
+printf '\n=== linking does not need python3 ===\n'
+new_home k
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${tmp}/bin-nopy"
+for cmd in mkdir ln cp rm cat mv date mktemp sh uname sleep grep sed dirname; do
+    src="$(command -v "$cmd" 2>/dev/null || true)"
+    [[ -n "$src" ]] || continue
+    ln -s "$src" "${tmp}/bin-nopy/$cmd"
+done
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+rc=0
+(
+    export PATH="${tmp}/bin-nopy"
+    hash -r
+    init_files_link_grok_config
+) >"${tmp}/nopy.out" || rc=$?
+assert_eq 'link without python3 succeeds' "$rc" 0
+assert_eq 'link target without python3' "$(readlink "${HOME}/.grok/config.toml")" \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
 
 printf '\n=== a failed link-target backup leaves the symlink ===\n'
 new_home j
