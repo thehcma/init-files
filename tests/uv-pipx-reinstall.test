@@ -106,10 +106,16 @@ eval "$(sed -n \
 
 init_tool_python3="$(command -v python3)"
 export init_tool_python3
+# Reach the venv through a symlink so the stash compares canonical paths
+# (macOS /var vs /private/var, or any linked PIPX_HOME). The earlier cases
+# already created $tmpdir/pipx as a directory; replace that before any venv
+# for this case is created, or the link lands inside the directory.
+rm -rf "$tmpdir/pipx"
+mkdir -p "$tmpdir/pipx-real" "$tmpdir/bin"
+ln -sfn "$tmpdir/pipx-real" "$tmpdir/pipx"
 PIPX_HOME="$tmpdir/pipx"
 PIPX_BIN_DIR="$tmpdir/bin"
 export PIPX_HOME PIPX_BIN_DIR
-mkdir -p "$PIPX_BIN_DIR"
 
 pipx_log="$tmpdir/pipx.log"
 : >"$pipx_log"
@@ -235,11 +241,11 @@ pipx_reinstall_broken_package uv "$fixture_venv/bin/uv" || rc=$?
 assert_exit_nonzero 'install failure is non-zero' "$rc"
 if [[ -x "$PIPX_BIN_DIR/uv" && -x "$PIPX_BIN_DIR/uvx" ]]; then
     pass_case 'failed install restores uv and uvx binaries'
+    got="$("$PIPX_BIN_DIR/uv")"
+    assert_eq 'restored uv still runs' "$got" 'stashed-uv'
 else
     fail_case 'failed install restores uv and uvx binaries'
 fi
-got="$("$PIPX_BIN_DIR/uv")"
-assert_eq 'restored uv still runs' "$got" 'stashed-uv'
 unset PIPX_INSTALL_FAIL
 
 # Pinned package refuses before uninstall.

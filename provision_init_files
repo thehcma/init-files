@@ -2875,6 +2875,65 @@ ensure_cc_status_stub()
 }
 ensure_cc_status_stub
 
+# ~/.grok/config.toml symlink when the private overlay has grok/config.toml.
+# Same backup rules as init_files_link_grok_config. Other ~/.grok/ files
+# (auth, sessions, memory) stay host-local.
+link_grok_config_to_overlay()
+{
+    local src status backup_path link_rc
+
+    src="$(init_files_grok_config_source 2>/dev/null)" || {
+        log "Skip grok config.toml: no grok/config.toml in the private config overlay"
+        return 0
+    }
+    link_rc=0
+    # Current shell, not a substitution: the lock holder is a global.
+    init_files_link_grok_config >/dev/null || link_rc=$?
+    status="${init_files_grok_link_status:-}"
+    if [[ "$link_rc" -eq 2 ]]; then
+        if [[ -n "${init_files_grok_lock_blocked_by:-}" && -n "${init_files_grok_lock_blocked_path:-}" ]]; then
+            init_files_warn "could not lock ~/.grok/config.toml for linking (held by ${init_files_grok_lock_blocked_by}; remove ${init_files_grok_lock_blocked_path} if that host is gone)"
+        else
+            init_files_warn "could not lock ~/.grok/config.toml for linking"
+        fi
+        return 0
+    fi
+    if [[ "$link_rc" -eq 3 ]]; then
+        init_files_warn "could not replace ~/.grok/config.toml"
+        if [[ "${init_files_grok_lock_release_failed:-0}" -eq 1 ]]; then
+            init_files_warn "could not remove the lock ${init_files_grok_lock_path:-}"
+        fi
+        return 0
+    fi
+    if [[ "$link_rc" -ne 0 ]]; then
+        init_files_warn "destination ~/.grok/config.toml exists and is not a file or symlink"
+        if [[ "${init_files_grok_lock_release_failed:-0}" -eq 1 ]]; then
+            init_files_warn "could not remove the lock ${init_files_grok_lock_path:-}"
+        fi
+        return 0
+    fi
+    case "$status" in
+        already)
+            log "OK       ~/.grok/config.toml -> $src"
+            ;;
+        linked|repaired)
+            log "Linked   ~/.grok/config.toml -> $src"
+            ;;
+        backed-up:*)
+            backup_path="${status#backed-up:}"
+            log "Backed up existing ~/.grok/config.toml -> $backup_path"
+            log "Linked   ~/.grok/config.toml -> $src"
+            ;;
+        *)
+            init_files_warn "grok config link returned ${status:-empty}"
+            ;;
+    esac
+    if [[ "${init_files_grok_lock_release_failed:-0}" -eq 1 ]]; then
+        init_files_warn "linked ~/.grok/config.toml but could not remove the lock ${init_files_grok_lock_path:-}"
+    fi
+}
+link_grok_config_to_overlay
+
 # ~/.copilot/copilot-instructions.md symlink (Copilot CLI user-level personal
 # guidelines, loaded each session — no secrets). Preserves any pre-existing
 # regular file as ~/.copilot/<name>.bak.<timestamp> (and a copy under

@@ -16,7 +16,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
+for fn in _init_files_python_is_clt_stub _init_files_python3 _init_files_grok_canon_path _init_files_grok_is_session_launch _init_files_ensure_grok_iterm_statusline grok; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -258,6 +258,80 @@ else
     fail_case 'the config path stays a symlink'
 fi
 GROK_HOME="${tmp}/home"
+
+printf '\n=== a linked overlay config does not store a host path ===\n'
+(
+    # shellcheck disable=SC1091
+    source "${root}/lib/config_paths"
+    ov_home="${tmp}/ovhome"
+    ov_dir="${tmp}/ov-config"
+    mkdir -p "${ov_home}/.grok" "${ov_home}/.local/share/init-files/grok" "${ov_dir}/grok"
+    printf '#!/bin/bash\n' >"${ov_home}/.local/share/init-files/grok/statusline"
+    chmod +x "${ov_home}/.local/share/init-files/grok/statusline"
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    ln -s "${ov_dir}/grok/config.toml" "${ov_home}/.grok/config.toml"
+    HOME="$ov_home"
+    export HOME
+    unset GROK_HOME
+    export INIT_FILES_PRIVATE_CONFIG_DIR="$ov_dir"
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'an overlay config is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    export init_files_dir="${tmp}/clone"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'a hook outside home is not written into the overlay' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    ln -sfn "../../ov-config/grok/config.toml" "${ov_home}/.grok/config.toml"
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'a relative overlay link is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    rm -f "${ov_dir}/grok/config.toml"
+    ln -sfn "${ov_dir}/grok/config.toml" "${ov_home}/.grok/config.toml"
+    _init_files_ensure_grok_iterm_statusline
+    if [[ -e "${ov_dir}/grok/config.toml" ]]; then
+        fail_case 'a dangling overlay link is not recreated'
+    else
+        pass_case 'a dangling overlay link is not recreated'
+    fi
+    if [[ -L "${ov_home}/.grok/config.toml" && ! -e "${ov_home}/.grok/config.toml" ]]; then
+        pass_case 'dangling overlay link stays dangling'
+    else
+        fail_case 'dangling overlay link stays dangling'
+    fi
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    export GROK_HOME="${ov_dir}/grok"
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'GROK_HOME on the overlay is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    rm -rf "${ov_home}/.grok"
+    ln -s "${ov_dir}/grok" "${ov_home}/.grok"
+    unset GROK_HOME
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    assert_eq 'a directory symlink to the overlay is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    cd "$tmp"
+    export GROK_HOME="ov-config/grok"
+    export CDPATH=.
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    unset CDPATH
+    unset GROK_HOME
+    assert_eq 'relative GROK_HOME with CDPATH is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+    test_summary
+)
 
 printf '%s\n' '[ui]' 'mouse_reporting_toggle = true' >"${tmp}/home/config.toml"
 _init_files_ensure_grok_iterm_statusline &

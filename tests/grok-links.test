@@ -1,0 +1,646 @@
+#!/usr/bin/env bash
+# init_files_link_grok_config, refresh_grok_config, provision's
+# link_grok_config_to_overlay, and the deploy-drift check manage
+# ~/.grok/config.toml from the private overlay, in a throwaway HOME.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# shellcheck disable=SC1091
+source "${root}/lib/config_paths"
+
+eval "$(sed -n '/^function refresh_grok_config()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^_init_files_grok_config_status()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^_init_files_deploy_drift_reasons()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^link_grok_config_to_overlay()/,/^}/p' "${root}/provision_init_files")"
+eval "$(sed -n '/^_init_files_offer_deploy_repairs()/,/^}/p' "${root}/bashrc")"
+log() { printf 'LOG %s\n' "$*"; }
+init_files_warn() { printf 'WARNING: %s\n' "$*" >&2; }
+_init_files_login_hook_ok() { return 0; }
+
+new_home()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    init_files_dir="${tmp}/repo.$1"
+    export init_files_dir
+    export XDG_STATE_HOME="${HOME}/.state"
+    INIT_FILES_PRIVATE_CONFIG_DIR="${tmp}/overlay.$1"
+    export INIT_FILES_PRIVATE_CONFIG_DIR
+    mkdir -p "$INIT_FILES_PRIVATE_CONFIG_DIR"
+}
+
+with_overlay_config()
+{
+    mkdir -p "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+    printf '[keys]\nvim = "all"\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+}
+
+drift()
+{
+    (set +e; _init_files_deploy_drift_reasons 2>/dev/null | grep '^grok ' || true)
+}
+
+printf '\n=== no overlay file: nothing is linked or flagged ===\n'
+new_home a
+refresh_grok_config > /dev/null
+if [[ ! -e "${HOME}/.grok/config.toml" && ! -L "${HOME}/.grok/config.toml" ]]; then
+    pass_case 'no link without an overlay file'
+else
+    fail_case 'no link without an overlay file'
+fi
+assert_eq 'no drift without an overlay file' "$(drift)" ''
+
+printf '\n=== refresh creates, replaces, and repeats ===\n'
+new_home b
+with_overlay_config
+assert_eq 'missing link flagged' "$(drift | grep -c 'grok config.toml missing')" 1
+refresh_grok_config > /dev/null
+assert_eq 'symlink created' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+out="$(refresh_grok_config)"
+assert_eq 'second run is idempotent' "$(grep -c 'already linked' <<< "$out")" 1
+assert_eq 'correct link is clean' "$(drift)" ''
+
+new_home c
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+printf 'keep\n' > "${HOME}/.grok/auth.json"
+refresh_grok_config > /dev/null
+assert_eq 'regular file replaced by symlink' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+bak="$(find "${HOME}/.grok" -name 'config.toml.bak.*' -type f | head -1)"
+assert_eq 'backup keeps the old content' "$(cat "$bak")" 'local edits'
+assert_eq 'auth.json untouched' "$(cat "${HOME}/.grok/auth.json")" keep
+
+new_home d
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+ln -s /nonexistent "${HOME}/.grok/config.toml"
+refresh_grok_config > /dev/null
+assert_eq 'wrong symlink retargeted' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+
+printf '\n=== provision logs the same link ===\n'
+new_home e
+with_overlay_config
+out="$(link_grok_config_to_overlay)"
+assert_eq 'provision links' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+assert_eq 'provision reports the link' "$(grep -c 'LOG Linked' <<< "$out")" 1
+out="$(link_grok_config_to_overlay)"
+assert_eq 'provision second run is ok' "$(grep -c 'LOG OK' <<< "$out")" 1
+
+printf '\n=== a directory at the path is refused ===\n'
+new_home f
+with_overlay_config
+mkdir -p "${HOME}/.grok/config.toml"
+if refresh_grok_config > /dev/null 2>&1; then
+    fail_case 'directory destination fails'
+else
+    pass_case 'directory destination fails'
+fi
+
+printf '\n=== a symlink to a directory is replaced, not entered ===\n'
+new_home dirlink
+with_overlay_config
+mkdir -p "${HOME}/.grok/realdir"
+printf 'secret\n' > "${HOME}/.grok/realdir/keep"
+ln -s realdir "${HOME}/.grok/config.toml"
+refresh_grok_config > /dev/null
+assert_eq 'symlink to a directory is retargeted' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+assert_eq 'the directory file stays' "$(cat "${HOME}/.grok/realdir/keep")" 'secret'
+staged="$(find "${HOME}/.grok" "${HOME}/.grok/realdir" -maxdepth 1 -name 'config.toml.link.*' -print)"
+assert_eq 'the staged link is not left behind' "$staged" ''
+
+printf '\n=== quiet provision still warns when the destination is a directory ===\n'
+new_home q
+with_overlay_config
+mkdir -p "${HOME}" "${init_files_dir}"
+printf 'bashrc\n' > "${init_files_dir}/bashrc"
+ln -s "${init_files_dir}/bashrc" "${HOME}/.bashrc"
+mkdir -p "${HOME}/.grok/config.toml"
+quiet_out="$(
+    init_files_log_quiet=1
+    # Called by link_grok_config_to_overlay; shellcheck cannot see that call.
+    # shellcheck disable=SC2329
+    log() { [[ "${init_files_log_quiet:-0}" -eq 1 ]] && return 0; printf 'LOG %s\n' "$*"; }
+    link_grok_config_to_overlay 2>&1
+)"
+assert_contains 'quiet provision warns' "$quiet_out" 'WARNING:'
+assert_eq 'quiet provision does not log the failure' "$(grep -c 'LOG ' <<< "$quiet_out" || true)" 0
+
+printf '\n=== concurrent repairs keep the original config ===\n'
+new_home g
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+init_files_link_grok_config >/dev/null &
+pid_a=$!
+init_files_link_grok_config >/dev/null &
+pid_b=$!
+rc_a=0
+rc_b=0
+wait "$pid_a" || rc_a=$?
+wait "$pid_b" || rc_b=$?
+assert_eq 'first concurrent repair succeeds' "$rc_a" 0
+assert_eq 'second concurrent repair succeeds' "$rc_b" 0
+assert_eq 'concurrent link target' "$(readlink "${HOME}/.grok/config.toml")" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+backups="$(find "${HOME}/.grok" "${HOME}/.state" -type f \( -name 'config.toml.bak.*' -o -name 'config.toml.*' \) | sort)"
+if [[ -n "$backups" ]]; then
+    pass_case 'at least one backup'
+else
+    fail_case 'at least one backup'
+fi
+bad_backup=0
+while IFS= read -r bak || [[ -n "$bak" ]]; do
+    [[ -n "$bak" ]] || continue
+    if [[ "$(cat "$bak")" != 'local edits' ]]; then
+        bad_backup=1
+    fi
+done <<< "$backups"
+assert_eq 'every backup is the original file' "$bad_backup" 0
+lock="${HOME}/.grok/.config.toml.link.lock"
+if [[ -d "$lock" ]]; then
+    fail_case 'link lock is released'
+else
+    pass_case 'link lock is released'
+fi
+if init_files_grok_link_lock_acquire "$lock"; then
+    pass_case 'a second acquire works after release'
+    init_files_grok_link_lock_release "$lock"
+    if [[ -d "$lock" ]]; then
+        fail_case 'second acquire is released'
+    else
+        pass_case 'second acquire is released'
+    fi
+else
+    fail_case 'a second acquire works after release'
+fi
+
+printf '\n=== dangling link without an overlay file is manual ===\n'
+new_home h
+mkdir -p "${HOME}/.grok" "${init_files_dir}"
+printf 'bashrc\n' > "${init_files_dir}/bashrc"
+ln -s "${init_files_dir}/bashrc" "${HOME}/.bashrc"
+ln -s "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" "${HOME}/.grok/config.toml"
+dangling="$(_init_files_grok_config_status)"
+assert_contains 'dangling status names the restore' "$dangling" 'restore grok/config.toml in the private config overlay or remove the link'
+if refresh_grok_config >/dev/null 2>"${tmp}/dangling.err"; then
+    fail_case 'refresh does not claim to repair a dangling link'
+else
+    pass_case 'refresh does not claim to repair a dangling link'
+fi
+assert_contains 'refresh tells the operator what to do' "$(cat "${tmp}/dangling.err")" 'restore grok/config.toml'
+if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
+    pass_case 'dangling link is left in place'
+else
+    fail_case 'dangling link is left in place'
+fi
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'repair text says restore' "$offer" 'Restore grok/config.toml in the private config overlay'
+assert_eq 'repair does not offer refresh_grok_config' "$(grep -c 'refresh_grok_config' <<< "$offer" || true)" 0
+
+printf '\n=== a repairable grok drift offers refresh_grok_config ===\n'
+new_home h2
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${init_files_dir}"
+printf 'bashrc\n' > "${init_files_dir}/bashrc"
+ln -s "${init_files_dir}/bashrc" "${HOME}/.bashrc"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'missing link offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+printf 'other\n' > "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'regular file offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+ln -sfn /somewhere/else "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'wrong link offers refresh_grok_config' "$offer" 'Run: refresh_grok_config'
+rm -rf "${HOME}/.grok/config.toml"
+mkdir -p "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'a directory tells the operator to move it aside' "$offer" 'Move the directory ~/.grok/config.toml aside'
+assert_eq 'a directory does not offer refresh_grok_config' "$(grep -c 'Run: refresh_grok_config' <<< "$offer" || true)" 0
+rm -rf "${HOME}/.grok/config.toml"
+mkfifo "${HOME}/.grok/config.toml"
+offer="$(_init_files_offer_deploy_repairs 2>&1 || true)"
+assert_contains 'a fifo tells the operator to move it aside' "$offer" 'Move ~/.grok/config.toml aside'
+assert_eq 'a fifo does not offer refresh_grok_config' "$(grep -c 'Run: refresh_grok_config' <<< "$offer" || true)" 0
+
+run_grok_doctor()
+{
+    (
+        grok_doctor_status="$1"
+        # shellcheck disable=SC2329
+        _init_files_grok_config_status() { printf '%s\n' "$grok_doctor_status"; }
+        # shellcheck disable=SC2329
+        _doc_ok() { printf 'OK %s\n' "$*"; }
+        # shellcheck disable=SC2329
+        _doc_warn() { printf 'WARN %s\n' "$*"; }
+        grok_doctor_body()
+        {
+            # shellcheck disable=SC1090
+            eval "$(sed -n '/# 9c) grok config.toml/,/# 10)/p' "${root}/bashrc")"
+        }
+        grok_doctor_body
+    )
+}
+doctor_out="$(run_grok_doctor 'ok /overlay/grok/config.toml')"
+assert_contains 'doctor ok arm names the target' "$doctor_out" 'OK grok config.toml -> /overlay/grok/config.toml'
+assert_eq 'doctor ok arm does not warn' "$(grep -c 'WARN' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor '')"
+assert_eq 'doctor stays quiet when grok is absent' "$doctor_out" ''
+doctor_out="$(run_grok_doctor 'grok config.toml symlink is dangling -> /missing')"
+assert_contains 'doctor dangling arm warns the status' "$doctor_out" 'dangling -> /missing'
+assert_eq 'doctor dangling arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml is a directory; move it aside')"
+assert_contains 'doctor directory arm warns the status' "$doctor_out" 'is a directory'
+assert_eq 'doctor directory arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml is not a file or symlink; move it aside')"
+assert_contains 'doctor non-file arm warns the status' "$doctor_out" 'is not a file'
+assert_eq 'doctor non-file arm does not offer refresh' "$(grep -c 'refresh_grok_config' <<< "$doctor_out" || true)" 0
+doctor_out="$(run_grok_doctor 'grok config.toml missing')"
+assert_contains 'doctor repairable arm offers refresh' "$doctor_out" 'run: refresh_grok_config'
+
+printf '\n=== the link lock owner is this process, even inside a substitution ===\n'
+# The helper runs in the lock-holding shell. A $(...) around it exits first
+# and records a dead pid, so the holder calls it as a statement.
+holder="$(
+    init_files_grok_link_lock_owner
+    if [[ "$init_files_grok_lock_owner_pid" == "$$" ]]; then
+        printf 'parent\n'
+    elif kill -0 "$init_files_grok_lock_owner_pid" 2>/dev/null; then
+        printf 'alive\n'
+    else
+        printf 'dead\n'
+    fi
+)"
+assert_eq 'command substitution lock owner is that holder' "$holder" alive
+init_files_grok_link_lock_owner
+assert_eq 'direct lock owner is this shell' "$init_files_grok_lock_owner_pid" "$$"
+bg_owner="${tmp}/bg-owner"
+(
+    init_files_grok_link_lock_owner
+    if [[ "$init_files_grok_lock_owner_pid" != "$$" ]] && kill -0 "$init_files_grok_lock_owner_pid" 2>/dev/null; then
+        printf 'alive\n'
+    else
+        printf 'bad\n'
+    fi
+) >"$bg_owner"
+assert_eq 'subshell lock owner is that subshell' "$(cat "$bg_owner")" alive
+sleep 30 &
+dead_pid=$!
+kill -9 "$dead_pid" 2>/dev/null || true
+wait "$dead_pid" 2>/dev/null || true
+new_home i
+mkdir -p "${HOME}/.state/init-files/grok-backup"
+dead_lock="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$dead_lock"
+printf '%s\n%s\n' "$(uname -n)" "$dead_pid" > "${dead_lock}/owner"
+if init_files_grok_link_lock_acquire "$dead_lock"; then
+    pass_case 'a dead lock holder is replaced'
+else
+    fail_case 'a dead lock holder is replaced'
+fi
+assert_eq 'replacement lock records this shell' "$(sed -n '2p' "${dead_lock}/owner")" "$init_files_grok_lock_owner_pid"
+init_files_grok_link_lock_release "$dead_lock"
+if [[ -d "$dead_lock" ]]; then
+    fail_case 'release removes the lock directory'
+else
+    pass_case 'release removes the lock directory'
+fi
+foreign="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$foreign"
+printf 'other-host\n%s\n' "$dead_pid" > "${foreign}/owner"
+rc=0
+init_files_grok_link_lock_acquire "$foreign" || rc=$?
+assert_eq 'another host is not reclaimed' "$rc" 1
+assert_eq 'other host lock stays' "$(sed -n '1p' "${foreign}/owner")" other-host
+assert_eq 'young foreign lock names the holder' "$init_files_grok_lock_blocked_by" other-host
+assert_eq 'young foreign lock names the path' "$init_files_grok_lock_blocked_path" "$foreign"
+rm -rf "$foreign"
+stale="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$stale"
+printf 'other-host\n%s\n' "$dead_pid" > "${stale}/owner"
+touch -t 202001010000 "$stale"
+if init_files_grok_link_lock_acquire "$stale"; then
+    pass_case 'a stale lock from another host is reclaimed'
+else
+    fail_case 'a stale lock from another host is reclaimed'
+fi
+assert_eq 'stale foreign lock records this host' "$(sed -n '1p' "${stale}/owner")" "$(uname -n)"
+assert_eq 'stale foreign lock records this shell' "$(sed -n '2p' "${stale}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+assert_eq 'a taken lock clears the blocked holder' "${init_files_grok_lock_blocked_by:-}" ''
+init_files_grok_link_lock_release "$stale"
+rm -rf "$stale" "${stale}.reclaim"
+sleep 30 &
+live_pid=$!
+stuck="${HOME}/.state/init-files/grok-backup/.link.lock"
+rm -rf "$stuck" "${stuck}.reclaim"
+mkdir "$stuck"
+printf '%s\n%s\n' "$(uname -n)" "$dead_pid" > "${stuck}/owner"
+mkdir "${stuck}.reclaim"
+printf 'other-host\n%s\n' "$live_pid" > "${stuck}.reclaim/owner"
+touch -t 202001010000 "${stuck}.reclaim"
+if init_files_grok_link_lock_acquire "$stuck"; then
+    pass_case 'a stale reclaim directory from another host is removed'
+else
+    fail_case 'a stale reclaim directory from another host is removed'
+fi
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+init_files_grok_link_lock_release "$stuck"
+if [[ -d "${stuck}.reclaim" ]]; then
+    fail_case 'stale foreign reclaim directory is gone'
+else
+    pass_case 'stale foreign reclaim directory is gone'
+fi
+bare="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$bare"
+if init_files_grok_link_lock_acquire "$bare"; then
+    pass_case 'an ownerless lock is reclaimed after the grace'
+else
+    fail_case 'an ownerless lock is reclaimed after the grace'
+fi
+assert_eq 'reclaimed ownerless lock records this shell' "$(sed -n '2p' "${bare}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+init_files_grok_link_lock_release "$bare"
+blank="${HOME}/.state/init-files/grok-backup/.link.lock"
+mkdir "$blank"
+: > "${blank}/owner"
+if init_files_grok_link_lock_acquire "$blank"; then
+    pass_case 'an empty owner file is reclaimed after the grace'
+else
+    fail_case 'an empty owner file is reclaimed after the grace'
+fi
+assert_eq 'reclaimed empty owner records this shell' "$(sed -n '2p' "${blank}/owner")" \
+    "$init_files_grok_lock_owner_pid"
+init_files_grok_link_lock_release "$blank"
+
+printf '\n=== acquire drops a lock while reclaim is held ===\n'
+new_home reclaimwait
+reclaim_lock="${HOME}/.grok/.config.toml.link.lock"
+mkdir -p "${HOME}/.grok" "${reclaim_lock}.reclaim"
+printf '%s\n%s\n' "$(uname -n)" "$$" > "${reclaim_lock}.reclaim/owner"
+rc=0
+INIT_FILES_GROK_LOCK_ATTEMPTS=2 init_files_grok_link_lock_acquire "$reclaim_lock" || rc=$?
+assert_eq 'acquire waits while reclaim is held' "$rc" 1
+if [[ -d "$reclaim_lock" ]]; then
+    fail_case 'acquire does not keep a lock during reclaim'
+else
+    pass_case 'acquire does not keep a lock during reclaim'
+fi
+if [[ -d "${reclaim_lock}.reclaim" ]]; then
+    pass_case 'a live reclaim directory stays'
+else
+    fail_case 'a live reclaim directory stays'
+fi
+
+printf '\n=== reclaim puts a replacement lock back ===\n'
+new_home replace
+replace_lock="${HOME}/.grok/.config.toml.link.lock"
+mkdir -p "$(dirname "$replace_lock")"
+mkdir "$replace_lock"
+printf 'other-host\n1\n' > "${replace_lock}/owner"
+touch -t 202001010000 "$replace_lock"
+init_files_grok_lock_host="$(uname -n)"
+init_files_grok_link_lock_owner
+# shellcheck disable=SC2329 # stub, invoked by init_files_grok_link_lock_take_dead
+mv() {
+    if [[ "${1:-}" == "$replace_lock" && "${2:-}" == "${replace_lock}.dead."* ]]; then
+        printf '%s\n%s\n' "$(uname -n)" "$$" > "${replace_lock}/owner"
+        touch "$replace_lock"
+    fi
+    command mv "$@"
+}
+rc=0
+init_files_grok_link_lock_take_dead "$replace_lock" || rc=$?
+unset -f mv
+assert_eq 'a replacement lock is not deleted' "$rc" 1
+assert_eq 'replacement lock records this host' "$(sed -n '1p' "${replace_lock}/owner")" "$(uname -n)"
+assert_eq 'replacement lock records this shell' "$(sed -n '2p' "${replace_lock}/owner")" "$$"
+if [[ -d "${replace_lock}.dead.${init_files_grok_lock_owner_pid}" ]]; then
+    fail_case 'replacement lock is restored to its path'
+else
+    pass_case 'replacement lock is restored to its path'
+fi
+
+printf '\n=== linking does not need python3 ===\n'
+new_home k
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${tmp}/bin-nopy"
+for cmd in mkdir ln cp rm rmdir cat mv date mktemp sh uname sleep grep sed dirname; do
+    src="$(command -v "$cmd" 2>/dev/null || true)"
+    [[ -n "$src" ]] || continue
+    ln -s "$src" "${tmp}/bin-nopy/$cmd"
+done
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+rc=0
+(
+    # shellcheck disable=SC2030 # PATH stays in this subshell; a later case uses the parent PATH
+    export PATH="${tmp}/bin-nopy"
+    hash -r
+    init_files_link_grok_config
+) >"${tmp}/nopy.out" || rc=$?
+assert_eq 'link without python3 succeeds' "$rc" 0
+assert_eq 'link target without python3' "$(readlink "${HOME}/.grok/config.toml")" \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+if [[ -d "${HOME}/.grok/.config.toml.link.lock" ]]; then
+    fail_case 'link without python3 releases the lock'
+else
+    pass_case 'link without python3 releases the lock'
+fi
+
+printf '\n=== a failed link-target backup leaves the symlink ===\n'
+new_home j
+with_overlay_config
+mkdir -p "${HOME}/.grok" "${HOME}/.state/init-files/grok-backup" "${tmp}/bin-date"
+ln -s /somewhere/else "${HOME}/.grok/config.toml"
+# A reserved name is skipped via a unique suffix, so the fixture makes the
+# backup path's parent missing. That fails the write for root and for a
+# normal user. A chmod a-w directory does not, when the runner is root.
+cat >"${tmp}/bin-date/date" <<'EOF'
+#!/bin/sh
+printf '%s\n' '20200101-000000/no'
+EOF
+chmod +x "${tmp}/bin-date/date"
+rc=0
+# The python-less case exports PATH only inside its subshell. This prefix is
+# the parent PATH plus the date stub.
+# shellcheck disable=SC2031
+PATH="${tmp}/bin-date:${PATH}" init_files_link_grok_config_holding_lock \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" \
+    "${HOME}/.grok/config.toml" \
+    "${HOME}/.state/init-files/grok-backup" \
+    "$$" 2>/dev/null || rc=$?
+assert_eq 'failed link-target backup returns 3' "$rc" 3
+assert_eq 'failed backup leaves the old link' "$(readlink "${HOME}/.grok/config.toml")" /somewhere/else
+
+printf '\n=== a blocked lock names the holder ===\n'
+new_home m
+with_overlay_config
+saved="$(declare -f init_files_link_grok_config)"
+# shellcheck disable=SC2329 # stub, invoked by refresh_grok_config
+init_files_link_grok_config() {
+    init_files_grok_lock_blocked_by=other-host
+    init_files_grok_lock_blocked_path="${HOME}/.state/init-files/grok-backup/.link.lock"
+    return 2
+}
+err="$(refresh_grok_config 2>&1 >/dev/null || true)"
+assert_eq 'refresh names the lock holder' "$err" \
+    "refresh_grok_config: could not lock the grok config link (held by other-host; remove ${HOME}/.state/init-files/grok-backup/.link.lock if that host is gone)"
+warn="$(link_grok_config_to_overlay 2>&1 >/dev/null || true)"
+assert_eq 'provision names the lock holder' "$warn" \
+    "WARNING: could not lock ~/.grok/config.toml for linking (held by other-host; remove ${HOME}/.state/init-files/grok-backup/.link.lock if that host is gone)"
+eval "$saved"
+
+printf '\n=== a failed repair still names a leftover lock ===\n'
+new_home lockleft
+with_overlay_config
+saved="$(declare -f init_files_link_grok_config)"
+# shellcheck disable=SC2329 # stub, invoked by refresh_grok_config
+init_files_link_grok_config() {
+    # Read by refresh_grok_config after this stub returns.
+    # shellcheck disable=SC2034
+    init_files_grok_lock_release_failed=1
+    init_files_grok_lock_path="${HOME}/.grok/.config.toml.link.lock"
+    return 3
+}
+err="$(refresh_grok_config 2>&1 >/dev/null || true)"
+assert_contains 'refresh reports the failed replace' "$err" 'could not replace ~/.grok/config.toml'
+assert_contains 'refresh names the leftover lock' "$err" \
+    "could not remove the lock ${HOME}/.grok/.config.toml.link.lock"
+warn="$(link_grok_config_to_overlay 2>&1 >/dev/null || true)"
+assert_contains 'provision names the leftover lock' "$warn" \
+    "WARNING: could not remove the lock ${HOME}/.grok/.config.toml.link.lock"
+eval "$saved"
+
+printf '\n=== a failed state backup leaves the regular file ===\n'
+new_home statefail
+with_overlay_config
+mkdir -p "${HOME}/.grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+# shellcheck disable=SC2329 # stub, invoked by the linker
+cp() {
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == *grok-backup* ]]; then
+            return 1
+        fi
+    done
+    command cp "$@"
+}
+rc=0
+init_files_link_grok_config >/dev/null || rc=$?
+unset -f cp
+assert_eq 'failed state backup returns 3' "$rc" 3
+assert_eq 'failed state backup leaves the file' "$(cat "${HOME}/.grok/config.toml")" 'local edits'
+if [[ -L "${HOME}/.grok/config.toml" ]]; then
+    fail_case 'failed state backup does not link'
+else
+    pass_case 'failed state backup does not link'
+fi
+
+printf '\n=== an overlay symlink back to the destination is refused ===\n'
+new_home loop
+mkdir -p "${HOME}/.grok" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+printf 'local edits\n' > "${HOME}/.grok/config.toml"
+ln -s "${HOME}/.grok/config.toml" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+rc=0
+refresh_grok_config >/dev/null 2>&1 || rc=$?
+assert_eq 'circular overlay source fails' "$rc" 1
+assert_eq 'circular source leaves the local file' "$(cat "${HOME}/.grok/config.toml")" 'local edits'
+assert_eq 'circular source stays pointed at the destination' \
+    "$(readlink "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml")" \
+    "${HOME}/.grok/config.toml"
+
+printf '\n=== a directory symlink onto the overlay is not a self-link ===\n'
+new_home selflink
+mkdir -p "${HOME}" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+printf '[keys]\nvim = "all"\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+ln -s "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok" "${HOME}/.grok"
+assert_eq 'home grok points at the overlay directory' "$(readlink "${HOME}/.grok")" \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+rc=0
+refresh_grok_config >/dev/null 2>&1 || rc=$?
+assert_eq 'directory symlink self-link fails' "$rc" 1
+if [[ -L "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" ]]; then
+    fail_case 'overlay file stays a regular file'
+else
+    pass_case 'overlay file stays a regular file'
+fi
+assert_eq 'overlay file is unchanged' "$(cat "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml")" \
+    "$(printf '[keys]\nvim = "all"\n')"
+shopt -s nullglob
+overlay_baks=( "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/"config.toml.bak.* )
+state_baks=( "${HOME}/.state/init-files/grok-backup/"config.toml.* )
+if [[ ${#overlay_baks[@]} -eq 0 ]]; then
+    pass_case 'self-link check writes no overlay backup'
+else
+    fail_case 'self-link check writes no overlay backup'
+fi
+if [[ ${#state_baks[@]} -eq 0 ]]; then
+    pass_case 'self-link check writes no state backup'
+else
+    fail_case 'self-link check writes no state backup'
+fi
+shopt -u nullglob
+if [[ -d "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/.config.toml.link.lock" \
+    || -d "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/.config.toml.link.lock.reclaim" ]]; then
+    fail_case 'self-link check leaves no lock in the overlay'
+else
+    pass_case 'self-link check leaves no lock in the overlay'
+fi
+
+printf '\n=== a relative overlay path ignores CDPATH ===\n'
+rel_oldpwd="$(pwd)"
+cd "$tmp"
+rel="rel-overlay"
+mkdir -p "${tmp}/${rel}/grok"
+printf '[keys]\nvim = "all"\n' > "${tmp}/${rel}/grok/config.toml"
+HOME="${tmp}/cdhome"
+export HOME
+mkdir -p "$HOME"
+export INIT_FILES_PRIVATE_CONFIG_DIR="$rel"
+export XDG_STATE_HOME="${HOME}/.state"
+CDPATH=.
+refresh_grok_config >/dev/null
+unset CDPATH
+cd "$rel_oldpwd"
+assert_eq 'relative overlay target is one path' \
+    "$(readlink "${tmp}/cdhome/.grok/config.toml")" \
+    "${tmp}/${rel}/grok/config.toml"
+
+printf '\n=== a same-host pid kill cannot signal is still alive ===\n'
+proc_root="${tmp}/fake-proc"
+mkdir -p "${proc_root}/4242"
+init_files_grok_lock_host="$(uname -n)"
+init_files_grok_lock_owner_pid="$$"
+init_files_grok_lock_read_host="$init_files_grok_lock_host"
+init_files_grok_lock_read_pid=4242
+# shellcheck disable=SC2329 # stub, invoked by init_files_grok_pid_is_alive
+kill() { return 1; }
+INIT_FILES_GROK_PROC_ROOT="$proc_root"
+if init_files_grok_link_lock_read_is_dead; then
+    fail_case 'proc entry keeps a same-host pid alive'
+else
+    pass_case 'proc entry keeps a same-host pid alive'
+fi
+rmdir "${proc_root}/4242"
+if init_files_grok_link_lock_read_is_dead; then
+    pass_case 'missing proc entry is a dead pid'
+else
+    fail_case 'missing proc entry is a dead pid'
+fi
+unset -f kill
+unset INIT_FILES_GROK_PROC_ROOT
+
+test_summary
