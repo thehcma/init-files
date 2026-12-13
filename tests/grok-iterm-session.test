@@ -319,6 +319,17 @@ printf '\n=== a linked overlay config does not store a host path ===\n'
     before="$(<"${ov_dir}/grok/config.toml")"
     _init_files_ensure_grok_iterm_statusline
     assert_eq 'a directory symlink to the overlay is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
+
+    printf '%s\n' '[keys]' 'vim = "all"' >"${ov_dir}/grok/config.toml"
+    cd "$tmp"
+    export GROK_HOME="ov-config/grok"
+    export CDPATH=.
+    export init_files_dir="${ov_home}/.local/share/init-files"
+    before="$(<"${ov_dir}/grok/config.toml")"
+    _init_files_ensure_grok_iterm_statusline
+    unset CDPATH
+    unset GROK_HOME
+    assert_eq 'relative GROK_HOME with CDPATH is not edited' "$before" "$(<"${ov_dir}/grok/config.toml")"
     test_summary
 )
 

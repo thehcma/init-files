@@ -143,18 +143,58 @@ init_files_grok_link_lock_still_held()
         && "$init_files_grok_lock_read_pid" == "${init_files_grok_lock_owner_pid:-}" ]]
 }
 
+# Remove a dead or stale lock while this shell holds ${lock}.reclaim.
+# The directory is renamed aside and deleted only when that same owner is
+# still dead or stale. A replacement is moved back, so the delete cannot
+# target a lock acquired after the check. Returns 0 when the path is gone.
+init_files_grok_link_lock_take_dead()
+{
+    local lock="$1" seen_host seen_pid gone
+
+    [[ -d "$lock" ]] || return 0
+    init_files_grok_link_lock_read_owner "${lock}/owner" || true
+    seen_host="${init_files_grok_lock_read_host:-}"
+    seen_pid="${init_files_grok_lock_read_pid:-}"
+    if ! init_files_grok_link_lock_read_is_dead \
+        && ! { [[ -n "$seen_host" && "$seen_host" != "${init_files_grok_lock_host:-}" ]] \
+            && init_files_grok_link_lock_is_stale "$lock"; }; then
+        return 1
+    fi
+    gone="${lock}.dead.${init_files_grok_lock_owner_pid}"
+    rm -rf "$gone"
+    if ! mv "$lock" "$gone" 2>/dev/null; then
+        return 1
+    fi
+    init_files_grok_link_lock_read_owner "${gone}/owner" || true
+    if [[ "${init_files_grok_lock_read_host:-}" == "$seen_host" \
+        && "${init_files_grok_lock_read_pid:-}" == "$seen_pid" ]] \
+        && { init_files_grok_link_lock_read_is_dead \
+            || { [[ -n "$seen_host" && "$seen_host" != "${init_files_grok_lock_host:-}" ]] \
+                && init_files_grok_link_lock_is_stale "$gone"; }; }; then
+        rm -rf "$gone"
+        return 0
+    fi
+    if [[ ! -d "$lock" ]]; then
+        mv "$gone" "$lock" 2>/dev/null || true
+    fi
+    return 1
+}
+
 # Exclusive mkdir lock so two repairs cannot share a backup name. The owner
 # file is this host's name and the holding shell's pid. A dead pid on this
 # host is removed only while this shell holds ${lock}.reclaim, and only after
-# a second read still shows that dead pid. The lock directory itself is never
-# renamed, so a live holder's path is not taken out from under them. Another
+# a second read still shows that dead pid. That delete renames the lock aside
+# and moves it back when the owner changed, so a replacement is kept. Another
 # host's lock is left alone until its directory is 30 seconds old, then
 # reclaimed the same way. A younger foreign lock is reported with that host
-# and the lock path. No python: a --no-dev host may not have one.
+# and the lock path. A lock taken while ${lock}.reclaim exists is dropped, so
+# the reclaimer cannot delete a caller that already returned. No python: a
+# --no-dev host may not have one.
 # Returns 0 when this process owns the lock.
+# INIT_FILES_GROK_LOCK_ATTEMPTS overrides the wait count in tests.
 init_files_grok_link_lock_acquire()
 {
-    local lock="$1" i reclaim gone seen_host seen_pid empty_since reclaim_empty_since
+    local lock="$1" i reclaim gone seen_host seen_pid empty_since reclaim_empty_since attempts
 
     init_files_grok_link_lock_owner || return 1
     init_files_grok_lock_host="$(uname -n 2>/dev/null || printf 'unknown')"
@@ -162,9 +202,31 @@ init_files_grok_link_lock_acquire()
     i=0
     empty_since=-1
     reclaim_empty_since=-1
-    while [[ "$i" -lt 50 ]]; do
+    attempts=50
+    if [[ "${INIT_FILES_GROK_LOCK_ATTEMPTS:-}" =~ ^[0-9]+$ ]]; then
+        attempts="$INIT_FILES_GROK_LOCK_ATTEMPTS"
+    fi
+    while [[ "$i" -lt "$attempts" ]]; do
         if mkdir "$lock" 2>/dev/null; then
             if printf '%s\n%s\n' "$init_files_grok_lock_host" "$init_files_grok_lock_owner_pid" >"${lock}/owner"; then
+                # A reclaimer holding ${lock}.reclaim may still delete this
+                # path. Drop it and wait. Also refuse success when the
+                # directory was removed after the owner write.
+                if [[ -d "${lock}.reclaim" ]]; then
+                    rm -f "${lock}/owner"
+                    rmdir "$lock" 2>/dev/null || true
+                    i=$((i + 1))
+                    sleep 0.05
+                    continue
+                fi
+                init_files_grok_link_lock_read_owner "${lock}/owner" || true
+                if [[ ! -d "$lock" \
+                    || "${init_files_grok_lock_read_host:-}" != "$init_files_grok_lock_host" \
+                    || "${init_files_grok_lock_read_pid:-}" != "$init_files_grok_lock_owner_pid" ]]; then
+                    i=$((i + 1))
+                    sleep 0.05
+                    continue
+                fi
                 # Read by refresh_grok_config and link_grok_config_to_overlay.
                 # shellcheck disable=SC2034
                 init_files_grok_lock_blocked_by=""
@@ -275,13 +337,9 @@ init_files_grok_link_lock_acquire()
                         fi
                     fi
                 else
-                    init_files_grok_link_lock_read_owner "${lock}/owner" || true
-                    if init_files_grok_link_lock_read_is_dead \
-                        || { [[ -n "${init_files_grok_lock_read_host:-}" \
-                            && "${init_files_grok_lock_read_host}" != "$init_files_grok_lock_host" ]] \
-                            && init_files_grok_link_lock_is_stale "$lock"; }; then
-                        rm -rf "$lock"
-                    fi
+                    # Rename aside and delete only if the owner is still the
+                    # dead or stale one. A replacement is moved back.
+                    init_files_grok_link_lock_take_dead "$lock" || true
                 fi
             fi
             rm -rf "$reclaim"
@@ -365,28 +423,33 @@ init_files_grok_link_replace()
     fi
 }
 
-# Logical absolute path of an absolute $1, without pwd -P. CDPATH is cleared
-# so cd does not print or search.
-init_files_grok_logical_path()
+# Absolute path of an absolute $1 with symlinks above the final component
+# resolved. The final component is not followed, so a symlink config is still
+# walked by the caller. CDPATH is cleared so cd does not print. Both sides of
+# the cycle check use this, so a /var and /private/var pair still matches
+# without changing the symlink target the linker writes.
+init_files_grok_parent_resolved_path()
 {
     local p="$1" dir
 
     [[ "$p" == /* ]] || return 1
-    dir="$(CDPATH='' cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+    dir="$(CDPATH='' cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
     printf '%s/%s\n' "$dir" "${p##*/}"
 }
 
-# True when resolving $1 walks through $2. Linking $2 at $1 would loop.
+# True when resolving $1 walks through $2, including when a parent directory
+# of one path is a symlink to the other's directory. Linking $2 at $1 would
+# replace the file with a link to itself.
 init_files_grok_source_uses_dest()
 {
-    local src="$1" dest="$2" p t dir i dest_logical p_logical
+    local src="$1" dest="$2" p t dir i dest_resolved p_resolved
 
-    dest_logical="$(init_files_grok_logical_path "$dest")" || return 0
+    dest_resolved="$(init_files_grok_parent_resolved_path "$dest")" || return 0
     p="$src"
     i=0
     while [[ "$i" -lt 8 ]]; do
-        p_logical="$(init_files_grok_logical_path "$p")" || return 0
-        [[ "$p_logical" == "$dest_logical" ]] && return 0
+        p_resolved="$(init_files_grok_parent_resolved_path "$p")" || return 0
+        [[ "$p_resolved" == "$dest_resolved" ]] && return 0
         [[ -L "$p" ]] || return 1
         t="$(readlink "$p" 2>/dev/null || true)"
         [[ -n "$t" ]] || return 0

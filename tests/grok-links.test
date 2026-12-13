@@ -385,6 +385,54 @@ assert_eq 'reclaimed empty owner records this shell' "$(sed -n '2p' "${blank}/ow
     "$init_files_grok_lock_owner_pid"
 init_files_grok_link_lock_release "$blank"
 
+printf '\n=== acquire drops a lock while reclaim is held ===\n'
+new_home reclaimwait
+reclaim_lock="${HOME}/.grok/.config.toml.link.lock"
+mkdir -p "${HOME}/.grok" "${reclaim_lock}.reclaim"
+printf '%s\n%s\n' "$(uname -n)" "$$" > "${reclaim_lock}.reclaim/owner"
+rc=0
+INIT_FILES_GROK_LOCK_ATTEMPTS=2 init_files_grok_link_lock_acquire "$reclaim_lock" || rc=$?
+assert_eq 'acquire waits while reclaim is held' "$rc" 1
+if [[ -d "$reclaim_lock" ]]; then
+    fail_case 'acquire does not keep a lock during reclaim'
+else
+    pass_case 'acquire does not keep a lock during reclaim'
+fi
+if [[ -d "${reclaim_lock}.reclaim" ]]; then
+    pass_case 'a live reclaim directory stays'
+else
+    fail_case 'a live reclaim directory stays'
+fi
+
+printf '\n=== reclaim puts a replacement lock back ===\n'
+new_home replace
+replace_lock="${HOME}/.grok/.config.toml.link.lock"
+mkdir -p "$(dirname "$replace_lock")"
+mkdir "$replace_lock"
+printf 'other-host\n1\n' > "${replace_lock}/owner"
+touch -t 202001010000 "$replace_lock"
+init_files_grok_lock_host="$(uname -n)"
+init_files_grok_link_lock_owner
+# shellcheck disable=SC2329 # stub, invoked by init_files_grok_link_lock_take_dead
+mv() {
+    if [[ "${1:-}" == "$replace_lock" && "${2:-}" == "${replace_lock}.dead."* ]]; then
+        printf '%s\n%s\n' "$(uname -n)" "$$" > "${replace_lock}/owner"
+        touch "$replace_lock"
+    fi
+    command mv "$@"
+}
+rc=0
+init_files_grok_link_lock_take_dead "$replace_lock" || rc=$?
+unset -f mv
+assert_eq 'a replacement lock is not deleted' "$rc" 1
+assert_eq 'replacement lock records this host' "$(sed -n '1p' "${replace_lock}/owner")" "$(uname -n)"
+assert_eq 'replacement lock records this shell' "$(sed -n '2p' "${replace_lock}/owner")" "$$"
+if [[ -d "${replace_lock}.dead.${init_files_grok_lock_owner_pid}" ]]; then
+    fail_case 'replacement lock is restored to its path'
+else
+    pass_case 'replacement lock is restored to its path'
+fi
+
 printf '\n=== linking does not need python3 ===\n'
 new_home k
 with_overlay_config
@@ -513,6 +561,44 @@ assert_eq 'circular source leaves the local file' "$(cat "${HOME}/.grok/config.t
 assert_eq 'circular source stays pointed at the destination' \
     "$(readlink "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml")" \
     "${HOME}/.grok/config.toml"
+
+printf '\n=== a directory symlink onto the overlay is not a self-link ===\n'
+new_home selflink
+mkdir -p "${HOME}" "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+printf '[keys]\nvim = "all"\n' > "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml"
+ln -s "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok" "${HOME}/.grok"
+assert_eq 'home grok points at the overlay directory' "$(readlink "${HOME}/.grok")" \
+    "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok"
+rc=0
+refresh_grok_config >/dev/null 2>&1 || rc=$?
+assert_eq 'directory symlink self-link fails' "$rc" 1
+if [[ -L "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml" ]]; then
+    fail_case 'overlay file stays a regular file'
+else
+    pass_case 'overlay file stays a regular file'
+fi
+assert_eq 'overlay file is unchanged' "$(cat "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/config.toml")" \
+    "$(printf '[keys]\nvim = "all"\n')"
+shopt -s nullglob
+overlay_baks=( "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/"config.toml.bak.* )
+state_baks=( "${HOME}/.state/init-files/grok-backup/"config.toml.* )
+if [[ ${#overlay_baks[@]} -eq 0 ]]; then
+    pass_case 'self-link check writes no overlay backup'
+else
+    fail_case 'self-link check writes no overlay backup'
+fi
+if [[ ${#state_baks[@]} -eq 0 ]]; then
+    pass_case 'self-link check writes no state backup'
+else
+    fail_case 'self-link check writes no state backup'
+fi
+shopt -u nullglob
+if [[ -d "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/.config.toml.link.lock" \
+    || -d "${INIT_FILES_PRIVATE_CONFIG_DIR}/grok/.config.toml.link.lock.reclaim" ]]; then
+    fail_case 'self-link check leaves no lock in the overlay'
+else
+    pass_case 'self-link check leaves no lock in the overlay'
+fi
 
 printf '\n=== a relative overlay path ignores CDPATH ===\n'
 rel_oldpwd="$(pwd)"

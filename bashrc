@@ -11027,7 +11027,7 @@ function _init_files_grok_canon_path()
         p="$t"
         i=$((i + 1))
     done
-    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
+    dir="$(CDPATH='' cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
     printf '%s/%s\n' "$dir" "$(basename "$p")"
 }
 
