@@ -165,8 +165,9 @@ ssh_master_stop()
     local -a args=(-S "$socket" -O exit)
     if [[ -n "$port" ]]; then args+=(-p "$port"); fi
     if ! ssh_master_up "$socket" "$target" "$port"; then
-        # Nothing is running, so a record left next to the socket is stale.
-        rm -f "${socket}.target"
+        # Nothing is running, so a record left next to the socket is stale. Only a regular file is
+        # a record: a path named <x>.target can also be another master's live socket.
+        if [[ -f "${socket}.target" ]]; then rm -f "${socket}.target"; fi
         return 1
     fi
     # shellcheck disable=SC2029  # -O exit runs no remote command; $target is only the destination
@@ -182,7 +183,8 @@ ssh_master_stop()
 # registry entry to this library. Neither is accepted.
 ssh_master_valid_socket()
 {
-    [[ "$1" == /* && "$1" != *%* && "$1" != *'$'* ]]
+    # A newline would split the path into two lines of the one-path-per-line registry.
+    [[ "$1" == /* && "$1" != *%* && "$1" != *'$'* && "$1" != *$'\n'* ]]
 }
 
 # A master serves exactly one destination. Record it next to the socket (per-machine state cannot
@@ -304,8 +306,14 @@ ssh_master_start_locked()
         if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "$label" "$socket" "$up_target" "${target}:${port}" "$stop_cmd"; fi
         rc=10
     else
-        # Only a socket whose master is confirmed dead (under the lock) is a leftover to remove.
-        if [[ -S "$socket" ]]; then rm -f "$socket"; fi
+        # Only a socket whose master is confirmed dead (under the lock) is a leftover to remove. Any
+        # other existing file is the user's: ssh would still authenticate and background itself
+        # (-fN) without being able to publish the socket, leaving a connection nothing can reach.
+        if [[ -S "$socket" ]]; then
+            rm -f "$socket"
+        elif [[ -e "$socket" || -L "$socket" ]]; then
+            init_files_die 2 "${socket} exists and is not a socket; refusing to start a master on it (move it, or pass another --socket)"
+        fi
         "${ssh_master_cmd[@]}" || init_files_die "ssh to ${target} failed"
         ssh_master_up "$socket" "$target" "$port" \
             || init_files_die "master connection did not come up (socket ${socket})"

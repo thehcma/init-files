@@ -249,6 +249,9 @@ ssh_master_main()
     if [[ -z "$socket" ]]; then
         socket="$(ssh_master_default_socket_for "$host")"
     fi
+    # The selected path, default or explicit: a HOME with a % or $ (or a newline) in it would be
+    # expanded or split by ssh / the registry just like an explicit --socket.
+    ssh_master_valid_socket "$socket" || init_files_die "the socket path must be absolute without % \$ or newline (ssh expands them): ${socket}"
     if [[ "$action" == socket ]]; then
         printf '%s\n' "$socket"
         return 0

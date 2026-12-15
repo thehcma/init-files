@@ -29,6 +29,8 @@ trap cleanup EXIT
 home="${work}/home"
 stubs="${work}/stubs"
 mkdir -p "${home}/.ssh" "$stubs"
+# Not left to the invoking shell's umask: the socket trust check rejects a group-writable directory.
+chmod 700 "${home}/.ssh"
 unset XDG_CONFIG_HOME
 # Same scope key as lib/phone_tunnel (macOS ComputerName). hostname -s is the Bonjour name and
 # can change during the suite, which would make this file and the tool disagree.

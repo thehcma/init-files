@@ -26,6 +26,8 @@ trap cleanup EXIT
 home="${work}/home"
 stubs="${work}/stubs"
 mkdir -p "${home}/.ssh" "$stubs"
+# Not left to the invoking shell's umask: the socket trust check rejects a group-writable directory.
+chmod 700 "${home}/.ssh"
 unset XDG_CONFIG_HOME
 # shellcheck disable=SC1091
 source "${root}/lib/ssh_master"
@@ -536,6 +538,50 @@ printf 'alpha:22\n' > "${work}/link-sock.target"
 run_tool list; out="$run_out"
 assert_contains 'list reports an untrusted registered socket instead of probing it' "$out" 'untrusted socket'
 rm -f "${work}/link-sock" "${work}/link-sock.target"
+
+# --- the selected socket path is validated, default or explicit -------------------------------------
+# shellcheck disable=SC2016  # a literal $ in HOME is the point
+run_tool_home()
+{
+    set +e
+    run_out="$(env PATH="${stubs}:${PATH}" HOME="$1" "$tool" "${@:2}" 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+}
+mkdir -p "${work}/h%x/.ssh"
+chmod 700 "${work}/h%x/.ssh"
+run_tool_home "${work}/h%x" start alpha; out="$run_out"
+assert_exit_nonzero 'a default socket under a HOME with a % in it is refused' "$last_status"
+assert_contains 'the refusal says why' "$out" 'must be absolute without'
+nl_name="$(printf 'a\nb')"
+run_tool -S "${work}/${nl_name}" start alpha; out="$run_out"
+assert_exit_nonzero 'a socket path with a newline is refused' "$last_status"
+
+# An existing file that is not a socket is the user's: refused before ssh is launched.
+printf 'mine\n' > "${work}/plain-file"
+: > "${work}/ssh.log"
+run_tool -S "${work}/plain-file" start alpha; out="$run_out"
+assert_exit_nonzero 'a --socket naming a regular file is refused' "$last_status"
+assert_contains 'the refusal says it is not a socket' "$out" 'is not a socket'
+assert_eq 'the file is untouched' "$(cat "${work}/plain-file")" 'mine'
+assert_eq 'ssh was never launched for it' "$(grep -c -- '-M ' "${work}/ssh.log" || true)" '0'
+assert_eq 'and the lock is released' "$([[ -e "${work}/plain-file.lock" ]] && echo yes || echo no)" 'no'
+
+# Another master's socket can be named <x>.target: stop on <x> (nothing running there) must not
+# unlink it as if it were a stale record.
+mkdir "${work}/tdir"
+chmod 700 "${work}/tdir"
+tsock="${work}/tdir/x"
+if command -v python3 > /dev/null 2>&1; then
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${tsock}.target"
+    run_tool -S "$tsock" stop alpha; out="$run_out"
+    assert_contains 'stop with nothing running says so' "$out" 'was not running'
+    assert_eq 'a socket named <x>.target is left alone' "$([[ -S "${tsock}.target" ]] && echo yes || echo no)" 'yes'
+    rm -f "${tsock}.target"
+fi
+: > "${tsock}.target"
+run_tool -S "$tsock" stop alpha
+assert_eq 'a regular stale record is still removed' "$([[ -e "${tsock}.target" ]] && echo yes || echo no)" 'no'
 
 # --- hosts whose names end like the files next to a socket ---------------------------------------
 run_tool start omega; run_tool start omega.target; run_tool start omega.lock
