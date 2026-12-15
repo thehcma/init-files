@@ -166,6 +166,8 @@ ssh_master_main()
         ssh_master_valid_target "$host" || init_files_die "invalid host: ${host}"
     fi
     [[ -z "$port" ]] || ssh_master_valid_port "$port" || init_files_die "invalid port: ${port}"
+    # Decimal, so the record and every comparison see one spelling (-p 022 is -p 22).
+    if [[ -n "$port" ]]; then port=$((10#$port)); fi
     [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
     ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
     [[ -z "$socket" || "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"

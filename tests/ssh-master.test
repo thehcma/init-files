@@ -209,6 +209,9 @@ assert_eq 'the second start did not open another master' "$(grep -c -- '^-M ' "$
 run_tool -p 2222 start alpha; out="$run_out"
 assert_exit_nonzero 'an explicit port that is not the configured one is refused' "$last_status"
 assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+run_tool -p 022 start alpha; out="$run_out"
+assert_exit_0 'a zero-padded spelling of the configured port is the same port' "$last_status"
+assert_contains 'and reuses the master' "$out" 'ssh master for alpha already up'
 run_tool -p 22 start alpha; out="$run_out"
 assert_exit_0 'the configured port named explicitly is accepted' "$last_status"
 assert_contains 'and reuses the master' "$out" 'ssh master for alpha already up'

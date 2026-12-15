@@ -170,7 +170,9 @@ ssh_master_same_destination()
 {
     local a_target="${1%:*}" a_port="${1##*:}" b_target="${2%:*}" b_port="${2##*:}"
     [[ "$a_target" == "$b_target" ]] || return 1
-    [[ -z "$a_port" || -z "$b_port" || "$a_port" == "$b_port" ]]
+    [[ -z "$a_port" || -z "$b_port" || "$a_port" == "$b_port" ]] && return 0
+    # 022 and 22 are the same port (ssh reads both as decimal).
+    [[ "$a_port" =~ ^[0-9]+$ && "$b_port" =~ ^[0-9]+$ ]] && (( 10#$a_port == 10#$b_port ))
 }
 
 # Refuse to reuse the master on SOCKET (opened for UP_TARGET) for a different WANT_TARGET.
