@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# ssh_master — open, inspect, use and close an SSH "control master" (a persistent, multiplexed
+# connection) to any host. Later ssh / scp / rsync / git runs to that host ride it through a
+# Unix socket (ControlPath) and skip the handshake and the authentication.
+#
+# It is the generic counterpart of phone_tunnel / ssh_phone_via_tunnel and shares their mechanism
+# (lib/ssh_master). HOST is anything ssh accepts: a name from your ssh config (its User, Port and
+# IdentityFile then apply), a DNS name, an IPv4, or USER@HOST.
+# See README.md ("SSH control masters").
+set -euo pipefail
+
+ssh_master_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly ssh_master_script_dir
+# shellcheck disable=SC1091
+. "${ssh_master_script_dir}/lib/error"
+# shellcheck disable=SC1091
+. "${ssh_master_script_dir}/lib/ssh_master"
+
+readonly ssh_master_default_persist=4h
+
+ssh_master_usage()
+{
+    cat <<'EOF'
+Usage: ssh_master [options] ACTION [HOST] [-- COMMAND [ARGS...]]
+
+Keep one authenticated SSH connection to HOST open in the background, so later `ssh`, `scp`,
+`rsync` or `git` runs to it reuse that connection without authenticating again. (OpenSSH calls
+this a ControlMaster; the socket it listens on is the ControlPath.)
+
+  start HOST    open the master (prompts on the terminal for a password / passphrase / 2FA unless
+                --batch); a second start for the same HOST just says it is already up
+  stop HOST     close it                       stop --all   close every master of this machine
+  status HOST   up or down (exit 0 / 1)        list         every master this tool opened here
+  run HOST [--] [COMMAND...]
+                run COMMAND (an interactive shell with none) over the master; exits 3 and says
+                so when it is down — never opens a direct connection instead
+  socket HOST   print the socket path, for tools that take one:
+                  scp -o ControlPath=$(ssh_master socket HOST) -o ControlMaster=no ...
+
+HOST is a name from your ssh config, a DNS name, an IPv4, or USER@HOST.
+
+Options:
+  -S, --socket PATH   control socket (default: ~/.ssh/cm-<this machine>@<HOST>.sock, a checksum of
+                      it when that would be too long for a Unix socket)
+  -p, --port PORT     ssh port (default: what your ssh config says)
+  -i, --identity KEY  private key to authenticate with (absolute path, mode 0600)
+      --like HOST     use the key your ssh config gives HOST
+      --batch         key only, never prompt: the key must be usable without a prompt (loaded in
+                      ssh-agent; with -i / --like that is checked first and the ssh-add command given)
+  -t, --persist TIME  how long the master outlives its last client (default: 4h; e.g. 90m, 8h, 2d)
+      --tty           with run: force a pseudo-terminal
+  -n, --print         with start: print the ssh command instead of running it
+      --all           with stop: every master of this machine
+  -h, --help          this help
+
+The socket is mode 0600 under your account, so only you can use it. Close it when done.
+EOF
+}
+
+# Default socket for TARGET on this machine: ~/.ssh/cm-<scope key>@<TARGET>.sock, with "@" as "+". The
+# The fixed ".sock" suffix keeps a host named alpha.target or alpha.lock from landing on another
+# destination's <socket>.target record or <socket>.lock (records and locks end in .target / .lock, sockets
+# always in .sock, and the three differ in more than case). The "@" separates the two unambiguously (a scope key never contains one, while "-" would let machine
+# "mac" + host "mini-server" and machine "mac-mini" + host "server" share a path). A
+# name that would push the path past what a Unix socket allows is replaced by a checksum of it
+# (the .target record next to the socket still says which destination it is).
+ssh_master_default_socket_for()
+{
+    local name path
+    # Lower-cased: macOS filesystems ignore case, so alpha.TARGET and alpha.target would be one file
+    # there and two on Linux. Folding makes it one everywhere; the recorded destination then refuses
+    # the other spelling instead of one clobbering the other.
+    name="$(printf '%s' "${1//@/+}" | tr '[:upper:]' '[:lower:]')"
+    path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}.sock"
+    if ! ssh_master_socket_path_ok "$path"; then
+        name="$(printf '%s' "$1" | cksum | awk '{ print $1 }')"
+        path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}.sock"
+    fi
+    printf '%s\n' "$path"
+}
+
+# Sockets this tool started on this machine, wherever they live (a --socket outside ~/.ssh counts).
+# One path per line in a per-host file: a name glob on ~/.ssh would also match another machine's
+# sockets on a shared home (host "mac" vs "mac-mini"), and would miss --socket paths.
+ssh_master_registry_file()
+{
+    printf '%s/init-files/ssh-master.%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}" "$ssh_master_host_key"
+}
+
+ssh_master_registry_add()
+{
+    local file
+    file="$(ssh_master_registry_file)"
+    mkdir -p "${file%/*}"
+    # Already there: leave the file alone (a racing duplicate is harmless, readers deduplicate).
+    if [[ -r "$file" ]] && grep -qxF -- "$1" "$file"; then return 0; fi
+    printf '%s\n' "$1" >> "$file"
+}
+
+# Registered sockets that still have a record, each once. The file is append-only and never
+# rewritten, so a concurrent start cannot lose its entry; entries whose record is gone (stopped)
+# are skipped here instead of pruned.
+ssh_master_known_sockets()
+{
+    local file sock seen=$'\n'
+    file="$(ssh_master_registry_file)"
+    [[ -r "$file" ]] || return 0
+    while IFS= read -r sock; do
+        if [[ -n "$sock" && "$seen" != *$'\n'"${sock}"$'\n'* ]]; then
+            seen+="${sock}"$'\n'
+            if [[ -e "${sock}.target" ]]; then printf '%s\n' "$sock"; fi
+        fi
+    done < "$file"
+    return 0
+}
+
+# "TARGET" and "PORT" from a recorded "TARGET:PORT" (port may be empty).
+ssh_master_split_record()
+{
+    ssh_master_rec_target="${1%:*}"
+    ssh_master_rec_port="${1##*:}"
+}
+
+ssh_master_main()
+{
+    local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
+    local batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
+    local -a command=()
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h | --help) ssh_master_usage; return 0 ;;
+            -S | --socket) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; socket="$2"; shift 2 ;;
+            -p | --port) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; port="$2"; shift 2 ;;
+            -i | --identity) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; identity="$2"; shift 2 ;;
+            --like) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; like="$2"; shift 2 ;;
+            -t | --persist) [[ $# -ge 2 ]] || init_files_die "$1 needs a value"; persist="$2"; shift 2 ;;
+            --batch) batch=1; shift ;;
+            --tty) tty=1; shift ;;
+            -n | --print) print_only=1; shift ;;
+            --all) all=1; shift ;;
+            --) shift; break ;;
+            -*) init_files_die "unknown option: $1 (see --help)" ;;
+            *)
+                if [[ -z "$action" ]]; then
+                    action="$1"
+                    shift
+                elif [[ -z "$host" ]]; then
+                    host="$1"
+                    shift
+                    # Everything after HOST is the remote command: it may look like options.
+                    if [[ "$action" == run ]]; then
+                        if [[ "${1:-}" == -- ]]; then shift; fi
+                        break
+                    fi
+                else
+                    init_files_die "unexpected argument: $1 (see --help)"
+                fi
+                ;;
+        esac
+    done
+    if (( $# > 0 )); then command=("$@"); fi
+    if (( ${#command[@]} > 0 )) && [[ "$action" != run ]]; then
+        init_files_die "unexpected argument: ${command[0]} (see --help)"
+    fi
+
+    [[ -n "$action" ]] || { ssh_master_usage >&2; return 2; }
+    case "$action" in
+        start | stop | status | list | run | socket) ;;
+        *) init_files_die "unknown action: ${action} (start, stop, status, list, run, socket; see --help)" ;;
+    esac
+
+    if [[ -n "$host" ]]; then
+        ssh_master_valid_target "$host" || init_files_die "invalid host: ${host}"
+    fi
+    [[ -z "$port" ]] || ssh_master_valid_port "$port" || init_files_die "invalid port: ${port}"
+    # Decimal, so the record and every comparison see one spelling (-p 022 is -p 22).
+    if [[ -n "$port" ]]; then port=$((10#$port)); fi
+    [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
+    ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
+    [[ -z "$socket" ]] || ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % or $ (ssh expands them): ${socket}"
+    # Case-folded: on a case-insensitive filesystem x.TARGET is the record file of x.
+    case "$(printf '%s' "$socket" | tr '[:upper:]' '[:lower:]')" in
+        *.target | *.lock) init_files_die "--socket may not end in .target or .lock (those suffixes are the record and the lock next to a socket)" ;;
+    esac
+    command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
+
+    trap ssh_master_cleanup EXIT
+
+    case "$action" in
+        list)
+            [[ -z "$host" ]] || init_files_die "list takes no HOST"
+            while IFS= read -r sock; do
+                [[ -n "$sock" ]] || continue
+                if ! ssh_master_socket_trusted "$sock"; then
+                    printf 'bad   %s  %s\n' "untrusted socket" "$sock"
+                    continue
+                fi
+                rec="$(ssh_master_target_get "$sock")"
+                if ! ssh_master_record_ok "$rec"; then
+                    printf 'bad   %s  %s\n' "$rec" "$sock"
+                    continue
+                fi
+                ssh_master_split_record "$rec"
+                if ssh_master_up "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
+                    printf 'up    %s  %s\n' "$rec" "$sock"
+                else
+                    printf 'down  %s  %s\n' "$rec" "$sock"
+                fi
+            done < <(ssh_master_known_sockets)
+            return 0
+            ;;
+        stop)
+            if (( all == 1 )); then
+                [[ -z "$host" ]] || init_files_die "stop takes HOST or --all, not both"
+                while IFS= read -r sock; do
+                    [[ -n "$sock" ]] || continue
+                    if ! ssh_master_socket_trusted "$sock"; then
+                        init_files_warn "skipping ${sock}: it is a symlink or its directory is not yours alone"
+                        continue
+                    fi
+                    rec="$(ssh_master_target_get "$sock")"
+                    if ! ssh_master_record_ok "$rec"; then
+                        init_files_warn "skipping ${sock}: its record is not valid (${rec})"
+                        continue
+                    fi
+                    ssh_master_split_record "$rec"
+                    stop_rc=0
+                    ssh_master_stop "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port" || stop_rc=$?
+                    case "$stop_rc" in
+                        0)
+                            printf 'closed %s (%s)\n' "$ssh_master_rec_target" "$sock"
+                            ran=$((ran + 1))
+                            ;;
+                        2)
+                            init_files_warn "could not close ${ssh_master_rec_target} (${sock}): it refused the exit request"
+                            failed=1
+                            ;;
+                        # 1: not running, and the leftover record was cleared by ssh_master_stop.
+                    esac
+                done < <(ssh_master_known_sockets)
+                (( ran > 0 || failed == 1 )) || printf 'no ssh master was running\n'
+                return "$failed"
+            fi
+            ;;
+    esac
+
+    [[ -n "$host" ]] || init_files_die "${action} needs a HOST (see --help)"
+    if [[ -z "$socket" ]]; then
+        socket="$(ssh_master_default_socket_for "$host")"
+    fi
+    # The selected path, default or explicit: a HOME with a % or $ (or a newline) in it would be
+    # expanded or split by ssh / the registry just like an explicit --socket.
+    ssh_master_valid_socket "$socket" || init_files_die "the socket path must be absolute without % \$ or newline (ssh expands them): ${socket}"
+    if [[ "$action" == socket ]]; then
+        printf '%s\n' "$socket"
+        return 0
+    fi
+    if ! ssh_master_socket_path_ok "$socket"; then
+        init_files_die "socket path is too long for a Unix socket (over 86 bytes): ${socket} — pass a shorter --socket"
+    fi
+
+    # A mux client ignores the destination it is given and rides whatever master owns the socket, so
+    # the recorded destination is the only guard against acting on the wrong host. A socket that
+    # serves another host (or another explicit port) is refused; otherwise the master is addressed
+    # the way it was opened, so a later stop / run / status needs no --port again.
+    up_target="$(ssh_master_target_get "$socket")"
+    if [[ -n "$up_target" ]] && ! ssh_master_record_ok "$up_target"; then
+        init_files_die "the record ${socket}.target is not valid (remove it): ${up_target}"
+    fi
+    # The command a refusal offers for closing whatever is on this socket: it names the socket, which
+    # the default for the recorded host would not be on a --socket.
+    stop_hint=""
+    if [[ -n "$up_target" ]]; then
+        printf -v stop_hint 'ssh_master -S %q stop %s' "$socket" "${up_target%:*}"
+    fi
+    if [[ -n "$up_target" && "$action" != start ]]; then
+        ssh_master_split_record "$up_target"
+        # A record whose master is gone is stale and says nothing about the socket: only a live
+        # master is checked (status then reports down, stop clears the record, run exits 3).
+        if ssh_master_up "$socket" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
+            ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}" "$stop_hint"
+            if [[ -z "$port" ]]; then port="$ssh_master_rec_port"; fi
+        fi
+    fi
+
+    case "$action" in
+        status)
+            if ssh_master_up "$socket" "$host" "$port"; then
+                printf 'ssh master up for %s (socket %s)\n' "$host" "$socket"
+                return 0
+            fi
+            printf 'ssh master down for %s\n' "$host"
+            return 1
+            ;;
+        stop)
+            stop_rc=0
+            ssh_master_stop "$socket" "$host" "$port" || stop_rc=$?
+            case "$stop_rc" in
+                0) printf 'ssh master for %s closed\n' "$host" ;;
+                2) init_files_die "ssh master for ${host} is still up: it refused the exit request (socket ${socket})" ;;
+                *) printf 'ssh master for %s was not running\n' "$host" ;;
+            esac
+            return 0
+            ;;
+        run)
+            # The hint for a down master carries the socket and port this run used, so it starts the
+            # master this command looks for.
+            printf -v start_hint 'ssh_master -S %q%s start %s' "$socket" "${port:+ -p ${port}}" "$host"
+            ssh_master_attach "$start_hint" "$socket" "$host" "$port" "$tty" "${command[@]+"${command[@]}"}"
+            return $?
+            ;;
+    esac
+
+    # start
+    if [[ -n "$identity" || -n "$like" ]]; then
+        identity="$(ssh_master_resolve_identity "$identity" "$like" "")" || exit 1
+    fi
+    if [[ -n "$identity" ]]; then
+        # With --batch the key must already be in ssh-agent; otherwise ssh asks for its passphrase.
+        ssh_master_check_identity "$identity" "$print_only" "$batch"
+    fi
+    # The port a master opened now will really use, recorded as such: the one given, else the live
+    # master's recorded one (a plain start after `start -p 2222` reuses it; it is also passed to ssh
+    # so the record cannot differ from the connection if that master expires before the lock), else
+    # the one ssh's configuration names.
+    rec_port="$port"
+    port_for_cmd="$port"
+    if [[ -z "$rec_port" && -n "$up_target" ]]; then
+        ssh_master_split_record "$up_target"
+        if [[ "$ssh_master_rec_target" == "$host" ]] && ssh_master_up "$socket" "$host" "$ssh_master_rec_port"; then
+            rec_port="$ssh_master_rec_port"
+            port_for_cmd="$rec_port"
+        fi
+    fi
+    if [[ -z "$rec_port" ]]; then rec_port="$(ssh_master_effective_port "$host" "")"; fi
+    ssh_master_build_cmd "$socket" "$persist" "$port_for_cmd" "$host" "$identity" "$batch"
+    if (( print_only == 1 )); then
+        # shellcheck disable=SC2154  # assigned by ssh_master_build_cmd in lib/ssh_master
+        printf '%q ' "${ssh_master_cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" "$stop_hint" || start_rc=$?
+    ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
+    if (( start_rc == 10 )); then
+        printf 'ssh master for %s already up (socket %s)\n' "$host" "$socket"
+        return 0
+    fi
+    # The hints must address this master: a --socket other than the default is named in both.
+    sock_opt=""
+    if [[ "$socket" != "$(ssh_master_default_socket_for "$host")" ]]; then
+        printf -v sock_opt -- '-S %q ' "$socket"
+    fi
+    printf 'ssh master up (%s) for %s.\n  Use it:   ssh_master %srun %s [COMMAND...]\n            ssh -S %q %s [COMMAND...]\n  Close it: ssh_master %sstop %s\n' \
+        "$persist" "$host" "$sock_opt" "$host" "$socket" "$host" "$sock_opt" "$host"
+}
+
+ssh_master_main "$@"

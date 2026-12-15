@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# Shared SSH "control master" mechanism: open one persistent, multiplexed ssh connection to a
+# target and let later commands ride it without authenticating again. Used by ssh_master (any
+# host), phone_tunnel (a Termux phone) and ssh_phone_via_tunnel (rides the phone's master).
+# shellcheck shell=bash
+# Sourced only — do not execute. Bash 3.2-portable. Callers also source lib/error (the helpers
+# that stop the run call init_files_die). A caller that starts a master installs a trap that runs
+# ssh_master_cleanup, so a die while the start lock is held cannot leave the lock behind.
+#
+# What lives here: the per-host scope key, input validators, the control-socket probe / stop, the
+# per-socket target record, the ssh command line for a master, the locked start, the fail-closed
+# attach, and the identity (key) checks. What does not: discovery, host-key pinning and remembered
+# state, which are phone_tunnel's own.
+
+# SYNC: bashrc, provision_init_files, and bootstrap_host (_init_files_raw_host_label and
+# _init_files_sanitize_host). The scripts here cannot source bashrc. The scope key is macOS
+# ComputerName, not `hostname -s`: Bonjour can rename this machine (saratoga vs saratoga-3)
+# while a LAN scan is running, and state written under one name is then invisible.
+_init_files_raw_host_label()
+{
+    local scutil_bin name
+    if [[ "${OSTYPE:-}" == darwin* ]]; then
+        scutil_bin="$(command -v scutil 2>/dev/null || true)"
+        [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
+        if [[ -x "$scutil_bin" ]]; then
+            name="$("$scutil_bin" --get ComputerName 2>/dev/null || true)"
+            if [[ -n "$name" ]]; then
+                printf '%s\n' "$name"
+                return 0
+            fi
+        fi
+    fi
+    if [[ "${OSTYPE:-}" == linux-android* ]]; then
+        # Termux: every device's hostname is "localhost", so key per-host state on the model.
+        name="$(getprop ro.product.model 2>/dev/null || true)"
+        if [[ -n "$name" ]]; then
+            printf 'termux-%s\n' "$name"
+            return 0
+        fi
+    fi
+    hostname -s 2>/dev/null || hostname 2>/dev/null || echo host
+}
+
+_init_files_sanitize_host()
+{
+    local host="${1:-}"
+    host="${host%%.*}"
+    host="${host//[^A-Za-z0-9._-]/_}"
+    [[ -n "$host" ]] || host="unknown-host"
+    printf '%s\n' "$host"
+}
+
+# Homes may be NFS-shared, but a control socket only works on the machine that made it: scope
+# sockets and remembered state per host (same reason tools.<hostname> is).
+# shellcheck disable=SC2034  # read by the scripts that source this file
+ssh_master_host_key="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
+# What attach calls the master in its messages ("the <noun> is down"); empty = a generic phrase.
+ssh_master_noun=""
+# Where the start lock lives while a start is in flight (see ssh_master_cleanup).
+ssh_master_lock=""
+# The ssh command line ssh_master_build_cmd assembles (an array, so nothing is re-split).
+ssh_master_cmd=()
+
+# Foot-gun checks (see .cursor/rules/interactive-input.mdc): these values end up on an ssh
+# command line. Hosts and users may not start with "-", so they cannot be read as ssh options.
+ssh_master_valid_host()
+{
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+ssh_master_valid_user()
+{
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]
+}
+
+# What ssh accepts as a destination: HOST (a name from ssh config, a DNS name, an IPv4) or
+# USER@HOST.
+ssh_master_valid_target()
+{
+    local user host
+    if [[ "$1" == *@* ]]; then
+        user="${1%%@*}"
+        host="${1#*@}"
+        ssh_master_valid_user "$user" && ssh_master_valid_host "$host"
+    else
+        ssh_master_valid_host "$1"
+    fi
+}
+
+ssh_master_valid_port()
+{
+    local digits
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    # Drop leading zeros: bash would read 08022 as octal, ssh reads it as decimal.
+    digits="${1#"${1%%[!0]*}"}"
+    [[ -n "$digits" && ${#digits} -le 5 ]] && (( 10#$digits >= 1 && 10#$digits <= 65535 ))
+}
+
+ssh_master_valid_persist()
+{
+    [[ "$1" =~ ^[0-9]+[smhdw]?$ ]]
+}
+
+# ssh makes the listening socket as "<path>.<16 random chars>" and renames it, and a Unix socket
+# path tops out at 104 bytes on macOS (108 on Linux). Longer fails inside ssh with a bare
+# "too long for Unix domain socket". The limit is in bytes: ${#1} counts characters in a UTF-8
+# locale, so a path with multibyte characters would pass and still be too long.
+ssh_master_socket_path_ok()
+{
+    local bytes
+    bytes="$(printf '%s' "$1" | LC_ALL=C wc -c)"
+    (( bytes <= 86 ))
+}
+
+# "<uid> <octal mode>" of what PATH points at (-L: a symlinked directory such as a ~/.ssh kept on
+# another volume is judged by its target, not by the link's own 0777). GNU stat first, then BSD/macOS.
+ssh_master_stat_owner_mode()
+{
+    stat -L -c '%u %a' -- "$1" 2> /dev/null || stat -L -f '%u %Lp' "$1" 2> /dev/null
+}
+
+# A socket is only trusted in a directory this user owns and nobody else can write to, and when the
+# socket path itself is not a symlink: ssh connects to whatever stands at the path, and a client
+# running as the owner is not stopped by the socket's 0600 mode, so a planted symlink (or a
+# planted socket) in a shared directory would make this library act on another master. A directory
+# that does not exist yet passes (start creates it 0700).
+ssh_master_socket_trusted()
+{
+    local socket="$1" dir="${1%/*}" om owner mode
+    [[ -n "$dir" ]] || dir=/
+    if [[ -L "$socket" ]]; then return 1; fi
+    [[ -d "$dir" ]] || return 0
+    om="$(ssh_master_stat_owner_mode "$dir")" || return 1
+    owner="${om%% *}"
+    mode="${om##* }"
+    [[ "$owner" == "$(id -u)" ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+
+# Stops the run when the socket is not trusted (see ssh_master_socket_trusted).
+ssh_master_require_trusted_socket()
+{
+    ssh_master_socket_trusted "$1" \
+        || init_files_die 2 "refusing ${1}: it is a symlink, or its directory is not owned by you or can be written by others (use a --socket in a directory only you can write, such as ~/.ssh)"
+}
+
+# True when the master behind SOCKET is alive. TARGET only labels the check (the socket decides);
+# PORT is passed along only when given.
+ssh_master_up()
+{
+    local socket="$1" target="${2:-master}" port="${3:-}"
+    local -a args=(-S "$socket" -O check)
+    ssh_master_require_trusted_socket "$socket"
+    if [[ -n "$port" ]]; then args+=(-p "$port"); fi
+    # shellcheck disable=SC2029  # -O check runs no remote command; $target is only the destination
+    ssh "${args[@]}" -- "$target" > /dev/null 2>&1
+}
+
+# Close the master behind SOCKET. 0 when one was running (and is now closed), 1 when none was, 2 when
+# it is running and refused to close (for example a ControlMaster=ask master whose confirmation was
+# declined); its record is then kept, since the master is still there.
+ssh_master_stop()
+{
+    local socket="$1" target="${2:-master}" port="${3:-}"
+    local -a args=(-S "$socket" -O exit)
+    if [[ -n "$port" ]]; then args+=(-p "$port"); fi
+    if ! ssh_master_up "$socket" "$target" "$port"; then
+        # Nothing is running, so a record left next to the socket is stale. Only a regular file is
+        # a record: a path named <x>.target can also be another master's live socket.
+        if [[ -f "${socket}.target" ]]; then rm -f "${socket}.target"; fi
+        return 1
+    fi
+    # shellcheck disable=SC2029  # -O exit runs no remote command; $target is only the destination
+    if ! ssh "${args[@]}" -- "$target" > /dev/null 2>&1 && ssh_master_up "$socket" "$target" "$port"; then
+        return 2
+    fi
+    rm -f "${socket}.target"
+    return 0
+}
+
+# A socket path is handed to ssh with -S, and ssh expands %-tokens (%h, %r, ...) and ${VAR}
+# environment references in it, so such a path is several sockets to ssh and one record, lock and
+# registry entry to this library. Neither is accepted.
+ssh_master_valid_socket()
+{
+    # A newline would split the path into two lines of the one-path-per-line registry.
+    [[ "$1" == /* && "$1" != *%* && "$1" != *'$'* && "$1" != *$'\n'* ]]
+}
+
+# A master serves exactly one destination. Record it next to the socket (per-machine state cannot
+# say which destination a given socket reaches). Format: "<target>:<port>", port empty = ssh's own.
+ssh_master_target_get()
+{
+    local line=""
+    if [[ -f "${1}.target" && -r "${1}.target" ]]; then IFS= read -r line < "${1}.target" || true; fi
+    printf '%s\n' "$line"
+}
+
+# Written to a fresh file and renamed over the record: a plain `>` would follow a symlink someone
+# planted at <socket>.target (a --socket in a shared directory) and overwrite what it points at.
+ssh_master_target_save()
+{
+    local tmp
+    # mv would move the new file *into* a directory standing at the record's path.
+    if [[ -d "${1}.target" ]]; then return 1; fi
+    tmp="$(mktemp "${1}.target.XXXXXX")" || return 1
+    if printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "${1}.target"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+# A record is data from a file: before its target and port reach an ssh command line they must be
+# what this library would have written ("<target>:<port>", port may be empty).
+ssh_master_record_ok()
+{
+    local port="${1##*:}"
+    [[ "$1" == *:* ]] || return 1
+    ssh_master_valid_target "${1%:*}" || return 1
+    [[ -z "$port" ]] || ssh_master_valid_port "$port"
+}
+
+# The port ssh will connect to for TARGET: PORT when given, else what ssh's configuration says
+# (`ssh -G` reads the config and connects to nothing). Empty when that cannot be read.
+ssh_master_effective_port()
+{
+    local target="$1" port="${2:-}"
+    if [[ -n "$port" ]]; then
+        printf '%s\n' "$port"
+        return 0
+    fi
+    ssh -G "$target" 2> /dev/null | awk '$1 == "port" { print $2; exit }' || true
+}
+
+# True when two "<target>:<port>" records name the same destination: the same target, and the
+# same port. A port that is empty on either side (a caller that has not named one, or an `ssh -G`
+# that could not be read) matches any.
+ssh_master_same_destination()
+{
+    local a_target="${1%:*}" a_port="${1##*:}" b_target="${2%:*}" b_port="${2##*:}"
+    [[ "$a_target" == "$b_target" ]] || return 1
+    [[ -z "$a_port" || -z "$b_port" || "$a_port" == "$b_port" ]] && return 0
+    # 022 and 22 are the same port (ssh reads both as decimal).
+    [[ "$a_port" =~ ^[0-9]+$ && "$b_port" =~ ^[0-9]+$ ]] && (( 10#$a_port == 10#$b_port ))
+}
+
+# Refuse to reuse the master on SOCKET (opened for UP_TARGET) for a different WANT_TARGET.
+# Args: label socket up_target want_target (both "<target>:<port>") [stop_cmd], where stop_cmd is
+# the exact command that closes the one that is up (default: `<label> stop`).
+ssh_master_reuse_ok()
+{
+    ssh_master_same_destination "$3" "$4" && return 0
+    init_files_die 2 "a tunnel to ${3} is already up on ${2}, not the requested ${4}; run \`${5:-${1} stop}\` first or pass another --socket"
+}
+
+# Build the ssh command that opens a master into ssh_master_cmd.
+#   args: socket persist port target identity batch [extra ssh args...]
+# port and identity may be empty (ssh then uses its config / the agent's keys). batch=1 makes it
+# key-only and never prompting (BatchMode), so it also works for an agent with no terminal; 0 lets
+# ssh prompt on the terminal. The extra args (for example -o StrictHostKeyChecking=accept-new)
+# go before the auth options.
+ssh_master_build_cmd()
+{
+    local socket="$1" persist="$2" port="$3" target="$4" identity="$5" batch="$6"
+    shift 6
+    ssh_master_cmd=(ssh -M -S "$socket" -o "ControlPersist=${persist}")
+    if (( $# > 0 )); then ssh_master_cmd+=("$@"); fi
+    if [[ "$batch" == 1 ]]; then
+        ssh_master_cmd+=(-o BatchMode=yes -o PreferredAuthentications=publickey
+            -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+    fi
+    if [[ -n "$identity" ]]; then
+        ssh_master_cmd+=(-o IdentitiesOnly=yes -i "$identity")
+    fi
+    ssh_master_cmd+=(-fN)
+    if [[ -n "$port" ]]; then ssh_master_cmd+=(-p "$port"); fi
+    ssh_master_cmd+=("$target")
+}
+
+# Release the start lock; for the caller's EXIT trap (a die while locked skips the explicit unlock).
+ssh_master_cleanup()
+{
+    if [[ -n "$ssh_master_lock" ]]; then rmdir "$ssh_master_lock" 2> /dev/null || true; fi
+    ssh_master_lock=""
+    return 0
+}
+
+# Start the master in ssh_master_cmd (see ssh_master_build_cmd) for TARGET on SOCKET, under a
+# per-socket lock so a concurrent start cannot have its live master socket unlinked (mkdir is the
+# portable atomic lock). Args: label socket target port [stop_cmd] (the command a refusal tells the
+# user to run to close the master that is in the way). Returns 0 once a master is up and
+# recorded, 10 when one for the same TARGET:PORT already was (nothing started). Any other problem
+# stops the run through init_files_die.
+ssh_master_start_locked()
+{
+    local label="$1" socket="$2" target="$3" port="$4" stop_cmd="${5:-}" up_target dir rc=0
+    dir="${socket%/*}"
+    if [[ -n "$dir" && ! -d "$dir" ]]; then
+        (umask 077 && mkdir -p "$dir") || init_files_die "cannot create ${dir}"
+    fi
+    if ! mkdir "${socket}.lock" 2> /dev/null; then
+        init_files_die 2 "another ${label} is starting on ${socket} (remove ${socket}.lock if none is)"
+    fi
+    ssh_master_lock="${socket}.lock"
+    if ssh_master_up "$socket" "$target" "$port"; then
+        up_target="$(ssh_master_target_get "$socket")"
+        if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "$label" "$socket" "$up_target" "${target}:${port}" "$stop_cmd"; fi
+        rc=10
+    else
+        # Only a socket whose master is confirmed dead (under the lock) is a leftover to remove. Any
+        # other existing file is the user's: ssh would still authenticate and background itself
+        # (-fN) without being able to publish the socket, leaving a connection nothing can reach.
+        if [[ -S "$socket" ]]; then
+            rm -f "$socket"
+        elif [[ -e "$socket" || -L "$socket" ]]; then
+            init_files_die 2 "${socket} exists and is not a socket; refusing to start a master on it (move it, or pass another --socket)"
+        fi
+        "${ssh_master_cmd[@]}" || init_files_die "ssh to ${target} failed"
+        ssh_master_up "$socket" "$target" "$port" \
+            || init_files_die "master connection did not come up (socket ${socket})"
+        # Under `cmd || ...` errexit is off in here, so check the write: a live master with no
+        # record would later be addressed as whatever the caller names.
+        if ! ssh_master_target_save "$socket" "${target}:${port}" 2> /dev/null; then
+            ssh_master_stop "$socket" "$target" "$port" || true
+            init_files_die "cannot record the destination in ${socket}.target; closed the master again"
+        fi
+    fi
+    ssh_master_cleanup
+    return "$rc"
+}
+
+# Run a command (or an interactive shell, when none) over an existing master, and never anything
+# else. Args: label socket target port force_tty [command...]. The label names the tool that
+# opens the master (for the hint). Exit 3 means the master is down.
+ssh_master_attach()
+{
+    local label="$1" socket="$2" target="$3" port="$4" force_tty="$5" rc=0 noun up_target stop_cmd
+    shift 5
+    noun="${ssh_master_noun:-master connection to ${target}}"
+    if ! ssh_master_up "$socket" "$target" "$port"; then
+        init_files_die 3 "the ${noun} is down (socket ${socket}) — start it with: ${label}"
+    fi
+    # A mux client ignores the destination it is given, so a socket whose record names another
+    # destination (something else was started on it) must not run this command. No record
+    # (a master someone else opened) is not checked.
+    up_target="$(ssh_master_target_get "$socket")"
+    if [[ -n "$up_target" ]]; then
+        # The hint names the socket and the recorded destination, so it closes exactly this master
+        # whichever tool is refusing (a remembered socket may be unrelated to a --socket given).
+        printf -v stop_cmd 'ssh_master -S %q stop %s' "$socket" "${up_target%:*}"
+        ssh_master_reuse_ok "${label%% *}" "$socket" "$up_target" "${target}:${port}" "$stop_cmd"
+    fi
+    # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
+    # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
+    # master vanished between the check and here, the transport fails at once (no TCP connect, no
+    # hang) instead of silently opening a direct connection. `--` keeps COMMAND from being
+    # reparsed as ssh options.
+    local -a cmd=(ssh -S "$socket" -o ControlMaster=no -o BatchMode=yes
+        -o PreferredAuthentications=none -o PasswordAuthentication=no
+        -o ProxyCommand=false)
+    if [[ -n "$port" ]]; then cmd+=(-p "$port"); fi
+    if [[ "$force_tty" == 1 ]]; then cmd+=(-t); fi
+    "${cmd[@]}" -- "$target" "$@" || rc=$?
+    # 255 is ssh's own failure. If the master is gone now, it was lost between the check and the
+    # attach: report that (3), not the command's own status.
+    if (( rc == 255 )) && ! ssh_master_up "$socket" "$target" "$port"; then
+        init_files_die 3 "the ${noun} went down (socket ${socket}) — start it with: ${label}"
+    fi
+    return "$rc"
+}
+
+# Which private key to use: IDENTITY, else the key ssh config gives LIKE, else REMEMBERED; empty
+# means "let ssh offer the agent's keys". Args: identity like remembered.
+ssh_master_resolve_identity()
+{
+    local identity="$1" like="$2" remembered="$3" ssh_bin
+    if [[ -z "$identity" && -n "$like" ]]; then
+        ssh_master_need_interactive_input
+        ssh_bin="$(command -v ssh)"
+        identity="$(init_files_ssh_key_for_host "$ssh_bin" "$like" || true)"
+        [[ -n "$identity" ]] || init_files_die "ssh config for '${like}' names no existing IdentityFile"
+    fi
+    [[ -n "$identity" ]] || identity="$remembered"
+    printf '%s\n' "$identity"
+}
+
+# The key must be a usable file; with check_agent=1 it must also already be loaded in ssh-agent,
+# so a BatchMode start fails early with the exact fix rather than a bare auth failure.
+# Args: key print_only check_agent.
+ssh_master_check_identity()
+{
+    local key="$1" print_only="$2" check_agent="$3" fp
+    ssh_master_need_interactive_input
+    init_files_ssh_key_usable "$key" \
+        || init_files_die "identity not usable (missing, not absolute, or readable by group/other): ${key}"
+    if [[ "$print_only" == 1 || "$check_agent" != 1 ]]; then
+        return 0
+    fi
+    command -v ssh-add > /dev/null 2>&1 || init_files_die "ssh-add not found on PATH"
+    fp="$(ssh-keygen -lf "${key}.pub" 2> /dev/null | awk '{ print $2; exit }' || true)"
+    if [[ -z "$fp" ]]; then
+        init_files_warn "no ${key}.pub, so the agent cannot be checked in advance"
+        return 0
+    fi
+    # Here-string: grep -q in a pipe races under pipefail (SC2337).
+    if ! grep -qF "$fp" <<< "$(ssh-add -l 2> /dev/null || true)"; then
+        init_files_die 2 "that key is not loaded in ssh-agent. Load it (it asks for its passphrase), then retry: ssh-add ${key}"
+    fi
+}
+
+# lib/interactive_input has the key helpers; load it on first need so callers that only attach
+# (ssh_phone_via_tunnel) do not pay for it.
+ssh_master_need_interactive_input()
+{
+    if ! declare -F init_files_ssh_key_usable > /dev/null 2>&1; then
+        # shellcheck disable=SC1091
+        source "${BASH_SOURCE[0]%/*}/interactive_input"
+    fi
+}

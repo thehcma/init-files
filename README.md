@@ -20,6 +20,7 @@ Canonical interactive **bash** init for macOS (Darwin 21.6+) and Linux (Ubuntu, 
 - [Process: refreshing from GitHub](#process-refreshing-from-github)
 - [When to re-run `provision_init_files` vs `refresh_init_files`](#when-to-re-run-provision_init_files-vs-refresh_init_files)
 - [Process: migrate an existing host](#process-migrate-an-existing-host-old-copy--symlink)
+- [SSH control masters](#ssh-control-masters-ssh_master)
 - [Termux (Android phone)](#termux-android-phone)
 - [Platform notes](#platform-notes)
 - [Private config overlay (SSH)](#private-config-overlay-ssh)
@@ -493,6 +494,25 @@ orphan cleanup. `arm64_chroot` records every chroot hostname it uses (including 
 overrides) in `~/.config/init-files/chroot-hosts`; both sides' orphan cleanup treat those names as live,
 whether they are registered, retired or never registered.
 
+## SSH control masters (`ssh_master`)
+
+A **control master** (OpenSSH `ControlMaster`; the socket it listens on is the `ControlPath`) is one persistent, authenticated connection that later `ssh`, `scp`, `rsync` or `git` runs to the same host ride, with no new handshake and no new password, passphrase or 2FA prompt. `ssh_master` opens, inspects, uses and closes them for **any** host; a bashrc wrapper of the same name calls the script in the clone.
+
+```bash
+ssh_master start myserver          # authenticates once (prompts on the terminal); stays up 4h after its last client
+ssh_master run myserver uname -a   # one command over it; no COMMAND = an interactive shell (--tty forces a tty)
+ssh -S "$(ssh_master socket myserver)" myserver   # or point any ssh-family tool at the socket
+ssh_master status myserver         # exit 0 up, 1 down
+ssh_master list                    # every master this tool started on this machine
+ssh_master stop myserver           # or: ssh_master stop --all
+```
+
+`HOST` is anything `ssh` accepts: a name from your ssh config (its `User`, `Port` and `IdentityFile` then apply), a DNS name, an IPv4, or `USER@HOST`. `-p PORT`, `-i KEY` / `--like HOST` (the key your ssh config gives that host), `-t TIME` (persist window, `90m` / `8h` / `2d`) and `-S PATH` override the defaults; `-n` prints the `ssh` command instead of running it. `--batch` makes the start key-only and non-prompting, which is what an agent with no terminal needs: the key must be usable without a prompt, that is loaded in `ssh-agent`. With `-i` or `--like` that is checked first and the exact `ssh-add` command is given if it is not; with neither, ssh picks the key itself and a missing one shows up as ssh's own BatchMode error.
+
+Sockets default to `~/.ssh/cm-<machine>@<HOST>.sock` (the `@` between the two cannot occur in a machine name, so machine `mac` with host `mini-server` and machine `mac-mini` with host `server` never share a path; an `@` in `USER@HOST` becomes `+`, the name is lower-cased so case-insensitive filesystems cannot fold two spellings together silently, and the fixed `.sock` suffix keeps a host named `alpha.target` or `alpha.lock` off another socket's record and lock; a name too long for a Unix socket path falls back to a checksum), scoped per machine because a control socket only works where it was made and homes may be NFS-shared. Next to each socket a `.target` record names the destination it serves. A mux client ignores the destination it is given and rides whatever master owns the socket, so `run`, `status` and `stop` check the record first: a socket that serves another host, or another explicit `--port`, is refused instead of acting on the wrong machine, and a `start` for a different destination on a socket that is already up is refused the same way. The port recorded at start is the one ssh will use (your ssh config's when you gave none), so a later explicit `--port` that differs is refused, and one you leave out is taken from the record. A start that cannot write its record closes the master again rather than leave one nobody can address. `list` and `stop --all` read an append-only per-machine registry (`~/.config/init-files/ssh-master.<machine>`) of the sockets this tool started, so a master on a `--socket` outside `~/.ssh` is found, and another machine's sockets on a shared home are not touched. A socket is only used in a directory you own that nobody else can write to, and only when its path is not a symlink (a `0600` socket does not stop a planted symlink in a shared directory from redirecting a client that runs as you), so a `--socket` in a shared directory such as `/tmp` is refused before anything is probed. The socket is mode `0600`; anyone who can use it is logged in as you on that host, so `stop` it when done.
+
+`run` **fails closed**: with the master down it exits 3 and says so, and it never opens a direct connection instead (it rides the socket with `ControlMaster=no`, `ProxyCommand=false` and no authentication methods, so a vanished master cannot turn into a fresh login). The phone tools below are the same mechanism with a Termux-specific front end: `lib/ssh_master` holds what they share (validators, socket probe, the master command line, the locked start, the fail-closed attach) and `lib/phone_tunnel` only the remembered-phone state. Tests: `tests/ssh-master.test`.
+
 ## Termux (Android phone)
 
 init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a few specializations,
@@ -512,7 +532,7 @@ is what provision offers for the optional tools.
 
 ### Phone tunnel (`phone_tunnel`, `ssh_phone_via_tunnel`)
 
-The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
+Built on the same library as [`ssh_master`](#ssh-control-masters-ssh_master). The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
 opens one SSH master connection with your key (`ControlMaster` + `ControlPersist`, default 8h), and
 `ssh_phone_via_tunnel` rides it — so you, or an agent, get shells and commands with no further
 authentication. Both are scripts in the clone with bashrc wrappers of the same name.
