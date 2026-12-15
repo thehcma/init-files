@@ -40,7 +40,7 @@ this a ControlMaster; the socket it listens on is the ControlPath.)
 HOST is a name from your ssh config, a DNS name, an IPv4, or USER@HOST.
 
 Options:
-  -S, --socket PATH   control socket (default: ~/.ssh/cm-<this machine>@<HOST>, a checksum of
+  -S, --socket PATH   control socket (default: ~/.ssh/cm-<this machine>@<HOST>.sock, a checksum of
                       it when that would be too long for a Unix socket)
   -p, --port PORT     ssh port (default: what your ssh config says)
   -i, --identity KEY  private key to authenticate with (absolute path, mode 0600)
@@ -57,18 +57,24 @@ The socket is mode 0600 under your account, so only you can use it. Close it whe
 EOF
 }
 
-# Default socket for TARGET on this machine: ~/.ssh/cm-<scope key>@<TARGET>, with "@" as "+". The
-# "@" separates the two unambiguously (a scope key never contains one, while "-" would let machine
+# Default socket for TARGET on this machine: ~/.ssh/cm-<scope key>@<TARGET>.sock, with "@" as "+". The
+# The fixed ".sock" suffix keeps a host named alpha.target or alpha.lock from landing on another
+# destination's <socket>.target record or <socket>.lock (records and locks end in .target / .lock, sockets
+# always in .sock, and the three differ in more than case). The "@" separates the two unambiguously (a scope key never contains one, while "-" would let machine
 # "mac" + host "mini-server" and machine "mac-mini" + host "server" share a path). A
 # name that would push the path past what a Unix socket allows is replaced by a checksum of it
 # (the .target record next to the socket still says which destination it is).
 ssh_master_default_socket_for()
 {
-    local name="${1//@/+}" path
-    path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}"
+    local name path
+    # Lower-cased: macOS filesystems ignore case, so alpha.TARGET and alpha.target would be one file
+    # there and two on Linux. Folding makes it one everywhere; the recorded destination then refuses
+    # the other spelling instead of one clobbering the other.
+    name="$(printf '%s' "${1//@/+}" | tr '[:upper:]' '[:lower:]')"
+    path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}.sock"
     if ! ssh_master_socket_path_ok "$path"; then
         name="$(printf '%s' "$1" | cksum | awk '{ print $1 }')"
-        path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}"
+        path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}.sock"
     fi
     printf '%s\n' "$path"
 }
@@ -173,9 +179,9 @@ ssh_master_main()
     [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
     ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
     [[ -z "$socket" ]] || ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % (ssh expands it): ${socket}"
-    if [[ -n "$socket" && "$socket" == *.target ]]; then
-        init_files_die "--socket may not end in .target (that suffix is the record next to a socket)"
-    fi
+    case "$socket" in
+        *.target | *.lock) init_files_die "--socket may not end in .target or .lock (those suffixes are the record and the lock next to a socket)" ;;
+    esac
     command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
 
     trap ssh_master_cleanup EXIT

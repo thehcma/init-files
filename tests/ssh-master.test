@@ -92,7 +92,7 @@ run_tool()
     set -e
 }
 
-sock_a="${home}/.ssh/cm-${hkey}@alpha"
+sock_a="${home}/.ssh/cm-${hkey}@alpha.sock"
 
 # --- option handling ---------------------------------------------------------------------------
 run_tool --help; out="$run_out"
@@ -165,7 +165,7 @@ assert_contains 'honours --socket' "$out" "-S ${work}/s"
 
 run_tool -n start bob@alpha; out="$run_out"
 assert_contains 'USER@HOST is passed through' "$out" 'bob@alpha'
-assert_contains 'the @ becomes + in the default socket name' "$out" "-S ${home}/.ssh/cm-${hkey}@bob+alpha"
+assert_contains 'the @ becomes + in the default socket name' "$out" "-S ${home}/.ssh/cm-${hkey}@bob+alpha.sock"
 
 run_tool -n --batch start alpha; out="$run_out"
 assert_contains '--batch never prompts' "$out" 'BatchMode=yes'
@@ -270,7 +270,7 @@ assert_exit_0 'start works again after the master was lost' "$last_status"
 # --- the recorded destination guards run / status / stop -----------------------------------------
 run_tool start bob@alpha; out="$run_out"
 assert_exit_0 'start for bob@alpha succeeds' "$last_status"
-sock_bob="${home}/.ssh/cm-${hkey}@bob+alpha"
+sock_bob="${home}/.ssh/cm-${hkey}@bob+alpha.sock"
 : > "${work}/ssh.log"
 run_tool -S "$sock_bob" run carol@alpha whoami; out="$run_out"
 assert_exit_nonzero 'run on a socket that serves another user is refused' "$last_status"
@@ -291,7 +291,7 @@ printf '2200\n' > "${work}/cfgport"
 run_tool start delta; out="$run_out"
 assert_exit_0 'start for a host whose config sets a port succeeds' "$last_status"
 rm -f "${work}/cfgport"
-assert_contains 'the configured port is what is recorded' "$(cat "${home}/.ssh/cm-${hkey}@delta.target")" 'delta:2200'
+assert_contains 'the configured port is what is recorded' "$(cat "${home}/.ssh/cm-${hkey}@delta.sock.target")" 'delta:2200'
 run_tool -p 22 run delta id; out="$run_out"
 assert_exit_nonzero 'an explicit port other than the configured one is refused' "$last_status"
 run_tool run delta id; out="$run_out"
@@ -346,7 +346,7 @@ assert_eq 'and clears the stale record' "$([[ -e "${sock_bob}.target" ]] && echo
 # --- a master opened with a port is addressed with it later ------------------------------------
 run_tool -p 2222 start beta; out="$run_out"
 assert_exit_0 'start with --port succeeds' "$last_status"
-sock_b="${home}/.ssh/cm-${hkey}@beta"
+sock_b="${home}/.ssh/cm-${hkey}@beta.sock"
 assert_contains 'the port is recorded with the destination' "$(cat "${sock_b}.target")" 'beta:2222'
 : > "${work}/ssh.log"
 run_tool run beta id; out="$run_out"
@@ -391,12 +391,12 @@ assert_contains 'stop --all with nothing up says so' "$out" 'no ssh master was r
 # A registered master that died (record left behind) shows as down; stop --all drops its record, and
 # list skips the entry from then on (the registry file is append-only and keeps the line).
 registry="${home}/.config/init-files/ssh-master.${hkey}"
-printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}@ghost.target"
-printf '%s\n' "${home}/.ssh/cm-${hkey}@ghost" >> "$registry"
+printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}@ghost.sock.target"
+printf '%s\n' "${home}/.ssh/cm-${hkey}@ghost.sock" >> "$registry"
 run_tool list; out="$run_out"
 assert_contains 'list marks a dead master down' "$out" 'down  ghost:'
 run_tool stop --all
-assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}@ghost.target" ]] && echo yes || echo no)" 'no'
+assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}@ghost.sock.target" ]] && echo yes || echo no)" 'no'
 run_tool list; out="$run_out"
 assert_eq 'list no longer shows the dead master' "$out" ''
 
@@ -413,7 +413,7 @@ assert_eq 'its marker is gone' "$([[ -f "$(marker_of "$custom")" ]] && echo yes 
 # Machine "mac" + host "mini-server" and machine "mac-mini" + host "server" must not share a socket
 # on a shared home: the machine name ends at the "@", which a machine name cannot contain.
 run_tool socket mini-server; out="$run_out"
-assert_eq 'the machine name and the host are separated by @' "$out" "${home}/.ssh/cm-${hkey}@mini-server"
+assert_eq 'the machine name and the host are separated by @' "$out" "${home}/.ssh/cm-${hkey}@mini-server.sock"
 assert_eq 'so another machine whose key extends this one gets a different path' \
     "$([[ "$out" != "${home}/.ssh/cm-${hkey}-mini@server" ]] && echo different || echo same)" 'different'
 run_tool start alpha
@@ -475,7 +475,7 @@ run_tool stop kappa; out="$run_out"
 assert_exit_nonzero 'stop fails when the master refuses the exit request' "$last_status"
 assert_contains 'it says the master is still up' "$out" 'still up'
 assert_not_contains 'it does not claim it closed' "$out" 'closed'
-assert_eq 'the record is kept, the master is still there' "$([[ -e "${home}/.ssh/cm-${hkey}@kappa.target" ]] && echo yes || echo no)" 'yes'
+assert_eq 'the record is kept, the master is still there' "$([[ -e "${home}/.ssh/cm-${hkey}@kappa.sock.target" ]] && echo yes || echo no)" 'yes'
 run_tool stop --all; out="$run_out"
 assert_exit_nonzero 'stop --all fails when one refuses' "$last_status"
 assert_contains 'and names it' "$out" 'could not close kappa'
@@ -488,8 +488,28 @@ run_tool -S "${work}/cm-%h" start alpha; out="$run_out"
 assert_exit_nonzero 'a socket path with a % token is refused' "$last_status"
 assert_contains 'the refusal says why' "$out" '%'
 
+# --- hosts whose names end like the files next to a socket ---------------------------------------
+run_tool start omega; run_tool start omega.target; run_tool start omega.lock
+for h in omega omega.target omega.lock; do
+    run_tool status "$h"
+    assert_exit_0 "status for host ${h} is up" "$last_status"
+done
+run_tool list; out="$run_out"
+assert_eq 'all three are listed as distinct masters' "$(grep -c '^up    omega' <<< "$out")" '3'
+run_tool start omega; out="$run_out"
+assert_contains 'a host named omega.lock does not block start omega' "$out" 'ssh master for omega already up'
+# Another spelling of the same host name shares its socket (case is folded so a case-insensitive
+# filesystem cannot make it a silent overwrite); the recorded destination refuses it.
+run_tool start omega.TARGET; out="$run_out"
+assert_exit_nonzero 'a case variant of a running host is refused, not clobbered' "$last_status"
+run_tool status omega.target
+assert_exit_0 'and the original master is untouched' "$last_status"
+for h in omega omega.target omega.lock; do run_tool stop "$h"; done
+run_tool -S "${work}/x.lock" start alpha; out="$run_out"
+assert_exit_nonzero 'a --socket ending in .lock is refused' "$last_status"
+
 # --- records are data: validated before use, written without following a planted symlink ---------
-bad_sock="${home}/.ssh/cm-${hkey}@badrec"
+bad_sock="${home}/.ssh/cm-${hkey}@badrec.sock"
 printf -- '-oProxyCommand=x:\n' > "${bad_sock}.target"
 : > "${work}/ssh.log"
 run_tool run badrec id; out="$run_out"
