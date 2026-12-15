@@ -268,6 +268,7 @@ sock_bob="${home}/.ssh/cm-${hkey}-bob+alpha"
 run_tool -S "$sock_bob" run carol@alpha whoami; out="$run_out"
 assert_exit_nonzero 'run on a socket that serves another user is refused' "$last_status"
 assert_contains 'the refusal names the destination the socket serves' "$out" 'bob@alpha'
+assert_contains 'and the command that closes it' "$out" 'ssh_master stop bob@alpha'
 assert_eq 'nothing was run' "$(grep -c whoami "${work}/ssh.log" || true)" '0'
 run_tool -S "$sock_bob" status carol@alpha
 assert_exit_nonzero 'status for another destination is refused too' "$last_status"
@@ -289,6 +290,20 @@ assert_exit_nonzero 'an explicit port other than the configured one is refused' 
 run_tool run delta id; out="$run_out"
 assert_exit_0 'run without --port follows the record' "$last_status"
 run_tool stop delta
+
+# A record whose master is gone says nothing about the socket: down / not running / exit 3, never a
+# refusal that claims a tunnel is up.
+printf 'bob@alpha:22\n' > "${sock_bob}.target"
+rm -f "$(marker_of "$sock_bob")"
+run_tool -S "$sock_bob" status carol@alpha; out="$run_out"
+assert_eq 'status with a stale record for another destination exits 1' "$last_status" '1'
+assert_contains 'and says down' "$out" 'down'
+run_tool -S "$sock_bob" run carol@alpha id; out="$run_out"
+assert_eq 'run with a stale record exits 3' "$last_status" '3'
+run_tool -S "$sock_bob" stop carol@alpha; out="$run_out"
+assert_exit_0 'stop with a stale record succeeds' "$last_status"
+assert_contains 'and says it was not running' "$out" 'was not running'
+assert_eq 'and clears the stale record' "$([[ -e "${sock_bob}.target" ]] && echo yes || echo no)" 'no'
 
 # --- a master opened with a port is addressed with it later ------------------------------------
 run_tool -p 2222 start beta; out="$run_out"

@@ -230,10 +230,12 @@ ssh_master_main()
     # the way it was opened, so a later stop / run / status needs no --port again.
     up_target="$(ssh_master_target_get "$socket")"
     if [[ -n "$up_target" && "$action" != start ]]; then
-        ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}"
-        if [[ -z "$port" ]]; then
-            ssh_master_split_record "$up_target"
-            port="$ssh_master_rec_port"
+        ssh_master_split_record "$up_target"
+        # A record whose master is gone is stale and says nothing about the socket: only a live
+        # master is checked (status then reports down, stop clears the record, run exits 3).
+        if ssh_master_up "$socket" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
+            ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}" "$ssh_master_rec_target"
+            if [[ -z "$port" ]]; then port="$ssh_master_rec_port"; fi
         fi
     fi
 
