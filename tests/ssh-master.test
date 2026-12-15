@@ -549,6 +549,10 @@ assert_exit_nonzero 'a case variant of a running host is refused, not clobbered'
 run_tool status omega.target
 assert_exit_0 'and the original master is untouched' "$last_status"
 for h in omega omega.target omega.lock; do run_tool stop "$h"; done
+for sfx in TARGET Target LOCK Lock; do
+    run_tool -S "${work}/x.${sfx}" start alpha; out="$run_out"
+    assert_exit_nonzero "a --socket ending in .${sfx} is refused (case-insensitive filesystems)" "$last_status"
+done
 run_tool -S "${work}/x.lock" start alpha; out="$run_out"
 assert_exit_nonzero 'a --socket ending in .lock is refused' "$last_status"
 
