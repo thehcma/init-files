@@ -120,7 +120,9 @@ ssh_master_up()
     ssh "${args[@]}" -- "$target" > /dev/null 2>&1
 }
 
-# Close the master behind SOCKET. 0 when one was running (and is now closed), 1 when none was.
+# Close the master behind SOCKET. 0 when one was running (and is now closed), 1 when none was, 2 when
+# it is running and refused to close (for example a ControlMaster=ask master whose confirmation was
+# declined); its record is then kept, since the master is still there.
 ssh_master_stop()
 {
     local socket="$1" target="${2:-master}" port="${3:-}"
@@ -132,9 +134,18 @@ ssh_master_stop()
         return 1
     fi
     # shellcheck disable=SC2029  # -O exit runs no remote command; $target is only the destination
-    ssh "${args[@]}" -- "$target" > /dev/null 2>&1 || true
+    if ! ssh "${args[@]}" -- "$target" > /dev/null 2>&1 && ssh_master_up "$socket" "$target" "$port"; then
+        return 2
+    fi
     rm -f "${socket}.target"
     return 0
+}
+
+# A socket path is handed to ssh with -S, and ssh expands %-tokens in it (%h, %r, ...), so a path
+# with one is several sockets to ssh and one record, lock and registry entry to this library.
+ssh_master_valid_socket()
+{
+    [[ "$1" == /* && "$1" != *%* ]]
 }
 
 # A master serves exactly one destination. Record it next to the socket (per-machine state cannot

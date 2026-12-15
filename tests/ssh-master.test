@@ -55,7 +55,11 @@ if [[ "\$args" == *" -G "* ]]; then
     exit 0
 fi
 if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
-if [[ "\$args" == *" -O exit "* ]]; then rm -f "\$m"; exit 0; fi
+if [[ "\$args" == *" -O exit "* ]]; then
+    if [[ -f "${work}/exitfail" ]]; then exit 1; fi
+    rm -f "\$m"
+    exit 0
+fi
 if [[ "\$args" == *" -M "* ]]; then
     if [[ -f "${work}/startfail" ]]; then exit 1; fi
     : > "\$m"
@@ -463,6 +467,26 @@ cp "$key" "${keys}/loose"
 chmod 644 "${keys}/loose"
 run_tool -n -i "${keys}/loose" start alpha; out="$run_out"
 assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
+
+# --- a master that refuses to close is not reported closed ------------------------------------------
+run_tool start kappa
+: > "${work}/exitfail"
+run_tool stop kappa; out="$run_out"
+assert_exit_nonzero 'stop fails when the master refuses the exit request' "$last_status"
+assert_contains 'it says the master is still up' "$out" 'still up'
+assert_not_contains 'it does not claim it closed' "$out" 'closed'
+assert_eq 'the record is kept, the master is still there' "$([[ -e "${home}/.ssh/cm-${hkey}@kappa.target" ]] && echo yes || echo no)" 'yes'
+run_tool stop --all; out="$run_out"
+assert_exit_nonzero 'stop --all fails when one refuses' "$last_status"
+assert_contains 'and names it' "$out" 'could not close kappa'
+rm -f "${work}/exitfail"
+run_tool stop kappa; out="$run_out"
+assert_contains 'once it accepts, stop closes it' "$out" 'closed'
+
+# ssh expands %-tokens in -S, which would make one record out of several sockets.
+run_tool -S "${work}/cm-%h" start alpha; out="$run_out"
+assert_exit_nonzero 'a socket path with a % token is refused' "$last_status"
+assert_contains 'the refusal says why' "$out" '%'
 
 # --- records are data: validated before use, written without following a planted symlink ---------
 bad_sock="${home}/.ssh/cm-${hkey}@badrec"

@@ -118,7 +118,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -172,7 +172,7 @@ ssh_master_main()
     if [[ -n "$port" ]]; then port=$((10#$port)); fi
     [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
     ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
-    [[ -z "$socket" || "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"
+    [[ -z "$socket" ]] || ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % (ssh expands it): ${socket}"
     if [[ -n "$socket" && "$socket" == *.target ]]; then
         init_files_die "--socket may not end in .target (that suffix is the record next to a socket)"
     fi
@@ -210,16 +210,22 @@ ssh_master_main()
                         continue
                     fi
                     ssh_master_split_record "$rec"
-                    if ssh_master_stop "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
-                        printf 'closed %s (%s)\n' "$ssh_master_rec_target" "$sock"
-                        ran=$((ran + 1))
-                    else
-                        # Not running: the record is a leftover.
-                        rm -f "${sock}.target"
-                    fi
+                    stop_rc=0
+                    ssh_master_stop "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port" || stop_rc=$?
+                    case "$stop_rc" in
+                        0)
+                            printf 'closed %s (%s)\n' "$ssh_master_rec_target" "$sock"
+                            ran=$((ran + 1))
+                            ;;
+                        2)
+                            init_files_warn "could not close ${ssh_master_rec_target} (${sock}): it refused the exit request"
+                            failed=1
+                            ;;
+                        # 1: not running, and the leftover record was cleared by ssh_master_stop.
+                    esac
                 done < <(ssh_master_known_sockets)
-                (( ran > 0 )) || printf 'no ssh master was running\n'
-                return 0
+                (( ran > 0 || failed == 1 )) || printf 'no ssh master was running\n'
+                return "$failed"
             fi
             ;;
     esac
@@ -270,11 +276,13 @@ ssh_master_main()
             return 1
             ;;
         stop)
-            if ssh_master_stop "$socket" "$host" "$port"; then
-                printf 'ssh master for %s closed\n' "$host"
-            else
-                printf 'ssh master for %s was not running\n' "$host"
-            fi
+            stop_rc=0
+            ssh_master_stop "$socket" "$host" "$port" || stop_rc=$?
+            case "$stop_rc" in
+                0) printf 'ssh master for %s closed\n' "$host" ;;
+                2) init_files_die "ssh master for ${host} is still up: it refused the exit request (socket ${socket})" ;;
+                *) printf 'ssh master for %s was not running\n' "$host" ;;
+            esac
             return 0
             ;;
         run)

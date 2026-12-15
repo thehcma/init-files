@@ -69,7 +69,7 @@ ssh_phone_via_tunnel_main()
     ssh_master_valid_user "$user" || init_files_die "remembered user is invalid: ${user}"
     ssh_master_valid_host "$host" || init_files_die "remembered host is invalid: ${host}"
     ssh_master_valid_port "$port" || init_files_die "remembered port is invalid: ${port}"
-    [[ "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"
+    ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % (ssh expands it): ${socket}"
     command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
 
     # Fails closed (exit 3) when the tunnel is down; never opens a direct connection.
