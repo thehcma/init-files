@@ -66,35 +66,16 @@ ssh_phone_via_tunnel_main()
         [[ -n "$socket" ]] || socket="$phone_tunnel_default_socket"
     fi
 
-    phone_tunnel_valid_user "$user" || init_files_die "remembered user is invalid: ${user}"
-    phone_tunnel_valid_host "$host" || init_files_die "remembered host is invalid: ${host}"
-    phone_tunnel_valid_port "$port" || init_files_die "remembered port is invalid: ${port}"
+    ssh_master_valid_user "$user" || init_files_die "remembered user is invalid: ${user}"
+    ssh_master_valid_host "$host" || init_files_die "remembered host is invalid: ${host}"
+    ssh_master_valid_port "$port" || init_files_die "remembered port is invalid: ${port}"
     [[ "$socket" == /* ]] || init_files_die "--socket must be an absolute path: ${socket}"
     command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
 
-    if ! phone_tunnel_master_up "$socket" "${user}@${host}" "$port"; then
-        init_files_die 3 "the phone tunnel is down (socket ${socket}) — start it with: phone_tunnel"
-    fi
-
-    # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
-    # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
-    # master vanished between the check and here, the transport fails at once (no TCP connect, no
-    # hang) instead of silently opening a direct connection. `--` keeps COMMAND from being
-    # reparsed as ssh options.
-    local -a cmd=(ssh -S "$socket" -o ControlMaster=no -o BatchMode=yes
-        -o PreferredAuthentications=none -o PasswordAuthentication=no
-        -o ProxyCommand=false -p "$port")
-    if (( force_tty == 1 )); then
-        cmd+=(-t)
-    fi
-    local rc=0
-    "${cmd[@]}" -- "${user}@${host}" "$@" || rc=$?
-    # 255 is ssh's own failure. If the master is gone now, the tunnel was lost between the check
-    # and the attach: report it as "tunnel down" (3), not as the command's own status.
-    if (( rc == 255 )) && ! phone_tunnel_master_up "$socket" "${user}@${host}" "$port"; then
-        init_files_die 3 "the phone tunnel went down (socket ${socket}) — start it with: phone_tunnel"
-    fi
-    return "$rc"
+    # Fails closed (exit 3) when the tunnel is down; never opens a direct connection.
+    # shellcheck disable=SC2034  # read by ssh_master_attach in lib/ssh_master
+    ssh_master_noun="phone tunnel"
+    ssh_master_attach phone_tunnel "$socket" "${user}@${host}" "$port" "$force_tty" "$@"
 }
 
 ssh_phone_via_tunnel_main "$@"

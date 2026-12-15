@@ -11498,6 +11498,14 @@ function set_agent_iterm_badge()
     fi
 }
 
+# Open / use / close a persistent multiplexed SSH connection (a ControlMaster) to any host
+# (see ssh_master).
+# shellcheck disable=SC2120  # arguments come from the interactive prompt
+function ssh_master()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master" "$@"
+}
+
 # Run a command / open a shell on the Termux phone over the tunnel phone_tunnel opened; fails
 # closed when the tunnel is down (see ssh_phone_via_tunnel).
 function ssh_phone_via_tunnel()

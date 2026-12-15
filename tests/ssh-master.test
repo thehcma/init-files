@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# ssh_master + lib/ssh_master: option validation, the master command line, start / status / list /
+# stop, the fail-closed attach (run), identity checks, and that phone_tunnel rides the same
+# library. Hermetic: ssh / ssh-add are PATH stubs, so no real connection is made.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+tool="${root}/ssh_master"
+
+# Short, so the default socket path fits a Unix socket even where $TMPDIR is long (macOS).
+work="$(mktemp -d /tmp/sshm.XXXXXX)"
+cleanup()
+{
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+home="${work}/home"
+stubs="${work}/stubs"
+mkdir -p "${home}/.ssh" "$stubs"
+unset XDG_CONFIG_HOME
+# shellcheck disable=SC1091
+source "${root}/lib/ssh_master"
+# Assigned in lib/ssh_master. The source above is SC1091, so shellcheck cannot see it.
+# shellcheck disable=SC2154
+hkey="$ssh_master_host_key"
+
+keys="${work}/keys"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N '' -C test -f "${keys}/id_test"
+key="${keys}/id_test"
+fp="$(ssh-keygen -lf "${key}.pub" | awk '{ print $2 }')"
+
+# --- stubs -------------------------------------------------------------------------------------
+# ssh: logs argv; the "master" is a marker file per -S socket. `-O check` succeeds while the
+# marker exists, `-M` (start) creates it, `-O exit` removes it; `vanish` makes the next attach die
+# with 255 and take the master with it.
+cat > "${stubs}/ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${work}/ssh.log"
+sock=""; prev=""
+for a in "\$@"; do [[ "\$prev" == -S ]] && sock="\$a"; prev="\$a"; done
+m="${work}/m.\$(printf '%s' "\$sock" | tr '/' '_')"
+args=" \$* "
+if [[ "\$args" == *" -G "* ]]; then printf 'identityfile %s\\n' "${key}"; exit 0; fi
+if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
+if [[ "\$args" == *" -O exit "* ]]; then rm -f "\$m"; exit 0; fi
+if [[ "\$args" == *" -M "* ]]; then : > "\$m"; fi
+if [[ -f "${work}/vanish" ]]; then rm -f "\$m" "${work}/vanish"; exit 255; fi
+exit 0
+EOF
+cat > "${stubs}/ssh-add" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == -l ]]; then
+    if [[ -s "${work}/agent.list" ]]; then cat "${work}/agent.list"; exit 0; fi
+    echo "The agent has no identities."; exit 1
+fi
+exit 0
+EOF
+chmod +x "${stubs}"/*
+
+marker_of()
+{
+    printf '%s/m.%s' "$work" "$(printf '%s' "$1" | tr '/' '_')"
+}
+
+last_status=0
+run_out=""
+run_tool()
+{
+    set +e
+    run_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" "$@" 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+}
+
+sock_a="${home}/.ssh/cm-${hkey}-alpha"
+
+# --- option handling ---------------------------------------------------------------------------
+run_tool --help; out="$run_out"
+assert_exit_0 '--help exits 0' "$last_status"
+assert_contains '--help names the concept' "$out" 'ControlMaster'
+
+run_tool; out="$run_out"
+assert_exit_nonzero 'no action prints usage and fails' "$last_status"
+assert_contains 'no action shows the usage' "$out" 'Usage: ssh_master'
+
+run_tool --bogus start alpha; out="$run_out"
+assert_exit_nonzero 'an unknown option is rejected' "$last_status"
+assert_contains 'the unknown option is named' "$out" '--bogus'
+
+run_tool frobnicate alpha; out="$run_out"
+assert_exit_nonzero 'an unknown action is rejected' "$last_status"
+assert_contains 'the unknown action is named' "$out" 'frobnicate'
+
+run_tool start -oProxyCommand=x; out="$run_out"
+assert_exit_nonzero 'an ssh option smuggled in as HOST is rejected' "$last_status"
+assert_contains 'it is read as an unknown option, not a host' "$out" 'unknown option'
+run_tool start -- -oProxyCommand=x; out="$run_out"
+assert_exit_nonzero 'a dash-led HOST after -- is rejected too' "$last_status"
+
+run_tool start 'a;b'; out="$run_out"
+assert_exit_nonzero 'a host with shell metacharacters is rejected' "$last_status"
+assert_contains 'the invalid host is named' "$out" 'invalid host'
+run_tool start 'bad user@host'; out="$run_out"
+assert_exit_nonzero 'a user with a space is rejected' "$last_status"
+run_tool start 'a@-oProxyCommand=x'; out="$run_out"
+assert_exit_nonzero 'a dash-led host after a user is rejected' "$last_status"
+
+run_tool start; out="$run_out"
+assert_exit_nonzero 'start needs a HOST' "$last_status"
+assert_contains 'the missing HOST is named' "$out" 'needs a HOST'
+
+run_tool -p 65536 start alpha; out="$run_out"
+assert_exit_nonzero 'an out-of-range port is rejected' "$last_status"
+run_tool -t forever start alpha; out="$run_out"
+assert_exit_nonzero 'a bad --persist is rejected' "$last_status"
+run_tool -S relative/sock start alpha; out="$run_out"
+assert_exit_nonzero 'a relative socket path is rejected' "$last_status"
+run_tool -S "${work}/x.target" start alpha; out="$run_out"
+assert_exit_nonzero 'a socket named like a record is rejected' "$last_status"
+run_tool -S "${work}/$(printf 'x%.0s' {1..90})" start alpha; out="$run_out"
+assert_exit_nonzero 'a socket path too long for a Unix socket is rejected' "$last_status"
+assert_contains 'the long path error says so' "$out" 'too long'
+run_tool start alpha extra; out="$run_out"
+assert_exit_nonzero 'a stray argument to start is rejected' "$last_status"
+run_tool list alpha; out="$run_out"
+assert_exit_nonzero 'list takes no HOST' "$last_status"
+run_tool stop alpha --all; out="$run_out"
+assert_exit_nonzero 'stop takes HOST or --all, not both' "$last_status"
+
+# --- the ssh command line ----------------------------------------------------------------------
+run_tool -n start alpha; out="$run_out"
+assert_exit_0 '--print succeeds' "$last_status"
+assert_contains 'opens a master' "$out" 'ssh -M'
+assert_contains 'multiplexes over the per-host default socket' "$out" "-S ${sock_a}"
+assert_contains 'has a persist window (default 4h)' "$out" 'ControlPersist=4h'
+assert_contains 'targets the HOST as given' "$out" ' alpha'
+assert_not_contains 'passes no port unless asked' "$out" ' -p '
+assert_not_contains 'may prompt unless --batch' "$out" 'BatchMode'
+assert_not_contains 'pins no identity by default' "$out" 'IdentitiesOnly'
+
+run_tool -n -p 2222 -t 90m -S "${work}/s" start alpha; out="$run_out"
+assert_contains 'honours --port' "$out" '-p 2222'
+assert_contains 'honours --persist' "$out" 'ControlPersist=90m'
+assert_contains 'honours --socket' "$out" "-S ${work}/s"
+
+run_tool -n start bob@alpha; out="$run_out"
+assert_contains 'USER@HOST is passed through' "$out" 'bob@alpha'
+assert_contains 'the @ becomes + in the default socket name' "$out" "-S ${home}/.ssh/cm-${hkey}-bob+alpha"
+
+run_tool -n --batch start alpha; out="$run_out"
+assert_contains '--batch never prompts' "$out" 'BatchMode=yes'
+assert_contains '--batch is public key only' "$out" 'PreferredAuthentications=publickey'
+assert_contains '--batch turns passwords off' "$out" 'PasswordAuthentication=no'
+
+long_host="$(printf 'h%.0s' {1..40}).$(printf 'd%.0s' {1..40}).example"
+run_tool socket "$long_host"; out="$run_out"
+assert_exit_0 'a long HOST still gets a socket' "$last_status"
+assert_eq 'its default socket fits a Unix socket' "$([[ ${#out} -le 86 ]] && echo yes || echo no)" 'yes'
+assert_contains 'it falls back to a checksum name' "$out" "${home}/.ssh/cm-${hkey}-"
+
+run_tool socket alpha; out="$run_out"
+assert_eq 'socket prints the default path' "$out" "$sock_a"
+
+# --- start / status / list / stop --------------------------------------------------------------
+run_tool status alpha; out="$run_out"
+assert_exit_nonzero 'status is non-zero while down' "$last_status"
+assert_contains 'status says down' "$out" 'down'
+
+run_tool list; out="$run_out"
+assert_eq 'list is empty before any start' "$out" ''
+
+: > "${work}/ssh.log"
+run_tool start alpha; out="$run_out"
+assert_exit_0 'start succeeds against the stub ssh' "$last_status"
+assert_contains 'start reports the master up' "$out" 'ssh master up'
+assert_contains 'start prints how to use it' "$out" 'ssh_master run alpha'
+assert_contains 'the destination is recorded next to the socket' "$(cat "${sock_a}.target")" 'alpha:'
+assert_eq 'the start lock is released' "$([[ -e "${sock_a}.lock" ]] && echo yes || echo no)" 'no'
+
+run_tool status alpha; out="$run_out"
+assert_exit_0 'status is zero while up' "$last_status"
+assert_contains 'status says up' "$out" 'up'
+
+run_tool list; out="$run_out"
+assert_contains 'list shows the live master' "$out" 'up    alpha:'
+assert_contains 'list shows its socket' "$out" "$sock_a"
+
+run_tool start alpha; out="$run_out"
+assert_exit_0 'a second start succeeds' "$last_status"
+assert_contains 'a second start reuses the master' "$out" 'already up'
+assert_eq 'the second start did not open another master' "$(grep -c -- '^-M ' "${work}/ssh.log" || true)" '1'
+
+run_tool -p 2222 start alpha; out="$run_out"
+assert_exit_nonzero 'a different port is not silently reused' "$last_status"
+assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+
+# --- run (the fail-closed attach) --------------------------------------------------------------
+: > "${work}/ssh.log"
+run_tool run alpha uname -a; out="$run_out"
+assert_exit_0 'a command runs over the open master' "$last_status"
+log="$(cat "${work}/ssh.log")"
+assert_contains 'it rides the socket' "$log" "-S ${sock_a}"
+assert_contains 'it never becomes a master' "$log" 'ControlMaster=no'
+assert_contains 'a direct fallback could not authenticate' "$log" 'PreferredAuthentications=none'
+assert_contains 'a direct fallback cannot even connect' "$log" 'ProxyCommand=false'
+assert_contains 'the destination follows -- so a command cannot be reparsed as an option' "$log" '-- alpha uname -a'
+assert_not_contains 'no port was recorded, so none is passed' "$log" ' -p '
+assert_not_contains 'it did not force a tty' "$log" ' -t '
+
+: > "${work}/ssh.log"
+run_tool run alpha ls -la /tmp; out="$run_out"
+assert_contains 'dashes in the remote command are left to it' "$(cat "${work}/ssh.log")" '-- alpha ls -la /tmp'
+: > "${work}/ssh.log"
+run_tool run alpha -- -x; out="$run_out"
+assert_contains 'a leading -- is consumed, the command may start with a dash' "$(cat "${work}/ssh.log")" '-- alpha -x'
+: > "${work}/ssh.log"
+run_tool --tty run alpha top
+assert_contains '--tty forces a tty' "$(cat "${work}/ssh.log")" ' -t '
+: > "${work}/ssh.log"
+run_tool run alpha
+assert_exit_0 'no command opens a shell' "$last_status"
+assert_eq 'the shell request has no trailing command' "$(tail -n 1 "${work}/ssh.log" | awk '{ print $NF }')" 'alpha'
+
+# The master vanishes between the check and ssh attaching: ssh fails with 255 -> exit 3.
+: > "${work}/vanish"
+run_tool run alpha echo hi; out="$run_out"
+assert_eq 'a master lost mid-call exits 3' "$last_status" '3'
+assert_contains 'it says the master went down' "$out" 'went down'
+
+: > "${work}/ssh.log"
+run_tool run alpha echo hi; out="$run_out"
+assert_eq 'a down master exits 3' "$last_status" '3'
+assert_contains 'it says the master is down' "$out" 'is down'
+assert_contains 'it says how to start it' "$out" 'ssh_master start alpha'
+assert_eq 'it did not try to connect anyway' "$(grep -c 'echo hi' "${work}/ssh.log" || true)" '0'
+
+# The vanished master left a record behind; stop clears it, and a fresh start works again.
+run_tool stop alpha; out="$run_out"
+assert_contains 'stopping a lost master says it was not running' "$out" 'was not running'
+assert_eq 'and clears its stale record' "$([[ -e "${sock_a}.target" ]] && echo yes || echo no)" 'no'
+run_tool start alpha
+assert_exit_0 'start works again after the master was lost' "$last_status"
+
+# --- a master opened with a port is addressed with it later ------------------------------------
+run_tool -p 2222 start beta; out="$run_out"
+assert_exit_0 'start with --port succeeds' "$last_status"
+sock_b="${home}/.ssh/cm-${hkey}-beta"
+assert_contains 'the port is recorded with the destination' "$(cat "${sock_b}.target")" 'beta:2222'
+: > "${work}/ssh.log"
+run_tool run beta id; out="$run_out"
+assert_exit_0 'run finds a master opened with --port' "$last_status"
+assert_contains 'run passes the recorded port' "$(cat "${work}/ssh.log")" '-p 2222'
+run_tool status beta
+assert_exit_0 'status needs no --port either' "$last_status"
+run_tool list; out="$run_out"
+assert_contains 'list shows both masters' "$out" 'beta:2222'
+assert_contains 'list shows the other one too' "$out" 'alpha:'
+
+# --- stop --------------------------------------------------------------------------------------
+run_tool stop alpha; out="$run_out"
+assert_exit_0 'stop succeeds' "$last_status"
+assert_contains 'stop says closed' "$out" 'closed'
+assert_eq 'the marker is gone' "$([[ -f "$(marker_of "$sock_a")" ]] && echo yes || echo no)" 'no'
+assert_eq 'the record is gone' "$([[ -e "${sock_a}.target" ]] && echo yes || echo no)" 'no'
+run_tool stop alpha; out="$run_out"
+assert_exit_0 'stopping a stopped master is fine' "$last_status"
+assert_contains 'it says it was not running' "$out" 'was not running'
+
+run_tool stop --all; out="$run_out"
+assert_exit_0 'stop --all succeeds' "$last_status"
+assert_contains 'stop --all closes the remaining master' "$out" 'closed beta'
+run_tool stop --all; out="$run_out"
+assert_contains 'stop --all with nothing up says so' "$out" 'no ssh master was running'
+
+# A leftover record whose master is gone is cleaned up, and its dead socket is replaced on start.
+printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}-ghost.target"
+run_tool list; out="$run_out"
+assert_contains 'list marks a dead master down' "$out" 'down  ghost:'
+run_tool stop --all
+assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}-ghost.target" ]] && echo yes || echo no)" 'no'
+
+# --- identity ----------------------------------------------------------------------------------
+: > "${work}/agent.list"
+run_tool -n -i "$key" start alpha; out="$run_out"
+assert_exit_0 '--print with --identity succeeds' "$last_status"
+assert_contains 'authenticates with the chosen key' "$out" "-i ${key}"
+assert_contains 'offers only that key' "$out" 'IdentitiesOnly=yes'
+
+run_tool --batch -i "$key" start alpha; out="$run_out"
+assert_exit_nonzero '--batch refuses a key that is not in the agent' "$last_status"
+assert_contains 'the error gives the exact ssh-add command' "$out" "ssh-add ${key}"
+assert_eq 'no master was started' "$([[ -f "$(marker_of "$sock_a")" ]] && echo yes || echo no)" 'no'
+
+run_tool -i "$key" start alpha; out="$run_out"
+assert_exit_0 'without --batch the agent is not required (ssh prompts for the passphrase)' "$last_status"
+run_tool stop alpha
+
+printf '3072 %s test (ED25519)\n' "$fp" > "${work}/agent.list"
+run_tool --batch -i "$key" start alpha; out="$run_out"
+assert_exit_0 '--batch starts once the key is in the agent' "$last_status"
+run_tool stop alpha
+
+run_tool -n --like other-host start alpha; out="$run_out"
+assert_exit_0 '--like takes the key from ssh config' "$last_status"
+assert_contains '--like uses that host key' "$out" "-i ${key}"
+run_tool -n --like -oProxyCommand=x start alpha; out="$run_out"
+assert_exit_nonzero 'an option-shaped --like value is rejected' "$last_status"
+run_tool -n -i /nonexistent/key start alpha; out="$run_out"
+assert_exit_nonzero 'a missing identity file is rejected' "$last_status"
+assert_contains 'the error says the key is not usable' "$out" 'not usable'
+cp "$key" "${keys}/loose"
+chmod 644 "${keys}/loose"
+run_tool -n -i "${keys}/loose" start alpha; out="$run_out"
+assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
+
+# --- a start that dies releases its lock -------------------------------------------------------
+mkdir "${sock_a}.lock"
+run_tool start alpha; out="$run_out"
+assert_exit_nonzero 'a held start lock refuses a second start' "$last_status"
+assert_contains 'the refusal names the lock' "$out" "${sock_a}.lock"
+rmdir "${sock_a}.lock"
+
+# --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
+for f in phone_tunnel ssh_phone_via_tunnel lib/phone_tunnel ssh_master; do
+    if grep -qE 'lib/ssh_master|ssh_master_(up|attach|start_locked)|/ssh_master"' "${root}/${f}"; then
+        pass_case "${f} builds on lib/ssh_master"
+    else
+        fail_case "${f} builds on lib/ssh_master"
+    fi
+done
+for dup in 'ssh -M ' '-O check' '-O exit' 'ProxyCommand=false'; do
+    hits="$(grep -lF -- "$dup" "${root}/phone_tunnel" "${root}/ssh_phone_via_tunnel" "${root}/lib/phone_tunnel" 2> /dev/null | grep -v '^#' || true)"
+    assert_eq "the phone tools do not re-implement '${dup}'" "${hits//[$'\n' ]/}" ''
+done
+
+test_summary

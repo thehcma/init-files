@@ -1,55 +1,21 @@
 #!/usr/bin/env bash
-# Shared helpers for phone_tunnel (opens the SSH master to a Termux phone) and
-# ssh_phone_via_tunnel (uses it).
+# Phone-specific state for phone_tunnel (opens the SSH master to a Termux phone) and
+# ssh_phone_via_tunnel (uses it): defaults, the remembered-phone file and its migration. The
+# master mechanism itself (validators, socket probe, start, attach) is lib/ssh_master.
 # shellcheck shell=bash
 # Sourced only — do not execute. Bash 3.2-portable. Callers also source lib/error.
+
+# shellcheck disable=SC1091
+source "${BASH_SOURCE[0]%/*}/ssh_master"
 
 # Defaults and the state path are read by the scripts that source this file.
 # shellcheck disable=SC2034
 phone_tunnel_default_port=8022
 
-# SYNC: bashrc, provision_init_files, and bootstrap_host (_init_files_raw_host_label and
-# _init_files_sanitize_host). phone_tunnel cannot source bashrc. The scope key is macOS
-# ComputerName, not `hostname -s`: Bonjour can rename this machine (saratoga vs saratoga-3)
-# while a LAN scan is running, and a state file written under one name is then invisible.
-_init_files_raw_host_label()
-{
-    local scutil_bin name
-    if [[ "${OSTYPE:-}" == darwin* ]]; then
-        scutil_bin="$(command -v scutil 2>/dev/null || true)"
-        [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
-        if [[ -x "$scutil_bin" ]]; then
-            name="$("$scutil_bin" --get ComputerName 2>/dev/null || true)"
-            if [[ -n "$name" ]]; then
-                printf '%s\n' "$name"
-                return 0
-            fi
-        fi
-    fi
-    if [[ "${OSTYPE:-}" == linux-android* ]]; then
-        # Termux: every device's hostname is "localhost", so key per-host state on the model.
-        name="$(getprop ro.product.model 2>/dev/null || true)"
-        if [[ -n "$name" ]]; then
-            printf 'termux-%s\n' "$name"
-            return 0
-        fi
-    fi
-    hostname -s 2>/dev/null || hostname 2>/dev/null || echo host
-}
-
-_init_files_sanitize_host()
-{
-    local host="${1:-}"
-    host="${host%%.*}"
-    host="${host//[^A-Za-z0-9._-]/_}"
-    [[ -n "$host" ]] || host="unknown-host"
-    printf '%s\n' "$host"
-}
-
-# shellcheck disable=SC2034
-phone_tunnel_host_key="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
-# Homes may be NFS-shared, but a control socket only works on the machine that made it: scope the
-# socket and the remembered state per host (same reason tools.<hostname> is).
+# The socket and the remembered state are scoped per host (see ssh_master_host_key).
+# shellcheck disable=SC2154  # assigned in lib/ssh_master
+phone_tunnel_host_key="$ssh_master_host_key"
+# shellcheck disable=SC2034  # read by phone_tunnel / ssh_phone_via_tunnel
 phone_tunnel_default_socket="${HOME}/.ssh/cm-termux-${phone_tunnel_host_key}"
 phone_tunnel_state_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/phone-tunnel.${phone_tunnel_host_key}"
 
@@ -144,27 +110,6 @@ phone_tunnel_migrate_legacy_state()
     return 0
 }
 
-# Foot-gun checks (see .cursor/rules/interactive-input.mdc): these values end up on an ssh
-# command line. Hosts and users may not start with "-", so they cannot be read as ssh options.
-phone_tunnel_valid_host()
-{
-    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
-}
-
-phone_tunnel_valid_user()
-{
-    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]
-}
-
-phone_tunnel_valid_port()
-{
-    local digits
-    [[ "$1" =~ ^[0-9]+$ ]] || return 1
-    # Drop leading zeros: bash would read 08022 as octal, ssh reads it as decimal.
-    digits="${1#"${1%%[!0]*}"}"
-    [[ -n "$digits" && ${#digits} -le 5 ]] && (( 10#$digits >= 1 && 10#$digits <= 65535 ))
-}
-
 # Value of KEY from the remembered-phone state file; empty when unset.
 # The file is plain key=value lines and is never sourced.
 phone_tunnel_state_get()
@@ -189,26 +134,4 @@ phone_tunnel_state_save()
     printf 'user=%s\nhost=%s\nport=%s\nidentity=%s\nsocket=%s\n' \
         "$user" "$host" "$port" "$identity" "$socket" > "$tmp"
     mv -f "$tmp" "$phone_tunnel_state_file"
-}
-
-# True when the SSH master behind SOCKET is alive. The target only labels the check; the socket
-# decides.
-phone_tunnel_master_up()
-{
-    local socket="$1" target="${2:-phone}" port="$3"
-    ssh -S "$socket" -O check -p "$port" "$target" > /dev/null 2>&1
-}
-
-# The master behind a socket serves exactly one user@host. Record it next to the socket (state is
-# per machine, not per socket, so it cannot say which phone a given socket reaches).
-phone_tunnel_target_get()
-{
-    local line=""
-    if [[ -r "${1}.target" ]]; then IFS= read -r line < "${1}.target" || true; fi
-    printf '%s\n' "$line"
-}
-
-phone_tunnel_target_save()
-{
-    printf '%s\n' "$2" > "${1}.target"
 }

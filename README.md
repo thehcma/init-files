@@ -20,6 +20,7 @@ Canonical interactive **bash** init for macOS (Darwin 21.6+) and Linux (Ubuntu, 
 - [Process: refreshing from GitHub](#process-refreshing-from-github)
 - [When to re-run `provision_init_files` vs `refresh_init_files`](#when-to-re-run-provision_init_files-vs-refresh_init_files)
 - [Process: migrate an existing host](#process-migrate-an-existing-host-old-copy--symlink)
+- [SSH control masters](#ssh-control-masters-ssh_master)
 - [Termux (Android phone)](#termux-android-phone)
 - [Platform notes](#platform-notes)
 - [Private config overlay (SSH)](#private-config-overlay-ssh)
@@ -493,6 +494,40 @@ orphan cleanup. `arm64_chroot` records every chroot hostname it uses (including 
 overrides) in `~/.config/init-files/chroot-hosts`; both sides' orphan cleanup treat those names as live,
 whether they are registered, retired or never registered.
 
+## SSH control masters (`ssh_master`)
+
+A **control master** (OpenSSH `ControlMaster`; the socket it listens on is the `ControlPath`) is one persistent, authenticated
+connection that later `ssh`, `scp`, `rsync` or `git` runs to the same host ride, with no new handshake and no new
+password / passphrase / 2FA prompt. `ssh_master` opens, inspects, uses and closes them for **any** host; a bashrc wrapper of the same
+name calls the script in the clone.
+
+```bash
+ssh_master start myserver          # authenticates once (prompts on the terminal); stays up 4h after its last client
+ssh_master run myserver uname -a   # one command over it; no COMMAND = an interactive shell (--tty forces a tty)
+ssh -S "$(ssh_master socket myserver)" myserver   # or point any ssh-family tool at the socket
+ssh_master status myserver         # exit 0 up, 1 down
+ssh_master list                    # every master this tool opened on this machine
+ssh_master stop myserver           # or: ssh_master stop --all
+```
+
+`HOST` is anything `ssh` accepts: a name from your ssh config (its `User`, `Port` and `IdentityFile` then apply), a DNS name,
+an IPv4, or `USER@HOST`. `-p PORT`, `-i KEY` / `--like HOST` (the key your ssh config gives that host), `-t TIME` (persist window,
+`90m` / `8h` / `2d`) and `-S PATH` override the defaults; `-n` prints the `ssh` command instead of running it. `--batch` makes the
+start key-only and non-prompting (the key must already be in `ssh-agent`, with the exact `ssh-add` command given if not), which
+is what an agent with no terminal needs.
+
+Sockets default to `~/.ssh/cm-<machine>-<HOST>` (`@` becomes `+`; a name too long for a Unix socket path falls back to a checksum),
+scoped per machine because a control socket only works where it was made and homes may be NFS-shared. Next to each socket a
+`.target` record names the destination it serves, so a later `run` / `status` / `stop` needs no `--port`, and a `start` for a
+different destination on the same socket is refused rather than silently reusing the wrong connection. The socket is mode `0600`;
+anyone who can use it is logged in as you on that host, so `stop` it when done.
+
+`run` **fails closed**: with the master down it exits 3 and says so — it never opens a direct connection instead (it rides the
+socket with `ControlMaster=no`, `ProxyCommand=false` and no authentication methods, so a vanished master cannot turn into a
+fresh login). The phone tools below are the same mechanism with a Termux-specific front end: `lib/ssh_master` holds what they
+share (validators, socket probe, the master command line, the locked start, the fail-closed attach) and `lib/phone_tunnel` only the
+remembered-phone state. Tests: `tests/ssh-master.test`.
+
 ## Termux (Android phone)
 
 init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a few specializations,
@@ -512,7 +547,7 @@ is what provision offers for the optional tools.
 
 ### Phone tunnel (`phone_tunnel`, `ssh_phone_via_tunnel`)
 
-The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
+Built on the same library as [`ssh_master`](#ssh-control-masters-ssh_master). The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
 opens one SSH master connection with your key (`ControlMaster` + `ControlPersist`, default 8h), and
 `ssh_phone_via_tunnel` rides it — so you, or an agent, get shells and commands with no further
 authentication. Both are scripts in the clone with bashrc wrappers of the same name.
