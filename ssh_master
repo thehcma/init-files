@@ -40,7 +40,7 @@ this a ControlMaster; the socket it listens on is the ControlPath.)
 HOST is a name from your ssh config, a DNS name, an IPv4, or USER@HOST.
 
 Options:
-  -S, --socket PATH   control socket (default: ~/.ssh/cm-<this machine>-<HOST>, a checksum of
+  -S, --socket PATH   control socket (default: ~/.ssh/cm-<this machine>@<HOST>, a checksum of
                       it when that would be too long for a Unix socket)
   -p, --port PORT     ssh port (default: what your ssh config says)
   -i, --identity KEY  private key to authenticate with (absolute path, mode 0600)
@@ -57,16 +57,18 @@ The socket is mode 0600 under your account, so only you can use it. Close it whe
 EOF
 }
 
-# Default socket for TARGET on this machine: ~/.ssh/cm-<scope key>-<TARGET>, with "@" as "+". A
+# Default socket for TARGET on this machine: ~/.ssh/cm-<scope key>@<TARGET>, with "@" as "+". The
+# "@" separates the two unambiguously (a scope key never contains one, while "-" would let machine
+# "mac" + host "mini-server" and machine "mac-mini" + host "server" share a path). A
 # name that would push the path past what a Unix socket allows is replaced by a checksum of it
 # (the .target record next to the socket still says which destination it is).
 ssh_master_default_socket_for()
 {
     local name="${1//@/+}" path
-    path="${HOME}/.ssh/cm-${ssh_master_host_key}-${name}"
+    path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}"
     if ! ssh_master_socket_path_ok "$path"; then
         name="$(printf '%s' "$1" | cksum | awk '{ print $1 }')"
-        path="${HOME}/.ssh/cm-${ssh_master_host_key}-${name}"
+        path="${HOME}/.ssh/cm-${ssh_master_host_key}@${name}"
     fi
     printf '%s\n' "$path"
 }
@@ -116,7 +118,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd start_hint stop_hint up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -320,8 +322,13 @@ ssh_master_main()
         printf 'ssh master for %s already up (socket %s)\n' "$host" "$socket"
         return 0
     fi
-    printf 'ssh master up (%s) for %s.\n  Use it:   ssh_master run %s [COMMAND...]\n            ssh -S %s %s [COMMAND...]\n  Close it: ssh_master stop %s\n' \
-        "$persist" "$host" "$host" "$socket" "$host" "$host"
+    # The hints must address this master: a --socket other than the default is named in both.
+    sock_opt=""
+    if [[ "$socket" != "$(ssh_master_default_socket_for "$host")" ]]; then
+        printf -v sock_opt -- '-S %q ' "$socket"
+    fi
+    printf 'ssh master up (%s) for %s.\n  Use it:   ssh_master %srun %s [COMMAND...]\n            ssh -S %q %s [COMMAND...]\n  Close it: ssh_master %sstop %s\n' \
+        "$persist" "$host" "$sock_opt" "$host" "$socket" "$host" "$sock_opt" "$host"
 }
 
 ssh_master_main "$@"

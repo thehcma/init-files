@@ -277,7 +277,7 @@ ssh_master_start_locked()
 # opens the master (for the hint). Exit 3 means the master is down.
 ssh_master_attach()
 {
-    local label="$1" socket="$2" target="$3" port="$4" force_tty="$5" rc=0 noun up_target
+    local label="$1" socket="$2" target="$3" port="$4" force_tty="$5" rc=0 noun up_target stop_cmd
     shift 5
     noun="${ssh_master_noun:-master connection to ${target}}"
     if ! ssh_master_up "$socket" "$target" "$port"; then
@@ -287,7 +287,12 @@ ssh_master_attach()
     # destination (something else was started on it) must not run this command. No record
     # (a master someone else opened) is not checked.
     up_target="$(ssh_master_target_get "$socket")"
-    if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "${label%% *}" "$socket" "$up_target" "${target}:${port}"; fi
+    if [[ -n "$up_target" ]]; then
+        # The hint names the socket and the recorded destination, so it closes exactly this master
+        # whichever tool is refusing (a remembered socket may be unrelated to a --socket given).
+        printf -v stop_cmd 'ssh_master -S %q stop %s' "$socket" "${up_target%:*}"
+        ssh_master_reuse_ok "${label%% *}" "$socket" "$up_target" "${target}:${port}" "$stop_cmd"
+    fi
     # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
     # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
     # master vanished between the check and here, the transport fails at once (no TCP connect, no

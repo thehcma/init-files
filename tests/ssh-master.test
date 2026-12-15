@@ -88,7 +88,7 @@ run_tool()
     set -e
 }
 
-sock_a="${home}/.ssh/cm-${hkey}-alpha"
+sock_a="${home}/.ssh/cm-${hkey}@alpha"
 
 # --- option handling ---------------------------------------------------------------------------
 run_tool --help; out="$run_out"
@@ -161,7 +161,7 @@ assert_contains 'honours --socket' "$out" "-S ${work}/s"
 
 run_tool -n start bob@alpha; out="$run_out"
 assert_contains 'USER@HOST is passed through' "$out" 'bob@alpha'
-assert_contains 'the @ becomes + in the default socket name' "$out" "-S ${home}/.ssh/cm-${hkey}-bob+alpha"
+assert_contains 'the @ becomes + in the default socket name' "$out" "-S ${home}/.ssh/cm-${hkey}@bob+alpha"
 
 run_tool -n --batch start alpha; out="$run_out"
 assert_contains '--batch never prompts' "$out" 'BatchMode=yes'
@@ -172,7 +172,7 @@ long_host="$(printf 'h%.0s' {1..40}).$(printf 'd%.0s' {1..40}).example"
 run_tool socket "$long_host"; out="$run_out"
 assert_exit_0 'a long HOST still gets a socket' "$last_status"
 assert_eq 'its default socket fits a Unix socket' "$([[ ${#out} -le 86 ]] && echo yes || echo no)" 'yes'
-assert_contains 'it falls back to a checksum name' "$out" "${home}/.ssh/cm-${hkey}-"
+assert_contains 'it falls back to a checksum name' "$out" "${home}/.ssh/cm-${hkey}@"
 
 run_tool socket alpha; out="$run_out"
 assert_eq 'socket prints the default path' "$out" "$sock_a"
@@ -266,7 +266,7 @@ assert_exit_0 'start works again after the master was lost' "$last_status"
 # --- the recorded destination guards run / status / stop -----------------------------------------
 run_tool start bob@alpha; out="$run_out"
 assert_exit_0 'start for bob@alpha succeeds' "$last_status"
-sock_bob="${home}/.ssh/cm-${hkey}-bob+alpha"
+sock_bob="${home}/.ssh/cm-${hkey}@bob+alpha"
 : > "${work}/ssh.log"
 run_tool -S "$sock_bob" run carol@alpha whoami; out="$run_out"
 assert_exit_nonzero 'run on a socket that serves another user is refused' "$last_status"
@@ -287,7 +287,7 @@ printf '2200\n' > "${work}/cfgport"
 run_tool start delta; out="$run_out"
 assert_exit_0 'start for a host whose config sets a port succeeds' "$last_status"
 rm -f "${work}/cfgport"
-assert_contains 'the configured port is what is recorded' "$(cat "${home}/.ssh/cm-${hkey}-delta.target")" 'delta:2200'
+assert_contains 'the configured port is what is recorded' "$(cat "${home}/.ssh/cm-${hkey}@delta.target")" 'delta:2200'
 run_tool -p 22 run delta id; out="$run_out"
 assert_exit_nonzero 'an explicit port other than the configured one is refused' "$last_status"
 run_tool run delta id; out="$run_out"
@@ -342,7 +342,7 @@ assert_eq 'and clears the stale record' "$([[ -e "${sock_bob}.target" ]] && echo
 # --- a master opened with a port is addressed with it later ------------------------------------
 run_tool -p 2222 start beta; out="$run_out"
 assert_exit_0 'start with --port succeeds' "$last_status"
-sock_b="${home}/.ssh/cm-${hkey}-beta"
+sock_b="${home}/.ssh/cm-${hkey}@beta"
 assert_contains 'the port is recorded with the destination' "$(cat "${sock_b}.target")" 'beta:2222'
 : > "${work}/ssh.log"
 run_tool run beta id; out="$run_out"
@@ -387,12 +387,12 @@ assert_contains 'stop --all with nothing up says so' "$out" 'no ssh master was r
 # A registered master that died (record left behind) shows as down; stop --all drops its record, and
 # list skips the entry from then on (the registry file is append-only and keeps the line).
 registry="${home}/.config/init-files/ssh-master.${hkey}"
-printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}-ghost.target"
-printf '%s\n' "${home}/.ssh/cm-${hkey}-ghost" >> "$registry"
+printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}@ghost.target"
+printf '%s\n' "${home}/.ssh/cm-${hkey}@ghost" >> "$registry"
 run_tool list; out="$run_out"
 assert_contains 'list marks a dead master down' "$out" 'down  ghost:'
 run_tool stop --all
-assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}-ghost.target" ]] && echo yes || echo no)" 'no'
+assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}@ghost.target" ]] && echo yes || echo no)" 'no'
 run_tool list; out="$run_out"
 assert_eq 'list no longer shows the dead master' "$out" ''
 
@@ -406,16 +406,29 @@ run_tool stop --all; out="$run_out"
 assert_contains 'stop --all closes it' "$out" "closed gamma (${custom})"
 assert_eq 'its marker is gone' "$([[ -f "$(marker_of "$custom")" ]] && echo yes || echo no)" 'no'
 
-# Another machine whose key extends this one (mac vs mac-mini on a shared home) is not ours:
-# its record is neither listed nor removed.
-foreign="${home}/.ssh/cm-${hkey}-mini-server"
-printf 'server:\n' > "${foreign}.target"
+# Machine "mac" + host "mini-server" and machine "mac-mini" + host "server" must not share a socket
+# on a shared home: the machine name ends at the "@", which a machine name cannot contain.
+run_tool socket mini-server; out="$run_out"
+assert_eq 'the machine name and the host are separated by @' "$out" "${home}/.ssh/cm-${hkey}@mini-server"
+assert_eq 'so another machine whose key extends this one gets a different path' \
+    "$([[ "$out" != "${home}/.ssh/cm-${hkey}-mini@server" ]] && echo different || echo same)" 'different'
 run_tool start alpha
 run_tool list; out="$run_out"
-assert_not_contains 'list ignores another machine'\''s record' "$out" 'mini-server'
+printf 'server:22\n' > "${home}/.ssh/cm-${hkey}-mini@server.target"
 run_tool stop --all
-assert_eq 'stop --all leaves another machine'\''s record alone' "$([[ -e "${foreign}.target" ]] && echo yes || echo no)" 'yes'
-rm -f "${foreign}.target"
+assert_eq 'stop --all leaves another machine'\''s record alone' "$([[ -e "${home}/.ssh/cm-${hkey}-mini@server.target" ]] && echo yes || echo no)" 'yes'
+rm -f "${home}/.ssh/cm-${hkey}-mini@server.target"
+
+# The hints printed after a start address the master it opened: a custom socket is named in both.
+custom_u="${work}/use hint"
+run_tool -S "$custom_u" start theta; out="$run_out"
+assert_exit_0 'start on a socket path with a space succeeds' "$last_status"
+assert_contains 'the use hint names the socket, shell-quoted' "$out" "ssh_master -S ${work}/use\\ hint run theta"
+assert_contains 'the close hint names it too' "$out" "ssh_master -S ${work}/use\\ hint stop theta"
+run_tool stop --all
+run_tool start theta; out="$run_out"
+assert_not_contains 'a default socket needs no -S in the hints' "$out" 'ssh_master -S'
+run_tool stop theta
 
 # --- identity ----------------------------------------------------------------------------------
 : > "${work}/agent.list"
@@ -452,7 +465,7 @@ run_tool -n -i "${keys}/loose" start alpha; out="$run_out"
 assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
 
 # --- records are data: validated before use, written without following a planted symlink ---------
-bad_sock="${home}/.ssh/cm-${hkey}-badrec"
+bad_sock="${home}/.ssh/cm-${hkey}@badrec"
 printf -- '-oProxyCommand=x:\n' > "${bad_sock}.target"
 : > "${work}/ssh.log"
 run_tool run badrec id; out="$run_out"

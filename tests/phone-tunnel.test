@@ -416,6 +416,7 @@ run_via echo hi; out="$run_out"
 assert_exit_nonzero 'a socket that serves another destination is not used' "$last_status"
 assert_contains 'the refusal names what the socket serves' "$out" 'someone@10.9.9.9'
 assert_eq 'the command was not run' "$(grep -c 'echo hi' "${work}/ssh.log" || true)" '0'
+assert_contains 'the refusal gives a stop command that names the socket and what it serves' "$out" "ssh_master -S ${home}/.ssh/cm-termux-${hkey} stop someone@10.9.9.9"
 rm -f "${home}/.ssh/cm-termux-${hkey}.target"
 
 : > "${work}/ssh.log"

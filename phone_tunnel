@@ -289,7 +289,7 @@ phone_tunnel_main()
     local action=start user="" host="" port="" socket="" identity="" like=""
 
     local persist="$phone_tunnel_default_persist" print_only=0 positional=0 target
-    local start_rc=0 remembered_host remembered_user remembered_identity remembered_socket up_target want_target port_given fp_file up_hostport
+    local start_rc=0 stop_cmd remembered_host remembered_user remembered_identity remembered_socket up_target want_target port_given fp_file up_hostport
 
     phone_tunnel_assume_yes=0
     while (( $# > 0 )); do
@@ -369,7 +369,8 @@ phone_tunnel_main()
             # user@host:port of the running master, with whatever was not asked for taken from it
             up_hostport="${up_target#*@}"
             want_target="${user:-${up_target%%@*}}@${host:-${up_hostport%:*}}:${port_given:-${up_hostport##*:}}"
-            ssh_master_reuse_ok phone_tunnel "$socket" "$up_target" "$want_target"
+            printf -v stop_cmd 'phone_tunnel stop --socket %q' "$socket"
+            ssh_master_reuse_ok phone_tunnel "$socket" "$up_target" "$want_target" "$stop_cmd"
         fi
         printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
         return 0
@@ -412,7 +413,8 @@ phone_tunnel_main()
         return 0
     fi
 
-    ssh_master_start_locked phone_tunnel "$socket" "$target" "$port" || start_rc=$?
+    printf -v stop_cmd 'phone_tunnel stop --socket %q' "$socket"
+    ssh_master_start_locked phone_tunnel "$socket" "$target" "$port" "$stop_cmd" || start_rc=$?
     if (( start_rc == 10 )); then
         printf 'phone tunnel already up (socket %s). Use it with: ssh_phone_via_tunnel [COMMAND...]\n' "$socket"
         return 0
