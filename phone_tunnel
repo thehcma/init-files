@@ -331,7 +331,7 @@ phone_tunnel_main()
     ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
     [[ -z "$host" ]] || ssh_master_valid_host "$host" || init_files_die "invalid host: ${host}"
     [[ -z "$user" ]] || ssh_master_valid_user "$user" || init_files_die "invalid user: ${user}"
-    ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % (ssh expands it): ${socket}"
+    ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % or $ (ssh expands them): ${socket}"
     [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
     command -v ssh > /dev/null 2>&1 || init_files_die "ssh not found on PATH"
 

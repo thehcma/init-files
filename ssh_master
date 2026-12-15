@@ -178,7 +178,7 @@ ssh_master_main()
     if [[ -n "$port" ]]; then port=$((10#$port)); fi
     [[ -z "$like" ]] || ssh_master_valid_host "$like" || init_files_die "invalid --like host: ${like}"
     ssh_master_valid_persist "$persist" || init_files_die "invalid --persist (use e.g. 90m, 8h, 2d): ${persist}"
-    [[ -z "$socket" ]] || ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % (ssh expands it): ${socket}"
+    [[ -z "$socket" ]] || ssh_master_valid_socket "$socket" || init_files_die "--socket must be an absolute path without % or $ (ssh expands them): ${socket}"
     case "$socket" in
         *.target | *.lock) init_files_die "--socket may not end in .target or .lock (those suffixes are the record and the lock next to a socket)" ;;
     esac

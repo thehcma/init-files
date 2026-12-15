@@ -141,11 +141,12 @@ ssh_master_stop()
     return 0
 }
 
-# A socket path is handed to ssh with -S, and ssh expands %-tokens in it (%h, %r, ...), so a path
-# with one is several sockets to ssh and one record, lock and registry entry to this library.
+# A socket path is handed to ssh with -S, and ssh expands %-tokens (%h, %r, ...) and ${VAR}
+# environment references in it, so such a path is several sockets to ssh and one record, lock and
+# registry entry to this library. Neither is accepted.
 ssh_master_valid_socket()
 {
-    [[ "$1" == /* && "$1" != *%* ]]
+    [[ "$1" == /* && "$1" != *%* && "$1" != *'$'* ]]
 }
 
 # A master serves exactly one destination. Record it next to the socket (per-machine state cannot

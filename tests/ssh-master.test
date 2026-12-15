@@ -508,6 +508,11 @@ for h in omega omega.target omega.lock; do run_tool stop "$h"; done
 run_tool -S "${work}/x.lock" start alpha; out="$run_out"
 assert_exit_nonzero 'a --socket ending in .lock is refused' "$last_status"
 
+# shellcheck disable=SC2016  # the ${NAME} must reach the tool literally
+run_tool -S '/tmp/cm-${NAME}' start alpha; out="$run_out"
+assert_exit_nonzero 'a socket path with an environment reference is refused' "$last_status"
+assert_contains 'the refusal says why' "$out" 'without % or $'
+
 # --- records are data: validated before use, written without following a planted symlink ---------
 bad_sock="${home}/.ssh/cm-${hkey}@badrec.sock"
 printf -- '-oProxyCommand=x:\n' > "${bad_sock}.target"
