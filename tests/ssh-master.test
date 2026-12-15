@@ -253,7 +253,7 @@ assert_contains 'it says the master went down' "$out" 'went down'
 run_tool run alpha echo hi; out="$run_out"
 assert_eq 'a down master exits 3' "$last_status" '3'
 assert_contains 'it says the master is down' "$out" 'is down'
-assert_contains 'it says how to start it' "$out" 'ssh_master start alpha'
+assert_contains 'it says how to start it' "$out" 'start alpha'
 assert_eq 'it did not try to connect anyway' "$(grep -c 'echo hi' "${work}/ssh.log" || true)" '0'
 
 # The vanished master left a record behind; stop clears it, and a fresh start works again.
@@ -450,6 +450,36 @@ cp "$key" "${keys}/loose"
 chmod 644 "${keys}/loose"
 run_tool -n -i "${keys}/loose" start alpha; out="$run_out"
 assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
+
+# --- records are data: validated before use, written without following a planted symlink ---------
+bad_sock="${home}/.ssh/cm-${hkey}-badrec"
+printf -- '-oProxyCommand=x:\n' > "${bad_sock}.target"
+: > "${work}/ssh.log"
+run_tool run badrec id; out="$run_out"
+assert_exit_nonzero 'run on a socket with an invalid record is refused' "$last_status"
+assert_contains 'the refusal says the record is not valid' "$out" 'not valid'
+assert_eq 'the bad target never reached ssh' "$(grep -c 'ProxyCommand=x' "${work}/ssh.log" || true)" '0'
+printf '%s\n' "${bad_sock}" >> "$registry"
+run_tool list; out="$run_out"
+assert_contains 'list reports an invalid record instead of using it' "$out" 'bad   '
+run_tool stop --all; out="$run_out"
+assert_eq 'stop --all leaves an invalid record alone' "$([[ -e "${bad_sock}.target" ]] && echo yes || echo no)" 'yes'
+assert_eq 'and never passed it to ssh' "$(grep -c 'ProxyCommand=x' "${work}/ssh.log" || true)" '0'
+rm -f "${bad_sock}.target"
+
+# A dangling symlink at <socket>.target: a plain `>` would create the file it points at.
+victim="${work}/victim-not-yet"
+ln -s "$victim" "${sock_a}.target"
+run_tool start alpha; out="$run_out"
+assert_exit_0 'start over a planted symlink record succeeds' "$last_status"
+assert_eq 'the symlink target was not created' "$([[ -e "$victim" ]] && echo yes || echo no)" 'no'
+assert_eq 'the record is a regular file again' "$([[ -L "${sock_a}.target" ]] && echo link || echo file)" 'file'
+run_tool stop alpha
+
+# --- a run whose master is down offers a start that matches ---------------------------------------
+run_tool -S "${work}/h-sock" -p 2200 run hh id; out="$run_out"
+assert_eq 'run with no master exits 3' "$last_status" '3'
+assert_contains 'its hint names the socket and the port it used' "$out" "ssh_master -S ${work}/h-sock -p 2200 start hh"
 
 # --- a start that dies releases its lock -------------------------------------------------------
 : > "${work}/startfail"

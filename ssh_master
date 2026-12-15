@@ -116,7 +116,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd stop_hint up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -184,6 +184,10 @@ ssh_master_main()
             while IFS= read -r sock; do
                 [[ -n "$sock" ]] || continue
                 rec="$(ssh_master_target_get "$sock")"
+                if ! ssh_master_record_ok "$rec"; then
+                    printf 'bad   %s  %s\n' "$rec" "$sock"
+                    continue
+                fi
                 ssh_master_split_record "$rec"
                 if ssh_master_up "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
                     printf 'up    %s  %s\n' "$rec" "$sock"
@@ -199,6 +203,10 @@ ssh_master_main()
                 while IFS= read -r sock; do
                     [[ -n "$sock" ]] || continue
                     rec="$(ssh_master_target_get "$sock")"
+                    if ! ssh_master_record_ok "$rec"; then
+                        init_files_warn "skipping ${sock}: its record is not valid (${rec})"
+                        continue
+                    fi
                     ssh_master_split_record "$rec"
                     if ssh_master_stop "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
                         printf 'closed %s (%s)\n' "$ssh_master_rec_target" "$sock"
@@ -231,6 +239,9 @@ ssh_master_main()
     # serves another host (or another explicit port) is refused; otherwise the master is addressed
     # the way it was opened, so a later stop / run / status needs no --port again.
     up_target="$(ssh_master_target_get "$socket")"
+    if [[ -n "$up_target" ]] && ! ssh_master_record_ok "$up_target"; then
+        init_files_die "the record ${socket}.target is not valid (remove it): ${up_target}"
+    fi
     # The command a refusal offers for closing whatever is on this socket: it names the socket, which
     # the default for the recorded host would not be on a --socket.
     stop_hint=""
@@ -265,7 +276,10 @@ ssh_master_main()
             return 0
             ;;
         run)
-            ssh_master_attach "ssh_master start ${host}" "$socket" "$host" "$port" "$tty" "${command[@]+"${command[@]}"}"
+            # The hint for a down master carries the socket and port this run used, so it starts the
+            # master this command looks for.
+            printf -v start_hint 'ssh_master -S %q%s start %s' "$socket" "${port:+ -p ${port}}" "$host"
+            ssh_master_attach "$start_hint" "$socket" "$host" "$port" "$tty" "${command[@]+"${command[@]}"}"
             return $?
             ;;
     esac

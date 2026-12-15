@@ -117,7 +117,7 @@ ssh_master_up()
     local -a args=(-S "$socket" -O check)
     if [[ -n "$port" ]]; then args+=(-p "$port"); fi
     # shellcheck disable=SC2029  # -O check runs no remote command; $target is only the destination
-    ssh "${args[@]}" "$target" > /dev/null 2>&1
+    ssh "${args[@]}" -- "$target" > /dev/null 2>&1
 }
 
 # Close the master behind SOCKET. 0 when one was running (and is now closed), 1 when none was.
@@ -132,7 +132,7 @@ ssh_master_stop()
         return 1
     fi
     # shellcheck disable=SC2029  # -O exit runs no remote command; $target is only the destination
-    ssh "${args[@]}" "$target" > /dev/null 2>&1 || true
+    ssh "${args[@]}" -- "$target" > /dev/null 2>&1 || true
     rm -f "${socket}.target"
     return 0
 }
@@ -142,13 +142,31 @@ ssh_master_stop()
 ssh_master_target_get()
 {
     local line=""
-    if [[ -r "${1}.target" ]]; then IFS= read -r line < "${1}.target" || true; fi
+    if [[ -f "${1}.target" && -r "${1}.target" ]]; then IFS= read -r line < "${1}.target" || true; fi
     printf '%s\n' "$line"
 }
 
+# Written to a fresh file and renamed over the record: a plain `>` would follow a symlink someone
+# planted at <socket>.target (a --socket in a shared directory) and overwrite what it points at.
 ssh_master_target_save()
 {
-    printf '%s\n' "$2" > "${1}.target"
+    local tmp
+    # mv would move the new file *into* a directory standing at the record's path.
+    if [[ -d "${1}.target" ]]; then return 1; fi
+    tmp="$(mktemp "${1}.target.XXXXXX")" || return 1
+    if printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "${1}.target"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+# A record is data from a file: before its target and port reach an ssh command line they must be
+# what this library would have written ("<target>:<port>", port may be empty).
+ssh_master_record_ok()
+{
+    local port="${1##*:}"
+    [[ "$1" == *:* ]] || return 1
+    ssh_master_valid_target "${1%:*}" || return 1
+    [[ -z "$port" ]] || ssh_master_valid_port "$port"
 }
 
 # The port ssh will connect to for TARGET: PORT when given, else what ssh's configuration says
