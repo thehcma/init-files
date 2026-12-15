@@ -50,7 +50,10 @@ sock=""; prev=""
 for a in "\$@"; do [[ "\$prev" == -S ]] && sock="\$a"; prev="\$a"; done
 m="${work}/m.\$(printf '%s' "\$sock" | tr '/' '_')"
 args=" \$* "
-if [[ "\$args" == *" -G "* ]]; then printf 'identityfile %s\\n' "${key}"; exit 0; fi
+if [[ "\$args" == *" -G "* ]]; then
+    printf 'port %s\\nidentityfile %s\\n' "\$(cat "${work}/cfgport" 2> /dev/null || echo 22)" "${key}"
+    exit 0
+fi
 if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
 if [[ "\$args" == *" -O exit "* ]]; then rm -f "\$m"; exit 0; fi
 if [[ "\$args" == *" -M "* ]]; then
@@ -187,7 +190,7 @@ run_tool start alpha; out="$run_out"
 assert_exit_0 'start succeeds against the stub ssh' "$last_status"
 assert_contains 'start reports the master up' "$out" 'ssh master up'
 assert_contains 'start prints how to use it' "$out" 'ssh_master run alpha'
-assert_contains 'the destination is recorded next to the socket' "$(cat "${sock_a}.target")" 'alpha:'
+assert_contains 'the destination is recorded next to the socket' "$(cat "${sock_a}.target")" 'alpha:22'
 assert_eq 'the start lock is released' "$([[ -e "${sock_a}.lock" ]] && echo yes || echo no)" 'no'
 
 run_tool status alpha; out="$run_out"
@@ -195,7 +198,7 @@ assert_exit_0 'status is zero while up' "$last_status"
 assert_contains 'status says up' "$out" 'up'
 
 run_tool list; out="$run_out"
-assert_contains 'list shows the live master' "$out" 'up    alpha:'
+assert_contains 'list shows the live master' "$out" 'up    alpha:22'
 assert_contains 'list shows its socket' "$out" "$sock_a"
 
 run_tool start alpha; out="$run_out"
@@ -204,7 +207,10 @@ assert_contains 'a second start reuses the master' "$out" 'already up'
 assert_eq 'the second start did not open another master' "$(grep -c -- '^-M ' "${work}/ssh.log" || true)" '1'
 
 run_tool -p 2222 start alpha; out="$run_out"
-assert_contains 'an explicit port is not compared with one left to ssh config' "$out" 'already up'
+assert_exit_nonzero 'an explicit port that is not the configured one is refused' "$last_status"
+assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+run_tool -p 22 start alpha; out="$run_out"
+assert_contains 'the configured port named explicitly reuses the master' "$out" 'already up'
 
 # --- run (the fail-closed attach) --------------------------------------------------------------
 : > "${work}/ssh.log"
@@ -216,7 +222,7 @@ assert_contains 'it never becomes a master' "$log" 'ControlMaster=no'
 assert_contains 'a direct fallback could not authenticate' "$log" 'PreferredAuthentications=none'
 assert_contains 'a direct fallback cannot even connect' "$log" 'ProxyCommand=false'
 assert_contains 'the destination follows -- so a command cannot be reparsed as an option' "$log" '-- alpha uname -a'
-assert_not_contains 'no port was recorded, so none is passed' "$log" ' -p '
+assert_contains 'the port recorded at start (the configured one) is passed' "$log" ' -p 22 '
 assert_not_contains 'it did not force a tty' "$log" ' -t '
 
 : > "${work}/ssh.log"
@@ -268,8 +274,20 @@ run_tool -S "$sock_bob" stop carol@alpha; out="$run_out"
 assert_exit_nonzero 'stop for another destination is refused' "$last_status"
 assert_eq 'and the master is still up' "$([[ -f "$(marker_of "$sock_bob")" ]] && echo yes || echo no)" 'yes'
 run_tool -p 3333 start bob@alpha; out="$run_out"
-assert_eq 'a master opened with no explicit port does not conflict with --port' "$last_status" '0'
+assert_exit_nonzero 'a --port that is not the configured one is refused' "$last_status"
 run_tool stop bob@alpha
+
+# A port the ssh config sets is the one recorded, so a later explicit --port is compared with it.
+printf '2200\n' > "${work}/cfgport"
+run_tool start delta; out="$run_out"
+assert_exit_0 'start for a host whose config sets a port succeeds' "$last_status"
+rm -f "${work}/cfgport"
+assert_contains 'the configured port is what is recorded' "$(cat "${home}/.ssh/cm-${hkey}-delta.target")" 'delta:2200'
+run_tool -p 22 run delta id; out="$run_out"
+assert_exit_nonzero 'an explicit port other than the configured one is refused' "$last_status"
+run_tool run delta id; out="$run_out"
+assert_exit_0 'run without --port follows the record' "$last_status"
+run_tool stop delta
 
 # --- a master opened with a port is addressed with it later ------------------------------------
 run_tool -p 2222 start beta; out="$run_out"
@@ -294,7 +312,7 @@ run_tool status beta
 assert_exit_0 'status needs no --port either' "$last_status"
 run_tool list; out="$run_out"
 assert_contains 'list shows both masters' "$out" 'beta:2222'
-assert_contains 'list shows the other one too' "$out" 'alpha:'
+assert_contains 'list shows the other one too' "$out" 'alpha:22'
 
 # --- stop --------------------------------------------------------------------------------------
 run_tool stop alpha; out="$run_out"
@@ -322,15 +340,14 @@ assert_contains 'list marks a dead master down' "$out" 'down  ghost:'
 run_tool stop --all
 assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}-ghost.target" ]] && echo yes || echo no)" 'no'
 run_tool list; out="$run_out"
-assert_eq 'the registry forgot the dead master' "$out" ''
-assert_not_contains 'and no longer lists its socket' "$(cat "$registry")" 'ghost'
+assert_eq 'list no longer shows the dead master' "$out" ''
 
 # --socket outside ~/.ssh is still found by list and stop --all (it is registered, not globbed).
 custom="${work}/custom-cm"
 run_tool -S "$custom" start gamma
 assert_exit_0 'start on a custom socket succeeds' "$last_status"
 run_tool list; out="$run_out"
-assert_contains 'list shows a master on a custom socket' "$out" "up    gamma:  ${custom}"
+assert_contains 'list shows a master on a custom socket' "$out" "up    gamma:22  ${custom}"
 run_tool stop --all; out="$run_out"
 assert_contains 'stop --all closes it' "$out" "closed gamma (${custom})"
 assert_eq 'its marker is gone' "$([[ -f "$(marker_of "$custom")" ]] && echo yes || echo no)" 'no'

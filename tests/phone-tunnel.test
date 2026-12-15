@@ -409,6 +409,15 @@ assert_contains 'the destination follows -- so a command cannot be reparsed as a
 assert_contains 'it targets the remembered user@host and passes the command' "$log" 'u0_a5@127.0.0.1 uname -a'
 assert_not_contains 'it did not force a tty' "$log" ' -t '
 
+# Something else was started on the phone's socket: its record names another destination.
+printf 'someone@10.9.9.9:8022\n' > "${home}/.ssh/cm-termux-${hkey}.target"
+: > "${work}/ssh.log"
+run_via echo hi; out="$run_out"
+assert_exit_nonzero 'a socket that serves another destination is not used' "$last_status"
+assert_contains 'the refusal names what the socket serves' "$out" 'someone@10.9.9.9'
+assert_eq 'the command was not run' "$(grep -c 'echo hi' "${work}/ssh.log" || true)" '0'
+rm -f "${home}/.ssh/cm-termux-${hkey}.target"
+
 : > "${work}/ssh.log"
 # The master vanishes between the check and ssh attaching: ssh fails with 255 -> exit 3.
 : > "${work}/master"; : > "${work}/vanish"

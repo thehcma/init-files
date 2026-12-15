@@ -151,9 +151,21 @@ ssh_master_target_save()
     printf '%s\n' "$2" > "${1}.target"
 }
 
+# The port ssh will connect to for TARGET: PORT when given, else what ssh's configuration says
+# (`ssh -G` reads the config and connects to nothing). Empty when that cannot be read.
+ssh_master_effective_port()
+{
+    local target="$1" port="${2:-}"
+    if [[ -n "$port" ]]; then
+        printf '%s\n' "$port"
+        return 0
+    fi
+    ssh -G "$target" 2> /dev/null | awk '$1 == "port" { print $2; exit }' || true
+}
+
 # True when two "<target>:<port>" records name the same destination: the same target, and the
-# same port unless one of them left it to ssh's own configuration (empty), where the effective
-# port cannot be compared from here.
+# same port. A port that is empty on either side (a caller that has not named one, or an `ssh -G`
+# that could not be read) matches any.
 ssh_master_same_destination()
 {
     local a_target="${1%:*}" a_port="${1##*:}" b_target="${2%:*}" b_port="${2##*:}"
@@ -243,12 +255,17 @@ ssh_master_start_locked()
 # opens the master (for the hint). Exit 3 means the master is down.
 ssh_master_attach()
 {
-    local label="$1" socket="$2" target="$3" port="$4" force_tty="$5" rc=0 noun
+    local label="$1" socket="$2" target="$3" port="$4" force_tty="$5" rc=0 noun up_target
     shift 5
     noun="${ssh_master_noun:-master connection to ${target}}"
     if ! ssh_master_up "$socket" "$target" "$port"; then
         init_files_die 3 "the ${noun} is down (socket ${socket}) — start it with: ${label}"
     fi
+    # A mux client ignores the destination it is given, so a socket whose record names another
+    # destination (something else was started on it) must not run this command. No record
+    # (a master someone else opened) is not checked.
+    up_target="$(ssh_master_target_get "$socket")"
+    if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "${label%% *}" "$socket" "$up_target" "${target}:${port}"; fi
     # ControlMaster=no + ProxyCommand=false + PreferredAuthentications=none: ride the existing
     # master only. A mux client neither dials nor authenticates, so these cost nothing; if the
     # master vanished between the check and here, the transport fails at once (no TCP connect, no

@@ -84,35 +84,25 @@ ssh_master_registry_add()
     local file
     file="$(ssh_master_registry_file)"
     mkdir -p "${file%/*}"
+    # Already there: leave the file alone (a racing duplicate is harmless, readers deduplicate).
+    if [[ -r "$file" ]] && grep -qxF -- "$1" "$file"; then return 0; fi
     printf '%s\n' "$1" >> "$file"
 }
 
-# Registered sockets that still have a record, each once. Entries whose record is gone (stopped, or
-# the master died and was stopped) are dropped from the file here.
+# Registered sockets that still have a record, each once. The file is append-only and never
+# rewritten, so a concurrent start cannot lose its entry; entries whose record is gone (stopped)
+# are skipped here instead of pruned.
 ssh_master_known_sockets()
 {
-    local file sock keep="" stale=0 tmp
+    local file sock seen=$'\n'
     file="$(ssh_master_registry_file)"
     [[ -r "$file" ]] || return 0
     while IFS= read -r sock; do
-        if [[ -z "$sock" || "$keep" == *$'\n'"${sock}"$'\n'* ]]; then
-            stale=1
-        elif [[ -e "${sock}.target" ]]; then
-            keep+=$'\n'"${sock}"$'\n'
-            printf '%s\n' "$sock"
-        else
-            stale=1
+        if [[ -n "$sock" && "$seen" != *$'\n'"${sock}"$'\n'* ]]; then
+            seen+="${sock}"$'\n'
+            if [[ -e "${sock}.target" ]]; then printf '%s\n' "$sock"; fi
         fi
     done < "$file"
-    if (( stale == 1 )); then
-        tmp="$(mktemp "${file}.XXXXXX")"
-        # Rewritten from what was kept; a failed rewrite only leaves the stale entries for next time.
-        if printf '%s' "$keep" | sed '/^$/d' > "$tmp"; then
-            mv -f "$tmp" "$file" || rm -f "$tmp"
-        else
-            rm -f "$tmp"
-        fi
-    fi
     return 0
 }
 
@@ -126,7 +116,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 rec rec_port up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -286,7 +276,10 @@ ssh_master_main()
         return 0
     fi
 
-    ssh_master_start_locked ssh_master "$socket" "$host" "$port" || start_rc=$?
+    # Record the port ssh will really use (the config's when none was given), so a later explicit
+    # --port is compared with it instead of matching anything.
+    rec_port="$(ssh_master_effective_port "$host" "$port")"
+    ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" || start_rc=$?
     ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
     if (( start_rc == 10 )); then
         printf 'ssh master for %s already up (socket %s)\n' "$host" "$socket"
