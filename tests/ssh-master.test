@@ -305,6 +305,8 @@ assert_contains 'the refusal names the recorded port' "$out" 'beta:2222'
 run_tool -p 3333 start beta; out="$run_out"
 assert_exit_nonzero 'a start with another explicit port is not silently reused' "$last_status"
 assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+run_tool -n start beta; out="$run_out"
+assert_contains 'a plain start passes the live master'\''s port to ssh, so the record matches the connection' "$out" '-p 2222'
 run_tool start beta; out="$run_out"
 assert_exit_0 'a start that names no port is accepted for a master opened with one' "$last_status"
 assert_contains 'and reuses it' "$out" 'ssh master for beta already up'
@@ -334,7 +336,7 @@ run_tool stop --all; out="$run_out"
 assert_contains 'stop --all with nothing up says so' "$out" 'no ssh master was running'
 
 # A registered master that died (record left behind) shows as down; stop --all drops its record, and
-# the registry forgets it.
+# list skips the entry from then on (the registry file is append-only and keeps the line).
 registry="${home}/.config/init-files/ssh-master.${hkey}"
 printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}-ghost.target"
 printf '%s\n' "${home}/.ssh/cm-${hkey}-ghost" >> "$registry"

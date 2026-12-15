@@ -116,7 +116,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec rec_port up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -268,7 +268,21 @@ ssh_master_main()
         # With --batch the key must already be in ssh-agent; otherwise ssh asks for its passphrase.
         ssh_master_check_identity "$identity" "$print_only" "$batch"
     fi
-    ssh_master_build_cmd "$socket" "$persist" "$port" "$host" "$identity" "$batch"
+    # The port a master opened now will really use, recorded as such: the one given, else the live
+    # master's recorded one (a plain start after `start -p 2222` reuses it; it is also passed to ssh
+    # so the record cannot differ from the connection if that master expires before the lock), else
+    # the one ssh's configuration names.
+    rec_port="$port"
+    port_for_cmd="$port"
+    if [[ -z "$rec_port" && -n "$up_target" ]]; then
+        ssh_master_split_record "$up_target"
+        if [[ "$ssh_master_rec_target" == "$host" ]] && ssh_master_up "$socket" "$host" "$ssh_master_rec_port"; then
+            rec_port="$ssh_master_rec_port"
+            port_for_cmd="$rec_port"
+        fi
+    fi
+    if [[ -z "$rec_port" ]]; then rec_port="$(ssh_master_effective_port "$host" "")"; fi
+    ssh_master_build_cmd "$socket" "$persist" "$port_for_cmd" "$host" "$identity" "$batch"
     if (( print_only == 1 )); then
         # shellcheck disable=SC2154  # assigned by ssh_master_build_cmd in lib/ssh_master
         printf '%q ' "${ssh_master_cmd[@]}"
@@ -276,18 +290,6 @@ ssh_master_main()
         return 0
     fi
 
-    # Record the port ssh will really use (the config's when none was given), so a later explicit
-    # --port is compared with it instead of matching anything.
-    # With no --port and a live master already on this socket for the same host, that master's
-    # recorded port is the answer: a plain start after `start -p 2222` reuses it.
-    rec_port=""
-    if [[ -z "$port" && -n "$up_target" ]]; then
-        ssh_master_split_record "$up_target"
-        if [[ "$ssh_master_rec_target" == "$host" ]] && ssh_master_up "$socket" "$host" "$ssh_master_rec_port"; then
-            rec_port="$ssh_master_rec_port"
-        fi
-    fi
-    if [[ -z "$rec_port" ]]; then rec_port="$(ssh_master_effective_port "$host" "$port")"; fi
     ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" || start_rc=$?
     ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
     if (( start_rc == 10 )); then
