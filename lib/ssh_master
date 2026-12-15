@@ -109,10 +109,11 @@ ssh_master_socket_path_ok()
     (( ${#1} <= 86 ))
 }
 
-# "<uid> <octal mode>" of PATH (GNU stat first, then BSD/macOS stat).
+# "<uid> <octal mode>" of what PATH points at (-L: a symlinked directory such as a ~/.ssh kept on
+# another volume is judged by its target, not by the link's own 0777). GNU stat first, then BSD/macOS.
 ssh_master_stat_owner_mode()
 {
-    stat -c '%u %a' -- "$1" 2> /dev/null || stat -f '%u %Lp' "$1" 2> /dev/null
+    stat -L -c '%u %a' -- "$1" 2> /dev/null || stat -L -f '%u %Lp' "$1" 2> /dev/null
 }
 
 # A socket is only trusted in a directory this user owns and nobody else can write to, and when the

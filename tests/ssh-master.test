@@ -504,6 +504,23 @@ chmod 755 "$shared_dir"
 run_tool -S "${shared_dir}/s" start alpha
 assert_exit_0 'the same directory without group/other write is fine' "$last_status"
 run_tool -S "${shared_dir}/s" stop alpha
+# A symlinked directory (a ~/.ssh kept elsewhere) is judged by its target, not by the link's own mode.
+real_dir="${work}/real-dir"
+mkdir "$real_dir"
+chmod 700 "$real_dir"
+ln -s "$real_dir" "${work}/dir-link"
+run_tool -S "${work}/dir-link/s" start alpha
+assert_exit_0 'a socket in a symlink to a private directory is accepted' "$last_status"
+run_tool -S "${work}/dir-link/s" run alpha id
+assert_exit_0 'and so is run over it' "$last_status"
+run_tool -S "${work}/dir-link/s" stop alpha
+open_dir="${work}/open-dir"
+mkdir "$open_dir"
+chmod 777 "$open_dir"
+ln -s "$open_dir" "${work}/open-link"
+run_tool -S "${work}/open-link/s" status alpha; out="$run_out"
+assert_exit_nonzero 'a symlink to a directory others can write is still refused' "$last_status"
+assert_contains 'with the reason' "$out" 'not owned by you or can be written by others'
 real_sock="${work}/real-sock"
 ln -s "$real_sock" "${work}/link-sock"
 run_tool -S "${work}/link-sock" status alpha; out="$run_out"
