@@ -488,6 +488,33 @@ run_tool -S "${work}/cm-%h" start alpha; out="$run_out"
 assert_exit_nonzero 'a socket path with a % token is refused' "$last_status"
 assert_contains 'the refusal says why' "$out" '%'
 
+# --- an untrusted socket location is refused before anything is probed or run ---------------------
+shared_dir="${work}/shared"
+mkdir "$shared_dir"
+chmod 777 "$shared_dir"
+: > "${work}/ssh.log"
+for act in "start alpha" "status alpha" "run alpha id" "stop alpha"; do
+    # shellcheck disable=SC2086  # the action and host are two words on purpose
+    run_tool -S "${shared_dir}/s" $act; out="$run_out"
+    assert_exit_nonzero "${act%% *} on a socket in a directory others can write is refused" "$last_status"
+    assert_contains "the ${act%% *} refusal says why" "$out" 'not owned by you or can be written by others'
+done
+assert_eq 'ssh was never invoked for any of them' "$(grep -c -- '-O check\|-M ' "${work}/ssh.log" || true)" '0'
+chmod 755 "$shared_dir"
+run_tool -S "${shared_dir}/s" start alpha
+assert_exit_0 'the same directory without group/other write is fine' "$last_status"
+run_tool -S "${shared_dir}/s" stop alpha
+real_sock="${work}/real-sock"
+ln -s "$real_sock" "${work}/link-sock"
+run_tool -S "${work}/link-sock" status alpha; out="$run_out"
+assert_exit_nonzero 'a symlinked socket path is refused' "$last_status"
+assert_contains 'and the refusal names the symlink' "$out" 'symlink'
+printf '%s\n' "${work}/link-sock" >> "$registry"
+printf 'alpha:22\n' > "${work}/link-sock.target"
+run_tool list; out="$run_out"
+assert_contains 'list reports an untrusted registered socket instead of probing it' "$out" 'untrusted socket'
+rm -f "${work}/link-sock" "${work}/link-sock.target"
+
 # --- hosts whose names end like the files next to a socket ---------------------------------------
 run_tool start omega; run_tool start omega.target; run_tool start omega.lock
 for h in omega omega.target omega.lock; do

@@ -109,12 +109,44 @@ ssh_master_socket_path_ok()
     (( ${#1} <= 86 ))
 }
 
+# "<uid> <octal mode>" of PATH (GNU stat first, then BSD/macOS stat).
+ssh_master_stat_owner_mode()
+{
+    stat -c '%u %a' -- "$1" 2> /dev/null || stat -f '%u %Lp' "$1" 2> /dev/null
+}
+
+# A socket is only trusted in a directory this user owns and nobody else can write to, and when the
+# socket path itself is not a symlink: ssh connects to whatever stands at the path, and a client
+# running as the owner is not stopped by the socket's 0600 mode, so a planted symlink (or a
+# planted socket) in a shared directory would make this library act on another master. A directory
+# that does not exist yet passes (start creates it 0700).
+ssh_master_socket_trusted()
+{
+    local socket="$1" dir="${1%/*}" om owner mode
+    [[ -n "$dir" ]] || dir=/
+    if [[ -L "$socket" ]]; then return 1; fi
+    [[ -d "$dir" ]] || return 0
+    om="$(ssh_master_stat_owner_mode "$dir")" || return 1
+    owner="${om%% *}"
+    mode="${om##* }"
+    [[ "$owner" == "$(id -u)" ]] || return 1
+    (( (8#$mode & 8#022) == 0 ))
+}
+
+# Stops the run when the socket is not trusted (see ssh_master_socket_trusted).
+ssh_master_require_trusted_socket()
+{
+    ssh_master_socket_trusted "$1" \
+        || init_files_die 2 "refusing ${1}: it is a symlink, or its directory is not owned by you or can be written by others (use a --socket in a directory only you can write, such as ~/.ssh)"
+}
+
 # True when the master behind SOCKET is alive. TARGET only labels the check (the socket decides);
 # PORT is passed along only when given.
 ssh_master_up()
 {
     local socket="$1" target="${2:-master}" port="${3:-}"
     local -a args=(-S "$socket" -O check)
+    ssh_master_require_trusted_socket "$socket"
     if [[ -n "$port" ]]; then args+=(-p "$port"); fi
     # shellcheck disable=SC2029  # -O check runs no remote command; $target is only the destination
     ssh "${args[@]}" -- "$target" > /dev/null 2>&1

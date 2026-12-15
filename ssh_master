@@ -191,6 +191,10 @@ ssh_master_main()
             [[ -z "$host" ]] || init_files_die "list takes no HOST"
             while IFS= read -r sock; do
                 [[ -n "$sock" ]] || continue
+                if ! ssh_master_socket_trusted "$sock"; then
+                    printf 'bad   %s  %s\n' "untrusted socket" "$sock"
+                    continue
+                fi
                 rec="$(ssh_master_target_get "$sock")"
                 if ! ssh_master_record_ok "$rec"; then
                     printf 'bad   %s  %s\n' "$rec" "$sock"
@@ -210,6 +214,10 @@ ssh_master_main()
                 [[ -z "$host" ]] || init_files_die "stop takes HOST or --all, not both"
                 while IFS= read -r sock; do
                     [[ -n "$sock" ]] || continue
+                    if ! ssh_master_socket_trusted "$sock"; then
+                        init_files_warn "skipping ${sock}: it is a symlink or its directory is not yours alone"
+                        continue
+                    fi
                     rec="$(ssh_master_target_get "$sock")"
                     if ! ssh_master_record_ok "$rec"; then
                         init_files_warn "skipping ${sock}: its record is not valid (${rec})"
