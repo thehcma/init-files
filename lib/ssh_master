@@ -176,12 +176,12 @@ ssh_master_same_destination()
 }
 
 # Refuse to reuse the master on SOCKET (opened for UP_TARGET) for a different WANT_TARGET.
-# Args: label socket up_target want_target (both "<target>:<port>") [stop_arg], where stop_arg is
-# what to give `<label> stop` to close the one that is up.
+# Args: label socket up_target want_target (both "<target>:<port>") [stop_cmd], where stop_cmd is
+# the exact command that closes the one that is up (default: `<label> stop`).
 ssh_master_reuse_ok()
 {
     ssh_master_same_destination "$3" "$4" && return 0
-    init_files_die 2 "a tunnel to ${3} is already up on ${2}, not the requested ${4}; run \`${1} stop${5:+ $5}\` first or pass another --socket"
+    init_files_die 2 "a tunnel to ${3} is already up on ${2}, not the requested ${4}; run \`${5:-${1} stop}\` first or pass another --socket"
 }
 
 # Build the ssh command that opens a master into ssh_master_cmd.
@@ -218,12 +218,13 @@ ssh_master_cleanup()
 
 # Start the master in ssh_master_cmd (see ssh_master_build_cmd) for TARGET on SOCKET, under a
 # per-socket lock so a concurrent start cannot have its live master socket unlinked (mkdir is the
-# portable atomic lock). Args: label socket target port. Returns 0 once a master is up and
+# portable atomic lock). Args: label socket target port [stop_cmd] (the command a refusal tells the
+# user to run to close the master that is in the way). Returns 0 once a master is up and
 # recorded, 10 when one for the same TARGET:PORT already was (nothing started). Any other problem
 # stops the run through init_files_die.
 ssh_master_start_locked()
 {
-    local label="$1" socket="$2" target="$3" port="$4" up_target dir rc=0
+    local label="$1" socket="$2" target="$3" port="$4" stop_cmd="${5:-}" up_target dir rc=0
     dir="${socket%/*}"
     if [[ -n "$dir" && ! -d "$dir" ]]; then
         (umask 077 && mkdir -p "$dir") || init_files_die "cannot create ${dir}"
@@ -234,7 +235,7 @@ ssh_master_start_locked()
     ssh_master_lock="${socket}.lock"
     if ssh_master_up "$socket" "$target" "$port"; then
         up_target="$(ssh_master_target_get "$socket")"
-        if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "$label" "$socket" "$up_target" "${target}:${port}"; fi
+        if [[ -n "$up_target" ]]; then ssh_master_reuse_ok "$label" "$socket" "$up_target" "${target}:${port}" "$stop_cmd"; fi
         rc=10
     else
         # Only a socket whose master is confirmed dead (under the lock) is a leftover to remove.

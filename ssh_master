@@ -116,7 +116,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd up_target sock ran=0 start_rc=0
+    local batch=0 tty=0 print_only=0 all=0 rec rec_port port_for_cmd stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -231,12 +231,18 @@ ssh_master_main()
     # serves another host (or another explicit port) is refused; otherwise the master is addressed
     # the way it was opened, so a later stop / run / status needs no --port again.
     up_target="$(ssh_master_target_get "$socket")"
+    # The command a refusal offers for closing whatever is on this socket: it names the socket, which
+    # the default for the recorded host would not be on a --socket.
+    stop_hint=""
+    if [[ -n "$up_target" ]]; then
+        printf -v stop_hint 'ssh_master -S %q stop %s' "$socket" "${up_target%:*}"
+    fi
     if [[ -n "$up_target" && "$action" != start ]]; then
         ssh_master_split_record "$up_target"
         # A record whose master is gone is stale and says nothing about the socket: only a live
         # master is checked (status then reports down, stop clears the record, run exits 3).
         if ssh_master_up "$socket" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
-            ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}" "$ssh_master_rec_target"
+            ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}" "$stop_hint"
             if [[ -z "$port" ]]; then port="$ssh_master_rec_port"; fi
         fi
     fi
@@ -294,7 +300,7 @@ ssh_master_main()
         return 0
     fi
 
-    ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" || start_rc=$?
+    ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" "$stop_hint" || start_rc=$?
     ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
     if (( start_rc == 10 )); then
         printf 'ssh master for %s already up (socket %s)\n' "$host" "$socket"

@@ -208,7 +208,7 @@ assert_eq 'the second start did not open another master' "$(grep -c -- '^-M ' "$
 
 run_tool -p 2222 start alpha; out="$run_out"
 assert_exit_nonzero 'an explicit port that is not the configured one is refused' "$last_status"
-assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+assert_contains 'the mismatch says how to stop the one in the way' "$out" 'stop alpha'
 run_tool -p 022 start alpha; out="$run_out"
 assert_exit_0 'a zero-padded spelling of the configured port is the same port' "$last_status"
 assert_contains 'and reuses the master' "$out" 'ssh master for alpha already up'
@@ -271,7 +271,7 @@ sock_bob="${home}/.ssh/cm-${hkey}-bob+alpha"
 run_tool -S "$sock_bob" run carol@alpha whoami; out="$run_out"
 assert_exit_nonzero 'run on a socket that serves another user is refused' "$last_status"
 assert_contains 'the refusal names the destination the socket serves' "$out" 'bob@alpha'
-assert_contains 'and the command that closes it' "$out" 'ssh_master stop bob@alpha'
+assert_contains 'and the command that closes it' "$out" "ssh_master -S ${sock_bob} stop bob@alpha"
 assert_eq 'nothing was run' "$(grep -c whoami "${work}/ssh.log" || true)" '0'
 run_tool -S "$sock_bob" status carol@alpha
 assert_exit_nonzero 'status for another destination is refused too' "$last_status"
@@ -293,6 +293,37 @@ assert_exit_nonzero 'an explicit port other than the configured one is refused' 
 run_tool run delta id; out="$run_out"
 assert_exit_0 'run without --port follows the record' "$last_status"
 run_tool stop delta
+
+# The refusal's own hint must work as printed: run it and the master in the way is closed.
+run_hint()
+{
+    local hint
+    # shellcheck disable=SC2016  # the backticks are literal text in the message, not a substitution
+    hint="$(sed -n 's/.*run `\(.*\)` first.*/\1/p' <<< "$1" | head -n 1)"
+    [[ -n "$hint" ]] || return 1
+    # The hint is a command line for this tool; run it under the same stubs.
+    set +e
+    run_out="$(eval "env PATH=\"${stubs}:${PATH}\" HOME=\"$home\" ${hint/ssh_master/\"$tool\"}" 2>&1 < /dev/null)"
+    last_status=$?
+    set -e
+}
+run_tool start bob@alpha
+run_tool -S "$sock_bob" -p 3333 start bob@alpha; out="$run_out"
+assert_exit_nonzero 'a mismatched start is refused' "$last_status"
+assert_contains 'its hint names the socket and the destination' "$out" "ssh_master -S ${sock_bob} stop bob@alpha"
+run_hint "$out"
+assert_exit_0 'the hint a refused start prints can be run' "$last_status"
+assert_contains 'and it closes the master in the way' "$run_out" 'closed'
+assert_eq 'the master is gone' "$([[ -f "$(marker_of "$sock_bob")" ]] && echo yes || echo no)" 'no'
+
+custom_h="${work}/custom-hint"
+run_tool -S "$custom_h" start zeta
+run_tool -S "$custom_h" run eta id; out="$run_out"
+assert_exit_nonzero 'run for another host on a custom socket is refused' "$last_status"
+run_hint "$out"
+assert_exit_0 'the hint for a custom socket can be run' "$last_status"
+assert_eq 'it closed the custom-socket master, not the default one for that host' "$([[ -f "$(marker_of "$custom_h")" ]] && echo yes || echo no)" 'no'
+run_tool start bob@alpha
 
 # A record whose master is gone says nothing about the socket: down / not running / exit 3, never a
 # refusal that claims a tunnel is up.
@@ -322,7 +353,7 @@ assert_exit_nonzero 'an explicit port that disagrees with the master is refused'
 assert_contains 'the refusal names the recorded port' "$out" 'beta:2222'
 run_tool -p 3333 start beta; out="$run_out"
 assert_exit_nonzero 'a start with another explicit port is not silently reused' "$last_status"
-assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+assert_contains 'the mismatch says how to stop the one in the way' "$out" 'stop beta'
 run_tool -n start beta; out="$run_out"
 assert_contains 'a plain start passes the live master'\''s port to ssh, so the record matches the connection' "$out" '-p 2222'
 run_tool start beta; out="$run_out"
