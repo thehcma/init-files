@@ -210,7 +210,8 @@ run_tool -p 2222 start alpha; out="$run_out"
 assert_exit_nonzero 'an explicit port that is not the configured one is refused' "$last_status"
 assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
 run_tool -p 22 start alpha; out="$run_out"
-assert_contains 'the configured port named explicitly reuses the master' "$out" 'already up'
+assert_exit_0 'the configured port named explicitly is accepted' "$last_status"
+assert_contains 'and reuses the master' "$out" 'ssh master for alpha already up'
 
 # --- run (the fail-closed attach) --------------------------------------------------------------
 : > "${work}/ssh.log"
@@ -305,9 +306,11 @@ run_tool -p 3333 start beta; out="$run_out"
 assert_exit_nonzero 'a start with another explicit port is not silently reused' "$last_status"
 assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
 run_tool start beta; out="$run_out"
-assert_contains 'a start that leaves the port to ssh config reuses the master' "$out" 'already up'
+assert_exit_0 'a start that names no port is accepted for a master opened with one' "$last_status"
+assert_contains 'and reuses it' "$out" 'ssh master for beta already up'
 run_tool -p 2222 start beta; out="$run_out"
-assert_contains 'the same explicit port reuses it too' "$out" 'already up'
+assert_exit_0 'the same explicit port is accepted' "$last_status"
+assert_contains 'and reuses the master' "$out" 'ssh master for beta already up'
 run_tool status beta
 assert_exit_0 'status needs no --port either' "$last_status"
 run_tool list; out="$run_out"

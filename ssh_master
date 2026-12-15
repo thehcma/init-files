@@ -278,7 +278,16 @@ ssh_master_main()
 
     # Record the port ssh will really use (the config's when none was given), so a later explicit
     # --port is compared with it instead of matching anything.
-    rec_port="$(ssh_master_effective_port "$host" "$port")"
+    # With no --port and a live master already on this socket for the same host, that master's
+    # recorded port is the answer: a plain start after `start -p 2222` reuses it.
+    rec_port=""
+    if [[ -z "$port" && -n "$up_target" ]]; then
+        ssh_master_split_record "$up_target"
+        if [[ "$ssh_master_rec_target" == "$host" ]] && ssh_master_up "$socket" "$host" "$ssh_master_rec_port"; then
+            rec_port="$ssh_master_rec_port"
+        fi
+    fi
+    if [[ -z "$rec_port" ]]; then rec_port="$(ssh_master_effective_port "$host" "$port")"; fi
     ssh_master_start_locked ssh_master "$socket" "$host" "$rec_port" || start_rc=$?
     ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
     if (( start_rc == 10 )); then
