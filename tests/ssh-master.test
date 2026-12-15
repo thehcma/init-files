@@ -140,6 +140,11 @@ assert_exit_nonzero 'a socket named like a record is rejected' "$last_status"
 run_tool -S "${work}/$(printf 'x%.0s' {1..90})" start alpha; out="$run_out"
 assert_exit_nonzero 'a socket path too long for a Unix socket is rejected' "$last_status"
 assert_contains 'the long path error says so' "$out" 'too long'
+# 50 two-byte characters are 50 characters but 100 bytes: too long for a Unix socket all the same.
+multibyte="$(printf 'é%.0s' {1..50})"
+run_tool -S "${work}/${multibyte}" start alpha; out="$run_out"
+assert_exit_nonzero 'a socket path that is short in characters but long in bytes is refused' "$last_status"
+assert_contains 'and the refusal says too long' "$out" 'too long'
 run_tool start alpha extra; out="$run_out"
 assert_exit_nonzero 'a stray argument to start is rejected' "$last_status"
 run_tool list alpha; out="$run_out"

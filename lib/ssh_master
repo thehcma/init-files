@@ -103,10 +103,13 @@ ssh_master_valid_persist()
 
 # ssh makes the listening socket as "<path>.<16 random chars>" and renames it, and a Unix socket
 # path tops out at 104 bytes on macOS (108 on Linux). Longer fails inside ssh with a bare
-# "too long for Unix domain socket".
+# "too long for Unix domain socket". The limit is in bytes: ${#1} counts characters in a UTF-8
+# locale, so a path with multibyte characters would pass and still be too long.
 ssh_master_socket_path_ok()
 {
-    (( ${#1} <= 86 ))
+    local bytes
+    bytes="$(printf '%s' "$1" | LC_ALL=C wc -c)"
+    (( bytes <= 86 ))
 }
 
 # "<uid> <octal mode>" of what PATH points at (-L: a symlinked directory such as a ~/.ssh kept on

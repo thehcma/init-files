@@ -254,7 +254,7 @@ ssh_master_main()
         return 0
     fi
     if ! ssh_master_socket_path_ok "$socket"; then
-        init_files_die "socket path is too long for a Unix socket (${#socket} > 86): ${socket} — pass a shorter --socket"
+        init_files_die "socket path is too long for a Unix socket (over 86 bytes): ${socket} — pass a shorter --socket"
     fi
 
     # A mux client ignores the destination it is given and rides whatever master owns the socket, so
