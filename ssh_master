@@ -45,7 +45,8 @@ Options:
   -p, --port PORT     ssh port (default: what your ssh config says)
   -i, --identity KEY  private key to authenticate with (absolute path, mode 0600)
       --like HOST     use the key your ssh config gives HOST
-      --batch         key only and never prompt: the key must already be in ssh-agent
+      --batch         key only, never prompt: the key must be usable without a prompt (loaded in
+                      ssh-agent; with -i / --like that is checked first and the ssh-add command given)
   -t, --persist TIME  how long the master outlives its last client (default: 4h; e.g. 90m, 8h, 2d)
       --tty           with run: force a pseudo-terminal
   -n, --print         with start: print the ssh command instead of running it
@@ -70,14 +71,49 @@ ssh_master_default_socket_for()
     printf '%s\n' "$path"
 }
 
-# Every socket this tool opened on this machine (one ".target" record each).
+# Sockets this tool started on this machine, wherever they live (a --socket outside ~/.ssh counts).
+# One path per line in a per-host file: a name glob on ~/.ssh would also match another machine's
+# sockets on a shared home (host "mac" vs "mac-mini"), and would miss --socket paths.
+ssh_master_registry_file()
+{
+    printf '%s/init-files/ssh-master.%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}" "$ssh_master_host_key"
+}
+
+ssh_master_registry_add()
+{
+    local file
+    file="$(ssh_master_registry_file)"
+    mkdir -p "${file%/*}"
+    printf '%s\n' "$1" >> "$file"
+}
+
+# Registered sockets that still have a record, each once. Entries whose record is gone (stopped, or
+# the master died and was stopped) are dropped from the file here.
 ssh_master_known_sockets()
 {
-    local rec
-    for rec in "${HOME}/.ssh/cm-${ssh_master_host_key}-"*.target; do
-        [[ -e "$rec" ]] || continue
-        printf '%s\n' "${rec%.target}"
-    done
+    local file sock keep="" stale=0 tmp
+    file="$(ssh_master_registry_file)"
+    [[ -r "$file" ]] || return 0
+    while IFS= read -r sock; do
+        if [[ -z "$sock" || "$keep" == *$'\n'"${sock}"$'\n'* ]]; then
+            stale=1
+        elif [[ -e "${sock}.target" ]]; then
+            keep+=$'\n'"${sock}"$'\n'
+            printf '%s\n' "$sock"
+        else
+            stale=1
+        fi
+    done < "$file"
+    if (( stale == 1 )); then
+        tmp="$(mktemp "${file}.XXXXXX")"
+        # Rewritten from what was kept; a failed rewrite only leaves the stale entries for next time.
+        if printf '%s' "$keep" | sed '/^$/d' > "$tmp"; then
+            mv -f "$tmp" "$file" || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+    return 0
 }
 
 # "TARGET" and "PORT" from a recorded "TARGET:PORT" (port may be empty).
@@ -198,12 +234,17 @@ ssh_master_main()
         init_files_die "socket path is too long for a Unix socket (${#socket} > 86): ${socket} — pass a shorter --socket"
     fi
 
-    # A running master is addressed the way it was opened, so a later stop/run/status needs no
-    # --port again; an explicit --port that disagrees is the caller's mistake and is reported.
+    # A mux client ignores the destination it is given and rides whatever master owns the socket, so
+    # the recorded destination is the only guard against acting on the wrong host. A socket that
+    # serves another host (or another explicit port) is refused; otherwise the master is addressed
+    # the way it was opened, so a later stop / run / status needs no --port again.
     up_target="$(ssh_master_target_get "$socket")"
-    if [[ -n "$up_target" && -z "$port" && "$action" != start ]]; then
-        ssh_master_split_record "$up_target"
-        port="$ssh_master_rec_port"
+    if [[ -n "$up_target" && "$action" != start ]]; then
+        ssh_master_reuse_ok ssh_master "$socket" "$up_target" "${host}:${port}"
+        if [[ -z "$port" ]]; then
+            ssh_master_split_record "$up_target"
+            port="$ssh_master_rec_port"
+        fi
     fi
 
     case "$action" in
@@ -246,6 +287,7 @@ ssh_master_main()
     fi
 
     ssh_master_start_locked ssh_master "$socket" "$host" "$port" || start_rc=$?
+    ssh_master_registry_add "$socket" || init_files_warn "could not register ${socket}; list and stop --all will not see it"
     if (( start_rc == 10 )); then
         printf 'ssh master for %s already up (socket %s)\n' "$host" "$socket"
         return 0

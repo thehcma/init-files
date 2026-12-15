@@ -151,11 +151,21 @@ ssh_master_target_save()
     printf '%s\n' "$2" > "${1}.target"
 }
 
+# True when two "<target>:<port>" records name the same destination: the same target, and the
+# same port unless one of them left it to ssh's own configuration (empty), where the effective
+# port cannot be compared from here.
+ssh_master_same_destination()
+{
+    local a_target="${1%:*}" a_port="${1##*:}" b_target="${2%:*}" b_port="${2##*:}"
+    [[ "$a_target" == "$b_target" ]] || return 1
+    [[ -z "$a_port" || -z "$b_port" || "$a_port" == "$b_port" ]]
+}
+
 # Refuse to reuse the master on SOCKET (opened for UP_TARGET) for a different WANT_TARGET.
-# Args: label socket up_target want_target.
+# Args: label socket up_target want_target (both "<target>:<port>").
 ssh_master_reuse_ok()
 {
-    [[ "$3" == "$4" ]] && return 0
+    ssh_master_same_destination "$3" "$4" && return 0
     init_files_die 2 "a tunnel to ${3} is already up on ${2}, not the requested ${4}; run \`${1} stop\` first or pass another --socket"
 }
 
@@ -217,7 +227,12 @@ ssh_master_start_locked()
         "${ssh_master_cmd[@]}" || init_files_die "ssh to ${target} failed"
         ssh_master_up "$socket" "$target" "$port" \
             || init_files_die "master connection did not come up (socket ${socket})"
-        ssh_master_target_save "$socket" "${target}:${port}"
+        # Under `cmd || ...` errexit is off in here, so check the write: a live master with no
+        # record would later be addressed as whatever the caller names.
+        if ! ssh_master_target_save "$socket" "${target}:${port}" 2> /dev/null; then
+            ssh_master_stop "$socket" "$target" "$port" || true
+            init_files_die "cannot record the destination in ${socket}.target; closed the master again"
+        fi
     fi
     ssh_master_cleanup
     return "$rc"

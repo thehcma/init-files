@@ -496,37 +496,22 @@ whether they are registered, retired or never registered.
 
 ## SSH control masters (`ssh_master`)
 
-A **control master** (OpenSSH `ControlMaster`; the socket it listens on is the `ControlPath`) is one persistent, authenticated
-connection that later `ssh`, `scp`, `rsync` or `git` runs to the same host ride, with no new handshake and no new
-password / passphrase / 2FA prompt. `ssh_master` opens, inspects, uses and closes them for **any** host; a bashrc wrapper of the same
-name calls the script in the clone.
+A **control master** (OpenSSH `ControlMaster`; the socket it listens on is the `ControlPath`) is one persistent, authenticated connection that later `ssh`, `scp`, `rsync` or `git` runs to the same host ride, with no new handshake and no new password, passphrase or 2FA prompt. `ssh_master` opens, inspects, uses and closes them for **any** host; a bashrc wrapper of the same name calls the script in the clone.
 
 ```bash
 ssh_master start myserver          # authenticates once (prompts on the terminal); stays up 4h after its last client
 ssh_master run myserver uname -a   # one command over it; no COMMAND = an interactive shell (--tty forces a tty)
 ssh -S "$(ssh_master socket myserver)" myserver   # or point any ssh-family tool at the socket
 ssh_master status myserver         # exit 0 up, 1 down
-ssh_master list                    # every master this tool opened on this machine
+ssh_master list                    # every master this tool started on this machine
 ssh_master stop myserver           # or: ssh_master stop --all
 ```
 
-`HOST` is anything `ssh` accepts: a name from your ssh config (its `User`, `Port` and `IdentityFile` then apply), a DNS name,
-an IPv4, or `USER@HOST`. `-p PORT`, `-i KEY` / `--like HOST` (the key your ssh config gives that host), `-t TIME` (persist window,
-`90m` / `8h` / `2d`) and `-S PATH` override the defaults; `-n` prints the `ssh` command instead of running it. `--batch` makes the
-start key-only and non-prompting (the key must already be in `ssh-agent`, with the exact `ssh-add` command given if not), which
-is what an agent with no terminal needs.
+`HOST` is anything `ssh` accepts: a name from your ssh config (its `User`, `Port` and `IdentityFile` then apply), a DNS name, an IPv4, or `USER@HOST`. `-p PORT`, `-i KEY` / `--like HOST` (the key your ssh config gives that host), `-t TIME` (persist window, `90m` / `8h` / `2d`) and `-S PATH` override the defaults; `-n` prints the `ssh` command instead of running it. `--batch` makes the start key-only and non-prompting, which is what an agent with no terminal needs: the key must be usable without a prompt, that is loaded in `ssh-agent`. With `-i` or `--like` that is checked first and the exact `ssh-add` command is given if it is not; with neither, ssh picks the key itself and a missing one shows up as ssh's own BatchMode error.
 
-Sockets default to `~/.ssh/cm-<machine>-<HOST>` (`@` becomes `+`; a name too long for a Unix socket path falls back to a checksum),
-scoped per machine because a control socket only works where it was made and homes may be NFS-shared. Next to each socket a
-`.target` record names the destination it serves, so a later `run` / `status` / `stop` needs no `--port`, and a `start` for a
-different destination on the same socket is refused rather than silently reusing the wrong connection. The socket is mode `0600`;
-anyone who can use it is logged in as you on that host, so `stop` it when done.
+Sockets default to `~/.ssh/cm-<machine>-<HOST>` (`@` becomes `+`; a name too long for a Unix socket path falls back to a checksum), scoped per machine because a control socket only works where it was made and homes may be NFS-shared. Next to each socket a `.target` record names the destination it serves. A mux client ignores the destination it is given and rides whatever master owns the socket, so `run`, `status` and `stop` check the record first: a socket that serves another host, or another explicit `--port`, is refused instead of acting on the wrong machine, and a `start` for a different destination on a socket that is already up is refused the same way. A port you leave out is taken from the record (and from your ssh config when the master was started without one). A start that cannot write its record closes the master again rather than leave one nobody can address. `list` and `stop --all` read a per-machine registry (`~/.config/init-files/ssh-master.<machine>`) of the sockets this tool started, so a master on a `--socket` outside `~/.ssh` is found, and another machine's sockets on a shared home are not touched. The socket is mode `0600`; anyone who can use it is logged in as you on that host, so `stop` it when done.
 
-`run` **fails closed**: with the master down it exits 3 and says so — it never opens a direct connection instead (it rides the
-socket with `ControlMaster=no`, `ProxyCommand=false` and no authentication methods, so a vanished master cannot turn into a
-fresh login). The phone tools below are the same mechanism with a Termux-specific front end: `lib/ssh_master` holds what they
-share (validators, socket probe, the master command line, the locked start, the fail-closed attach) and `lib/phone_tunnel` only the
-remembered-phone state. Tests: `tests/ssh-master.test`.
+`run` **fails closed**: with the master down it exits 3 and says so, and it never opens a direct connection instead (it rides the socket with `ControlMaster=no`, `ProxyCommand=false` and no authentication methods, so a vanished master cannot turn into a fresh login). The phone tools below are the same mechanism with a Termux-specific front end: `lib/ssh_master` holds what they share (validators, socket probe, the master command line, the locked start, the fail-closed attach) and `lib/phone_tunnel` only the remembered-phone state. Tests: `tests/ssh-master.test`.
 
 ## Termux (Android phone)
 

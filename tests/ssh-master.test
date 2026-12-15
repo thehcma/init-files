@@ -53,7 +53,10 @@ args=" \$* "
 if [[ "\$args" == *" -G "* ]]; then printf 'identityfile %s\\n' "${key}"; exit 0; fi
 if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
 if [[ "\$args" == *" -O exit "* ]]; then rm -f "\$m"; exit 0; fi
-if [[ "\$args" == *" -M "* ]]; then : > "\$m"; fi
+if [[ "\$args" == *" -M "* ]]; then
+    if [[ -f "${work}/startfail" ]]; then exit 1; fi
+    : > "\$m"
+fi
 if [[ -f "${work}/vanish" ]]; then rm -f "\$m" "${work}/vanish"; exit 255; fi
 exit 0
 EOF
@@ -201,8 +204,7 @@ assert_contains 'a second start reuses the master' "$out" 'already up'
 assert_eq 'the second start did not open another master' "$(grep -c -- '^-M ' "${work}/ssh.log" || true)" '1'
 
 run_tool -p 2222 start alpha; out="$run_out"
-assert_exit_nonzero 'a different port is not silently reused' "$last_status"
-assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+assert_contains 'an explicit port is not compared with one left to ssh config' "$out" 'already up'
 
 # --- run (the fail-closed attach) --------------------------------------------------------------
 : > "${work}/ssh.log"
@@ -251,6 +253,24 @@ assert_eq 'and clears its stale record' "$([[ -e "${sock_a}.target" ]] && echo y
 run_tool start alpha
 assert_exit_0 'start works again after the master was lost' "$last_status"
 
+# --- the recorded destination guards run / status / stop -----------------------------------------
+run_tool start bob@alpha; out="$run_out"
+assert_exit_0 'start for bob@alpha succeeds' "$last_status"
+sock_bob="${home}/.ssh/cm-${hkey}-bob+alpha"
+: > "${work}/ssh.log"
+run_tool -S "$sock_bob" run carol@alpha whoami; out="$run_out"
+assert_exit_nonzero 'run on a socket that serves another user is refused' "$last_status"
+assert_contains 'the refusal names the destination the socket serves' "$out" 'bob@alpha'
+assert_eq 'nothing was run' "$(grep -c whoami "${work}/ssh.log" || true)" '0'
+run_tool -S "$sock_bob" status carol@alpha
+assert_exit_nonzero 'status for another destination is refused too' "$last_status"
+run_tool -S "$sock_bob" stop carol@alpha; out="$run_out"
+assert_exit_nonzero 'stop for another destination is refused' "$last_status"
+assert_eq 'and the master is still up' "$([[ -f "$(marker_of "$sock_bob")" ]] && echo yes || echo no)" 'yes'
+run_tool -p 3333 start bob@alpha; out="$run_out"
+assert_eq 'a master opened with no explicit port does not conflict with --port' "$last_status" '0'
+run_tool stop bob@alpha
+
 # --- a master opened with a port is addressed with it later ------------------------------------
 run_tool -p 2222 start beta; out="$run_out"
 assert_exit_0 'start with --port succeeds' "$last_status"
@@ -260,6 +280,16 @@ assert_contains 'the port is recorded with the destination' "$(cat "${sock_b}.ta
 run_tool run beta id; out="$run_out"
 assert_exit_0 'run finds a master opened with --port' "$last_status"
 assert_contains 'run passes the recorded port' "$(cat "${work}/ssh.log")" '-p 2222'
+run_tool -p 3333 run beta id; out="$run_out"
+assert_exit_nonzero 'an explicit port that disagrees with the master is refused' "$last_status"
+assert_contains 'the refusal names the recorded port' "$out" 'beta:2222'
+run_tool -p 3333 start beta; out="$run_out"
+assert_exit_nonzero 'a start with another explicit port is not silently reused' "$last_status"
+assert_contains 'the mismatch says to stop first' "$out" 'ssh_master stop'
+run_tool start beta; out="$run_out"
+assert_contains 'a start that leaves the port to ssh config reuses the master' "$out" 'already up'
+run_tool -p 2222 start beta; out="$run_out"
+assert_contains 'the same explicit port reuses it too' "$out" 'already up'
 run_tool status beta
 assert_exit_0 'status needs no --port either' "$last_status"
 run_tool list; out="$run_out"
@@ -282,12 +312,39 @@ assert_contains 'stop --all closes the remaining master' "$out" 'closed beta'
 run_tool stop --all; out="$run_out"
 assert_contains 'stop --all with nothing up says so' "$out" 'no ssh master was running'
 
-# A leftover record whose master is gone is cleaned up, and its dead socket is replaced on start.
+# A registered master that died (record left behind) shows as down; stop --all drops its record, and
+# the registry forgets it.
+registry="${home}/.config/init-files/ssh-master.${hkey}"
 printf 'ghost:\n' > "${home}/.ssh/cm-${hkey}-ghost.target"
+printf '%s\n' "${home}/.ssh/cm-${hkey}-ghost" >> "$registry"
 run_tool list; out="$run_out"
 assert_contains 'list marks a dead master down' "$out" 'down  ghost:'
 run_tool stop --all
 assert_eq 'stop --all drops a leftover record' "$([[ -e "${home}/.ssh/cm-${hkey}-ghost.target" ]] && echo yes || echo no)" 'no'
+run_tool list; out="$run_out"
+assert_eq 'the registry forgot the dead master' "$out" ''
+assert_not_contains 'and no longer lists its socket' "$(cat "$registry")" 'ghost'
+
+# --socket outside ~/.ssh is still found by list and stop --all (it is registered, not globbed).
+custom="${work}/custom-cm"
+run_tool -S "$custom" start gamma
+assert_exit_0 'start on a custom socket succeeds' "$last_status"
+run_tool list; out="$run_out"
+assert_contains 'list shows a master on a custom socket' "$out" "up    gamma:  ${custom}"
+run_tool stop --all; out="$run_out"
+assert_contains 'stop --all closes it' "$out" "closed gamma (${custom})"
+assert_eq 'its marker is gone' "$([[ -f "$(marker_of "$custom")" ]] && echo yes || echo no)" 'no'
+
+# Another machine whose key extends this one (mac vs mac-mini on a shared home) is not ours:
+# its record is neither listed nor removed.
+foreign="${home}/.ssh/cm-${hkey}-mini-server"
+printf 'server:\n' > "${foreign}.target"
+run_tool start alpha
+run_tool list; out="$run_out"
+assert_not_contains 'list ignores another machine'\''s record' "$out" 'mini-server'
+run_tool stop --all
+assert_eq 'stop --all leaves another machine'\''s record alone' "$([[ -e "${foreign}.target" ]] && echo yes || echo no)" 'yes'
+rm -f "${foreign}.target"
 
 # --- identity ----------------------------------------------------------------------------------
 : > "${work}/agent.list"
@@ -324,6 +381,22 @@ run_tool -n -i "${keys}/loose" start alpha; out="$run_out"
 assert_exit_nonzero 'a group/other-readable private key is rejected' "$last_status"
 
 # --- a start that dies releases its lock -------------------------------------------------------
+: > "${work}/startfail"
+run_tool start alpha; out="$run_out"
+assert_exit_nonzero 'a master ssh that fails fails the start' "$last_status"
+assert_contains 'the failure names the host' "$out" 'ssh to alpha failed'
+assert_eq 'the EXIT trap released the start lock' "$([[ -e "${sock_a}.lock" ]] && echo yes || echo no)" 'no'
+rm -f "${work}/startfail"
+
+# A record that cannot be written must not leave a live master nobody can address.
+mkdir "${sock_a}.target"
+run_tool start alpha; out="$run_out"
+assert_exit_nonzero 'a start that cannot record its destination fails' "$last_status"
+assert_contains 'it says why' "$out" 'cannot record'
+assert_eq 'the master it opened was closed again' "$([[ -f "$(marker_of "$sock_a")" ]] && echo yes || echo no)" 'no'
+assert_eq 'and the lock is released' "$([[ -e "${sock_a}.lock" ]] && echo yes || echo no)" 'no'
+rmdir "${sock_a}.target"
+
 mkdir "${sock_a}.lock"
 run_tool start alpha; out="$run_out"
 assert_exit_nonzero 'a held start lock refuses a second start' "$last_status"
@@ -339,7 +412,8 @@ for f in phone_tunnel ssh_phone_via_tunnel lib/phone_tunnel ssh_master; do
     fi
 done
 for dup in 'ssh -M ' '-O check' '-O exit' 'ProxyCommand=false'; do
-    hits="$(grep -lF -- "$dup" "${root}/phone_tunnel" "${root}/ssh_phone_via_tunnel" "${root}/lib/phone_tunnel" 2> /dev/null | grep -v '^#' || true)"
+    # Code lines only: a comment may still describe the mechanism.
+    hits="$(grep -hF -- "$dup" "${root}/phone_tunnel" "${root}/ssh_phone_via_tunnel" "${root}/lib/phone_tunnel" 2> /dev/null | grep -v '^[[:space:]]*#' || true)"
     assert_eq "the phone tools do not re-implement '${dup}'" "${hits//[$'\n' ]/}" ''
 done
 
