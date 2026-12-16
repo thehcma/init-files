@@ -1871,7 +1871,7 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep=""
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash='\\'
     local -a words=() pos=()
     local list=""
 
@@ -1884,7 +1884,7 @@ function _init_files_browser_profile_complete()
         if [[ -n "$q" ]]; then
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
-        elif [[ "$c" == '\' ]]; then
+        elif [[ "$c" == "$bslash" ]]; then
             # An escaped character (the "\ " in Side\ Project, which this completion inserts itself)
             # is part of the word, as the character it stands for.
             i=$((i + 1))
