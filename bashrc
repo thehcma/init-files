@@ -1850,18 +1850,29 @@ function browser_profile()
 
 # Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY: each
 # without its first ${#keep} characters (the part of the word readline does not replace; by length,
-# because the match above ignored case), then shell-escaped unless the word is already open-quoted.
+# because the match above ignored case), then shell-escaped for the quote context it is in.
 # Reads cur / quote / keep / line of its caller.
 function _init_files_browser_profile_reply()
 {
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         line="${line:${#keep}}"
-        if [[ -n "$quote" ]]; then
-            COMPREPLY+=("$line")
-        else
-            COMPREPLY+=("$(printf '%q' "$line")")
-        fi
+        case "$quote" in
+            # Inside double quotes the shell still expands \ " $ and `, so a profile named
+            # Cost $(cmd) must not reach the line as a command substitution.
+            '"')
+                line="${line//\\/\\\\}"
+                line="${line//\"/\\\"}"
+                line="${line//\$/\\\$}"
+                line="${line//\`/\\\`}"
+                COMPREPLY+=("$line")
+                ;;
+            # Inside single quotes nothing is special except the quote itself: close, escape, reopen.
+            "'")
+                COMPREPLY+=("${line//\'/\'\\\'\'}")
+                ;;
+            *) COMPREPLY+=("$(printf '%q' "$line")") ;;
+        esac
     done < <("$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
 }
 
