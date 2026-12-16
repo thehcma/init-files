@@ -252,6 +252,26 @@ assert_contains 'the new profile is listed with its account and chosen name' "$o
 assert_contains 'the signed-in profile lives in its email-named folder' "$out" "${chrome_root}/fresh+tag@corp.test"
 assert_contains 'the new profile carries the account' "$out" 'fresh+tag@corp.test'
 
+# --- output: a line per step, fields and commands on their own lines; colour only when asked ---
+run new ui-check@corp.test --name "ui @ corp" --no-signin
+assert_eq 'new reads as steps, labelled fields and a copyable command' "$out" "$(printf '%s\n' \
+    '▸ Creating Google Chrome profile' \
+    '    account   ui-check@corp.test' \
+    "    folder    ${chrome_root}/ui-check@corp.test" \
+    '    name      ui @ corp' \
+    '✓ Opened in Google Chrome, not signed in' \
+    '▸ Next: sign in there, then name the profile' \
+    '    $ browser_profile --chrome rename ui-check@corp.test "ui @ corp"')"
+assert_not_contains 'no colour without a terminal' "$out" $'\033['
+colour_out="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-colour@corp.test --no-signin 2>&1)"
+assert_contains 'CLICOLOR_FORCE=1 colours it' "$colour_out" $'\033['
+assert_contains 'the step marker is cyan' "$colour_out" $'\033[1;36m▸'
+assert_contains 'the success mark is green' "$colour_out" $'\033[1;32m✓'
+plain_out="$(NO_COLOR=1 CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-nocolour@corp.test --no-signin 2>&1)"
+assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$plain_out" $'\033['
+list_colour="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" list 2>&1)"
+assert_contains 'the list header is bold' "$(head -1 <<< "$list_colour")" $'\033[1mACCOUNT'
+
 rm -f "${work}/simulate-signin"
 run new late@corp.test --wait 2 --yes
 assert_eq 'new exits 4 when the sign-in never shows up' "$rc" 4

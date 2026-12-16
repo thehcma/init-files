@@ -60,6 +60,55 @@ Examples:
 EOF
 }
 
+# --- output ---------------------------------------------------------------------------------------
+# One line per step, labelled fields indented under it, commands on their own indented line. Colour
+# (lib/error: a terminal, not NO_COLOR) is only decoration: every word is the same without it.
+# bp_fd picks the stream (1 = stdout, 2 = stderr); the guidance functions set it to 2.
+
+bp_fd=1
+
+bp_step()
+{
+    printf '%s %s\n' "$(init_files_paint "$bp_fd" '1;36' '▸')" "$(init_files_paint "$bp_fd" 1 "$*")" >&"$bp_fd"
+}
+
+bp_ok()
+{
+    printf '%s %s\n' "$(init_files_paint "$bp_fd" '1;32' '✓')" "$*" >&"$bp_fd"
+}
+
+bp_warn()
+{
+    printf '%s %s\n' "$(init_files_paint "$bp_fd" '1;33' '!')" "$(init_files_paint "$bp_fd" 1 "$*")" >&"$bp_fd"
+}
+
+bp_note()
+{
+    printf '%s %s\n' "$(init_files_paint "$bp_fd" 2 '·')" "$(init_files_paint "$bp_fd" 2 "$*")" >&"$bp_fd"
+}
+
+# A label / value pair under a step.
+bp_field()
+{
+    printf '    %s  %s\n' "$(init_files_paint "$bp_fd" 2 "$(printf '%-8s' "$1")")" "$2" >&"$bp_fd"
+}
+
+# A command to copy, on its own line.
+bp_cmd()
+{
+    printf '    %s %s\n' "$(init_files_paint "$bp_fd" 2 '$')" "$(init_files_paint "$bp_fd" 36 "$*")" >&"$bp_fd"
+}
+
+# The [Y/n] / [y/N] hint with the default answer in bold, the other dim (stderr: where read -p prints).
+bp_yn_hint()
+{
+    if [[ "$1" == y ]]; then
+        printf '%s%s%s' "$(init_files_paint 2 2 '[')" "$(init_files_paint 2 '1;32' 'Y')" "$(init_files_paint 2 2 '/n]')"
+    else
+        printf '%s%s%s' "$(init_files_paint 2 2 '[y/')" "$(init_files_paint 2 '1;33' 'N')" "$(init_files_paint 2 2 ']')"
+    fi
+}
+
 # --- browser table -------------------------------------------------------------------------------
 
 bp_browser=chrome
@@ -278,29 +327,29 @@ bp_launch()
     open -na "$bp_app" --args "--profile-directory=${dir}" "$@"
 }
 
-# y/N-style prompt with a yes default; --yes answers it. A non-interactive run without --yes fails.
+# "? QUESTION [Y/n]" with a yes default; --yes answers it. A non-interactive run without --yes fails.
 bp_confirm()
 {
-    local prompt="$1" reply=""
+    local question="$1" reply=""
     [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
     if [[ ! -t 0 ]]; then
-        printf 'ERROR: %s — not interactive; pass --yes to allow it\n' "$prompt" >&2
+        init_files_warn "${question}: not interactive; pass --yes to allow it"
         return 1
     fi
-    read -r -p "${prompt} [Y/n] " reply || return 1
+    read -r -p "$(init_files_paint 2 '1;36' '?') ${question} $(bp_yn_hint y) " reply || return 1
     [[ -z "$reply" || "$reply" =~ ^[Yy] ]]
 }
 
-# Like bp_confirm but the default is no (for what cannot be undone from here); --yes answers it.
+# The same with a no default, for what cannot be undone from here; --yes answers it.
 bp_confirm_no()
 {
-    local prompt="$1" reply=""
+    local question="$1" reply=""
     [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
     if [[ ! -t 0 ]]; then
-        printf 'ERROR: %s — not interactive; pass --yes to allow it\n' "$prompt" >&2
+        init_files_warn "${question}: not interactive; pass --yes to allow it"
         return 1
     fi
-    read -r -p "${prompt}? [y/N] " reply || return 1
+    read -r -p "$(init_files_paint 2 '1;36' '?') ${question} $(bp_yn_hint n) " reply || return 1
     [[ "$reply" =~ ^[Yy] ]]
 }
 
@@ -356,8 +405,9 @@ bp_resolve()
     case "$rc" in
         0) printf '%s\n' "$out" ;;
         2)
-            printf 'ERROR: "%s" matches more than one %s profile; name one by directory:\n' "$query" "$bp_app" >&2
-            printf '%s\n' "$out" | awk -F'\t' '{ printf "  %-10s %s  <%s>\n", $1, $2, ($3 == "" ? "no account" : $3) }' >&2
+            bp_fd=2
+            bp_warn "\"${query}\" matches more than one ${bp_app} profile; name one by its folder:"
+            printf '%s\n' "$out" | awk -F'\t' '{ printf "    %-10s %s  <%s>\n", $1, $2, ($3 == "" ? "no account" : $3) }' >&2
             exit 2
             ;;
         1) init_files_die "no ${bp_app} profile matches \"${query}\" (see: browser_profile --${bp_browser} list)" ;;
@@ -366,6 +416,16 @@ bp_resolve()
 }
 
 # --- actions ---------------------------------------------------------------------------------------
+
+# Bolds the first line (the table header) when stdout takes colour; otherwise passes input through.
+bp_bold_header()
+{
+    if init_files_use_color 1; then
+        awk 'NR == 1 { printf "\033[1m%s\033[0m\n", $0; next } { print }'
+    else
+        cat
+    fi
+}
 
 bp_cmd_list()
 {
@@ -402,7 +462,7 @@ bp_cmd_list()
                 bp_py list | while IFS=$'\t' read -r d n a; do
                     printf '%s\t%s\t%s%s\n' "${a:--}" "$n" "${bp_root}/${d}" "$([[ -d "${bp_root}/${d}" ]] || printf ' (missing)')"
                 done
-            } | column -t -s "$(printf '\t')"
+            } | column -t -s "$(printf '\t')" | bp_bold_header
             ;;
     esac
 }
@@ -438,7 +498,12 @@ bp_with_browser_closed()
         was_running=1
         # The browser rewrites its profile list when it exits, so an edit under a running one is lost:
         # it has to close entirely (every window of every profile), not just the profile concerned.
-        bp_confirm "This closes ALL ${bp_app} windows, in every profile, to edit its profile list; it reopens on ${dir:-its last-used profile}. Continue" || return 1
+        bp_fd=2
+        bp_warn "This closes ALL ${bp_app} windows, in every profile"
+        bp_note "The browser rewrites its profile list when it exits, so it must be closed to change it."
+        bp_note "It reopens on ${dir:-its last-used profile}."
+        bp_fd=1
+        bp_confirm "Close ${bp_app} and continue?" || return 1
         if ! bp_quit_browser; then
             init_files_warn "${bp_app} did not quit (a prompt may be holding it)"
             return 1
@@ -459,12 +524,14 @@ bp_do_rename()
 # settings on that profile and say what to click, then how to retry. Exit 6 = all done but the name.
 bp_guide_rename()
 {
-    local dir="$1" name="$2"
+    local dir="$1" name="$2" bp_fd=2
     bp_launch "$dir" "$bp_settings_url" || true
-    printf '%s\n' "Could not rename ${dir} automatically. Rename it in the browser:" \
-        "  ${bp_settings_steps}" \
-        "  New name: ${name}" \
-        "Or close ${bp_app} (Cmd-Q) and run: browser_profile --${bp_browser} rename ${dir} \"${name}\"" >&2
+    bp_warn "Could not rename ${dir} automatically"
+    bp_step "Rename it in the browser"
+    bp_note "${bp_settings_steps}"
+    bp_field "name" "$name"
+    bp_step "Or close ${bp_app} (Cmd-Q) and run"
+    bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
     exit 6
 }
 
@@ -474,7 +541,7 @@ bp_rename_or_guide()
     local dir="$1" name="$2" rc=0
     bp_with_browser_closed "$dir" bp_do_rename "$dir" "$name" || rc=$?
     [[ "$rc" -eq 0 ]] || bp_guide_rename "$dir" "$name"
-    init_files_log "${bp_app} ${dir} is now named \"${name}\""
+    bp_ok "${bp_app} ${dir} is now named \"${name}\""
 }
 
 bp_cmd_rename()
@@ -537,28 +604,39 @@ bp_cmd_new()
         init_files_die "${bp_app} already has ${account} signed in on ${existing}; open it with: browser_profile --${bp_browser} ${account}"
 
     dir="$(bp_py nextdir "$account")"
-    init_files_log "Creating ${bp_app} profile for ${account} in ${bp_root}/${dir}"
+    bp_step "Creating ${bp_app} profile"
+    bp_field account "$account"
+    bp_field folder "${bp_root}/${dir}"
+    bp_field name "$name"
     if [[ "$signin" -eq 0 ]]; then
         bp_launch "$dir"
-        init_files_log "Opened ${dir} without signing in. Sign in there, then: browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        bp_ok "Opened in ${bp_app}, not signed in"
+        bp_step "Next: sign in there, then name the profile"
+        bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
         return 0
     fi
 
     bp_launch "$dir" "${bp_signin_url_prefix}$(bp_urlencode "$account")"
-    init_files_log "Sign in as ${account} in the window that opened, and accept the browser's sign-in prompt."
-    init_files_log "Waiting up to ${wait_s}s for ${bp_app} to record the account on ${dir} (Ctrl-C to stop)…"
+    bp_step "Sign in as ${account} in the window that opened"
+    bp_note "Accept the browser's sign-in prompt when it appears."
+    bp_note "Waiting up to ${wait_s}s for ${bp_app} to record the account (Ctrl-C to stop)…"
     for ((i = 0; i < wait_s; i += 2)); do
         signed="$(bp_py account "$dir" 2>/dev/null || true)"
         [[ -n "$signed" ]] && break
         sleep 2
     done
     if [[ -z "$signed" ]]; then
-        init_files_die 4 "no account signed in on ${dir} after ${wait_s}s. Finish the sign-in, then: browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        bp_fd=2
+        bp_warn "No account signed in on ${dir} after ${wait_s}s"
+        bp_step "Finish the sign-in, then name the profile"
+        bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        exit 4
     fi
     if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
         init_files_warn "${dir} is signed in as ${signed}, not ${account}"
     fi
-    init_files_log "${dir} is signed in as ${signed}"
+    bp_ok "Signed in as ${signed}"
+    bp_step "Naming the profile \"${name}\""
     bp_rename_or_guide "$dir" "$name"
 }
 
@@ -599,13 +677,21 @@ bp_cmd_delete()
     row="$(bp_py list | awk -F'\t' -v d="$dir" '$1 == d { print }')"
     name="$(cut -f2 <<< "$row")"
     account="$(cut -f3 <<< "$row")"
-    bp_confirm_no "Delete ${bp_app} profile ${dir} \"${name}\"${account:+ (${account})}? Its folder moves to the Trash" ||
-        init_files_die "not deleted"
+    bp_fd=2
+    bp_warn "Delete ${bp_app} profile ${dir}"
+    bp_field account "${account:--}"
+    bp_field name "$name"
+    bp_field folder "${bp_root}/${dir} (moves to the Trash)"
+    bp_fd=1
+    bp_confirm_no "Delete it?" || init_files_die "not deleted"
     bp_with_browser_closed "" bp_do_delete "$dir" || {
-        printf '%s\n' "Could not delete ${dir}: ${bp_app} is still running. Close it (Cmd-Q) and run: browser_profile --${bp_browser} delete ${dir}" >&2
+        bp_fd=2
+        bp_warn "Could not delete ${dir}: ${bp_app} is still running"
+        bp_step "Close it (Cmd-Q), then run"
+        bp_cmd "browser_profile --${bp_browser} delete ${dir}"
         exit 6
     }
-    init_files_log "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
+    bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
 }
 
 # --- main ------------------------------------------------------------------------------------------

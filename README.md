@@ -538,6 +538,8 @@ Quitting is AppleScript first (macOS can refuse it under Automation, and the bro
 
 **`delete PROFILE`** removes the profile from the browser's list and moves its folder to `~/.Trash/<Browser> <dir> <timestamp>`, so the cookies and local data are recoverable until you empty the Trash (the list edit is undone by restoring `Local State.init-files.bak`; the account's synced data lives in the cloud and is untouched). It asks first (default no; `--yes` skips), closes the whole browser like `rename` (every window, every profile), never touches `Default` (the browser's fallback profile) or the last remaining profile, and reopens the browser on its last-used profile.
 
+**Output** is one line per step (`▸` step, `✓` done, `!` warning, `·` note), labelled fields indented under it, and any command to copy on its own `$` line; the prompts show the default answer in bold, `[Y/n]` or `[y/N]`. Colour is decoration only and appears just on a terminal: `NO_COLOR=1` turns it off, `CLICOLOR_FORCE=1` forces it on (`lib/error` carries the logic, so `ERROR:` / `WARNING:` from every script follow the same rules).
+
 Tests: `tests/browser-profile.test` (fake `Local State` files and stubbed `open` / `osascript` / `pgrep`: nothing starts a browser).
 
 ## Termux (Android phone)
