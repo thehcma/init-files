@@ -1139,6 +1139,7 @@ assert_eq 'the script ends with the call and the exit in one line' "$(cat "${wor
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
 bpfn="$(awk '/^bp_cmd_is_this_root\(\)$/,/^}$/' "$tool")"
 chk() { # command line -> yes / no
+    # shellcheck disable=SC2034  # bp_root is read by the function evaluated below
     ( bp_root="/R/Chrome Dir"; eval "$bpfn"; if bp_cmd_is_this_root "$1"; then echo yes; else echo no; fi )
 }
 assert_eq 'no --user-data-dir: the default root, this instance' "$(chk '/A/Chrome')" yes
