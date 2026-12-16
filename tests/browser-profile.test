@@ -835,6 +835,7 @@ rm -rf "$lockdir"
 
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
+# shellcheck disable=SC2016  # the $( ) is the point: it must stay literal
 add_profile 'Profile 15' 'Cost $(touch PWNED)' ''
 for q in '"' "'" ''; do
     reply="$(complete_for chrome open "${q}Cost")"
@@ -844,6 +845,7 @@ for q in '"' "'" ''; do
         *) line="printf %s ${reply}" ;;
     esac
     got="$(cd "$work" && eval "$line")"
+    # shellcheck disable=SC2016  # literal on purpose
     assert_eq "a name with \$( ) completes to itself in the [${q}] context" "$got" 'Cost $(touch PWNED)'
     if [[ ! -e "${work}/PWNED" ]]; then pass_case "and nothing ran in the [${q}] context"; else fail_case "and nothing ran in the [${q}] context"; fi
 done
