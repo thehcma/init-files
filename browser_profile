@@ -312,8 +312,10 @@ elif mode == 'complete':
         if not good:
             good = [os.path.join(root, d)]
         for c in good:
-            if c.lower() not in seen:
-                seen.add(c.lower())
+            # Emails and names fold case; a full folder path does not (Work and work can both exist).
+            key = c if c.startswith(root + os.sep) else c.lower()
+            if key not in seen:
+                seen.add(key)
                 print(c)
 
 elif mode == 'resolvedir':
@@ -381,21 +383,33 @@ elif mode == 'rename':
     undo = stage_bytes(ls_path, ls_before)
     entry['name'] = name
     entry['is_using_default_name'] = False
+    committed = False
     try:
         write_json(ls_path, ls)
+        committed = True
         # The profile's own Preferences carries the name too; keep them in step so the browser
         # does not overwrite the list from it on the next start.
         if prefs is not None:
             write_json(pref_path, prefs)
     except BaseException:
+        if not committed:
+            # Local State was never replaced: nothing to undo, so report the original failure.
+            try:
+                os.unlink(undo)
+            except OSError:
+                pass
+            raise
         try:
             os.replace(undo, ls_path)
         except BaseException:
             sys.stderr.write('could not undo the change to %s\n' % ls_path)
             sys.exit(7)
         raise
-    else:
+    try:
         os.unlink(undo)
+    except OSError:
+        # Both files carry the new name: the rename happened. A leftover temp file is only noise.
+        sys.stderr.write('could not remove the temporary file %s\n' % undo)
 
 elif mode == 'delete':
     d = sys.argv[3]
@@ -454,7 +468,22 @@ bp_require_data()
 # browser cannot be closed from here and would read as "never quits").
 bp_running()
 {
-    pgrep -u "$(id -u)" -f "$bp_main_pattern" >/dev/null 2>&1
+    [[ -n "$(bp_pids)" ]]
+}
+
+# Pids of the browser's main process for THIS data directory, one per line. A browser started with
+# its own --user-data-dir (a proxy profile, say) is another instance that must neither hold this
+# tool up nor be terminated by it, so those are left out unless the directory is this one.
+bp_pids()
+{
+    local pid cmd
+    for pid in $(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null); do
+        cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+        if [[ "$cmd" == *"--user-data-dir="* && "$cmd" != *"--user-data-dir=${bp_root}"* ]]; then
+            continue
+        fi
+        printf '%s\n' "$pid"
+    done
 }
 
 # Opens the browser on DIR, handing any further arguments to it. `-n` makes `open` pass the
@@ -520,7 +549,11 @@ bp_quit_browser()
     # timeout is minutes) and the SIGTERM fallback would not run on time.
     osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
     bp_wait_gone "$wait_s" && return 0
-    pkill -TERM -u "$(id -u)" -f "$bp_main_pattern" >/dev/null 2>&1 || true
+    # BROWSER_PROFILE_KILL: the program that sends the signal (tests point it at a stub).
+    local pid
+    for pid in $(bp_pids); do
+        "${BROWSER_PROFILE_KILL:-kill}" -TERM "$pid" >/dev/null 2>&1 || true
+    done
     bp_wait_gone "$wait_s"
 }
 
@@ -784,7 +817,7 @@ bp_with_browser_closed()
     # case a tool cannot rule out; the lock only covers launches through browser_profile.)
     if bp_running; then
         init_files_warn "${bp_app} was started again (outside browser_profile) before the change was made; nothing was changed"
-        return 1
+        return 5
     fi
     local rc=0 op=0
     "$@" || op=$?
@@ -797,8 +830,11 @@ bp_with_browser_closed()
     if [[ "$was_running" -eq 1 ]]; then
         local reopened=0
         if [[ -n "$dir" ]]; then bp_launch "$dir" || reopened=$?; else open -na "$bp_app" || reopened=$?; fi
-        # The edit is done and is not retried; the caller says so and that the browser is closed.
-        [[ "$reopened" -eq 0 ]] || { [[ "$rc" -ne 0 ]] || rc=4; }
+        # 4: the edit is done and is not retried; the caller says so and that the browser is closed.
+        # 8: the edit failed too, so both are said (the browser is closed, nothing changed).
+        if [[ "$reopened" -ne 0 ]]; then
+            if [[ "$rc" -eq 0 ]]; then rc=4; else rc=8; fi
+        fi
     fi
     return "$rc"
 }
@@ -848,6 +884,15 @@ bp_rename_or_guide()
     fi
     if [[ "$rc" -eq 7 ]]; then
         init_files_die "${dir}: the rename failed half way and could not be undone; ${bp_app} was left closed. Restore '${bp_root}/Local State.init-files.bak' over '${bp_root}/Local State', then start ${bp_app}"
+    fi
+    if [[ "$rc" -eq 5 ]]; then
+        bp_fd=2
+        bp_step "Close ${bp_app} (Cmd-Q) and run"
+        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        exit 6
+    fi
+    if [[ "$rc" -eq 8 ]]; then
+        init_files_die "${dir} was not renamed (see above) and ${bp_app} could not be reopened: start it yourself"
     fi
     if [[ "$rc" -eq 2 ]]; then
         init_files_die "${dir} was not renamed (see above); ${bp_app} was reopened if it had been running"
@@ -935,9 +980,11 @@ bp_cmd_new()
     bp_step "Sign in as ${account} in the window that opened"
     bp_note "Accept the browser's sign-in prompt when it appears."
     bp_note "Waiting up to ${wait_s}s for ${bp_app} to record the account (Ctrl-C to stop)…"
-    for ((i = 0; i < wait_s; i += 2)); do
+    local deadline=$((SECONDS + wait_s))
+    while :; do
         signed="$(bp_py account "$dir" 2>/dev/null || true)"
         [[ -n "$signed" ]] && break
+        ((SECONDS < deadline)) || break
         sleep 2
     done
     if [[ -z "$signed" ]]; then
@@ -984,7 +1031,7 @@ bp_do_delete()
     if ! bp_py delete "$dir"; then
         init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
         if [[ -n "$dest" ]]; then
-            if mv "$dest" "${bp_root}/${dir}"; then
+            if [[ ! -e "${bp_root}/${dir}" ]] && mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
                 init_files_warn "its folder was put back; nothing was changed"
             else
                 # Local State still lists a profile whose data is in the Trash: reopening the
@@ -1017,7 +1064,13 @@ bp_cmd_delete()
     dir="$(bp_resolve "${args[0]}")"
     [[ "$dir" != Default ]] ||
         init_files_die "refusing to delete Default, the browser's fallback profile; remove it in the browser's own profile settings if you really want it gone"
-    [[ "$(bp_py list | wc -l | tr -d ' ')" -gt 1 ]] || init_files_die "refusing to delete the only profile"
+    # Counted by folders that exist, before anything is asked or closed: a cached entry without a
+    # folder is not a profile left behind (the editor checks again after the browser is closed).
+    local others=0 other_dir
+    while IFS=$'\t' read -r other_dir _; do
+        [[ "$other_dir" != "$dir" && -d "${bp_root}/${other_dir}" ]] && others=$((others + 1))
+    done < <(bp_py list)
+    [[ "$others" -ge 1 ]] || init_files_die "refusing to delete the only profile"
     row="$(bp_py list | awk -F'\t' -v d="$dir" '$1 == d { print }')"
     name="$(cut -f2 <<< "$row")"
     account="$(cut -f3 <<< "$row")"
@@ -1045,6 +1098,13 @@ bp_cmd_delete()
             bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
             exit 6
             ;;
+        5)
+            bp_fd=2
+            bp_step "Close ${bp_app} (Cmd-Q) and run"
+            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
+            exit 6
+            ;;
+        8) init_files_die "${dir} was not deleted (see above) and ${bp_app} could not be reopened: start it yourself" ;;
         *) init_files_die "${dir} was not deleted (see above); ${bp_app} was reopened if it had been running" ;;
     esac
     bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"

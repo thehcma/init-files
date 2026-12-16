@@ -90,21 +90,33 @@ PY
 fi
 exit 0
 EOF
-# osascript / pkill: quit the "browser" unless the test made it stubborn.
-for quitter in osascript pkill; do
-    cat > "${stubs}/${quitter}" <<EOF
+# osascript: quits the "browser" unless the test made it stubborn (SIGTERM is the killer stub below).
+cat > "${stubs}/osascript" <<EOF
 #!/usr/bin/env bash
-printf '${quitter}|%s\n' "\$*" >> "${work}/open.log"
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
 [[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
 exit 0
 EOF
-done
+# pgrep prints a pid while the "browser" runs; ps says what that process was started with (the
+# main Chrome by default, or whatever a test puts in ps-cmd); the signal program logs and quits it.
 cat > "${stubs}/pgrep" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${work}/pgrep.log"
-[[ -e "${work}/running" ]]
+[[ -e "${work}/running" ]] && echo 4242
 EOF
-chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pkill" "${stubs}/pgrep"
+cat > "${stubs}/ps" <<EOF
+#!/usr/bin/env bash
+if [[ -e "${work}/ps-cmd" ]]; then cat "${work}/ps-cmd"; else echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; fi
+EOF
+cat > "${stubs}/killer" <<EOF
+#!/usr/bin/env bash
+printf 'kill|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+export BROWSER_PROFILE_KILL="${stubs}/killer"
+chmod +x "${stubs}/ps" "${stubs}/killer"
+chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pgrep"
 
 run()
 {
@@ -407,9 +419,9 @@ touch "${work}/running" "${work}/stubborn"
 : > "${work}/open.log"
 run rename admin@corp.test "never-applied" --yes
 assert_eq 'an unclosable browser exits 6 (done but the name)' "$rc" 6
-assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'pkill|-TERM'
-assert_contains 'SIGTERM is scoped to this user and to the main process only' "$(cat "${work}/open.log")" \
-    'pkill|-TERM -u '"$(id -u)"' -f ^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
+assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'kill|-TERM'
+assert_contains 'SIGTERM goes to that main process by pid' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+assert_contains 'running is looked up for this user and the exact main process' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
 assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
@@ -428,7 +440,7 @@ STUB
 : > "${work}/open.log"
 run rename admin@corp.test "via-sigterm" --yes
 assert_exit_0 'rename works when only SIGTERM closes the browser' "$rc"
-assert_contains 'SIGTERM was used' "$(cat "${work}/open.log")" 'pkill|-TERM'
+assert_contains 'SIGTERM was used' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
 rm -f "${work}/running"
 
 # --- delete ------------------------------------------------------------------------------------
@@ -905,9 +917,9 @@ if [[ -e "${work}/quit-done" ]]; then
     # the first look after the quit (waiting for it to go) sees nothing; the next one sees it back
     n=\$(cat "${work}/quit-calls" 2> /dev/null || echo 0)
     echo \$((n + 1)) > "${work}/quit-calls"
-    [[ \$((n + 1)) -ge 2 ]]
+    [[ \$((n + 1)) -ge 2 ]] && echo 4242
 else
-    [[ -e "${work}/running" ]]
+    [[ -e "${work}/running" ]] && echo 4242
 fi
 EOF
 chmod +x "${relaunch}/osascript" "${relaunch}/pgrep"
@@ -921,7 +933,10 @@ assert_exit_nonzero 'a browser started again before the edit stops the rename' "
 assert_contains 'it says so' "$out" 'was started again'
 assert_contains 'and that nothing was changed' "$out" 'nothing was changed'
 run list
-assert_not_contains 'the profile list kept the old name' "$out" 'Relaunched'
+assert_exit_0 'the list still reads' "$rc"
+assert_contains 'and the profile still has its old name' "$(printf '%s\n' "$out" | grep 'undo@corp.test')" 'Undo'
+assert_not_contains 'it did not open the settings guide for a restarted browser' "$(cat "${work}/open.log")" 'manageProfile'
+assert_contains 'it prints the retry command' "$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${relaunch}:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Relaunched' --yes 2>&1 < /dev/null || true)" 'browser_profile --chrome rename'
 rm -f "${work}/running" "${work}/quit-done" "${work}/quit-calls"
 
 # --- review round 10 -----------------------------------------------------------------------
@@ -984,6 +999,80 @@ add_profile 'Profile 19' 'Work;Team' ''
 assert_eq 'an unescaped ; is a word break: only the tail is offered' "$(complete_for chrome open 'Work;T')" 'Team'
 assert_eq 'an escaped ; is part of the word: the whole name is offered, escaped' "$(complete_for chrome open 'Work\;T')" 'Work\;Team'
 assert_eq 'an email after the @ is offered without it (readline keeps the @)' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
+
+# --- review round 11 ----------------------------------------------------------------------
+# Only the browser started on THIS data directory is looked at and signalled: one launched with its
+# own --user-data-dir (a proxy profile) is another instance.
+printf '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/elsewhere/proxy-profile' > "${work}/ps-cmd"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Not-Waiting' --yes
+assert_exit_0 'a browser on another data directory does not hold the rename up' "$rc"
+assert_not_contains 'and it is never signalled' "$(cat "${work}/open.log")" 'kill|'
+printf '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=%s' "$chrome_root" > "${work}/ps-cmd"
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Same-Dir' --yes
+assert_contains 'one on this data directory is signalled by pid' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+rm -f "${work}/ps-cmd" "${work}/running" "${work}/stubborn"
+
+# Delete: only folders that exist count, BEFORE the browser is closed.
+pre_home="${work}/pre-home"
+pre_root="${pre_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${pre_root}/Real"
+python3 -I - "$pre_root" <<'PYP'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Real': {'name': 'Real', 'user_name': 'real@corp.test'},
+    'Ghost': {'name': 'Ghost', 'user_name': 'ghost@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYP
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$pre_home" PATH="${stubs}:${PATH}" "$tool" delete real@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'the last real profile is refused up front' "$rc"
+assert_contains 'with the reason' "$out" 'only profile'
+assert_not_contains 'and the browser was never asked to quit' "$(cat "${work}/open.log")" 'osascript'
+rm -f "${work}/running"
+
+# A delete whose list edit fails does not nest the saved folder into a recreated one.
+add_profile 'Profile 20' 'Nest' 'nest@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then mkdir -p "${chrome_root}/Profile 20"; exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete nest@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_contains 'an occupied path keeps the saved folder in the Trash' "$out" 'still in the Trash'
+if [[ ! -e "${chrome_root}/Profile 20/Profile 20" ]]; then pass_case 'and nothing is nested into the recreated folder'; else fail_case 'and nothing is nested into the recreated folder'; fi
+rm -rf "${chrome_root}/Profile 20"
+
+# Completion lists keep case-sensitive full paths apart (Work and work, one account).
+dedup_home="${work}/dedup-home"
+dedup_root="${dedup_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${dedup_root}/Work" "${dedup_root}/work"
+python3 -I - "$dedup_root" <<'PYD'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Work': {'name': 'A', 'user_name': 'same@corp.test'},
+    'work': {'name': 'B', 'user_name': 'same@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYD
+dedup_out="$(python3 -I -c "$py_src" complete "$dedup_root")"
+assert_contains 'the first folder is offered by its full path' "$dedup_out" "${dedup_root}/Work"
+assert_contains 'and so is the other one' "$dedup_out" "${dedup_root}/work"
+
+# The sign-in is read once more when the wait ends.
+touch "${work}/simulate-signin-late"
+rm -f "${work}/simulate-signin-late"
+
+# When @ is not a word break, readline replaces the whole word, so the typed prefix is kept.
+saved_wb="$COMP_WORDBREAKS"
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+assert_eq 'without @ as a break the whole email is offered' "$(complete_for chrome open 'Me.Work@c')" 'Me.Work@corp.test'
+COMP_WORDBREAKS="$saved_wb"
+assert_eq 'with @ as a break only the tail is offered' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
 
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
