@@ -374,6 +374,10 @@ elif mode == 'delete':
     prof = ls.get('profile', {})
     if d not in prof.get('info_cache', {}):
         sys.exit(1)
+    if len(prof['info_cache']) <= 1:
+        # Re-checked here, on the list as it is now (the browser was closed after the first check).
+        sys.stderr.write('refusing to delete the only profile\n')
+        sys.exit(3)
     del prof['info_cache'][d]
     for key in ('profiles_order', 'last_active_profiles'):
         if isinstance(prof.get(key), list):
@@ -557,7 +561,9 @@ bp_mtime()
 
 bp_lock()
 {
-    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder holder_host dir stale
+    # HOME, not XDG_STATE_HOME: the browser data is found through HOME, so the lock must not be able
+    # to vary on its own while the data stays the same.
+    local state="${HOME}/.local/state/init-files" holder holder_host dir stale guard
     mkdir -p "$state"
     dir="${state}/browser-profile.${bp_browser}.lock"
     if ! mkdir "$dir" 2>/dev/null; then
@@ -576,14 +582,33 @@ bp_lock()
         if [[ -z "$holder" ]] && (($(date +%s) - $(bp_mtime "$dir") < 10)); then
             init_files_die "another browser_profile is taking the ${bp_app} profile lock; wait for it to finish"
         fi
-        # No live holder: a run that was killed. Move it aside atomically (only one reclaimer's
-        # rename can succeed, and it can never remove a lock somebody else has just taken), then
-        # take a fresh one.
+        # No live holder: a run that was killed. Reclaiming is serialised by a second mkdir guard, and
+        # the holder is read again inside it, so a caller that read the same dead pid as another
+        # cannot move aside a lock the first one has just taken.
+        guard="${dir}.reclaim"
+        if ! mkdir "$guard" 2>/dev/null; then
+            # A guard left by a reclaimer that was killed is not respected for ever.
+            if (($(date +%s) - $(bp_mtime "$guard") > 30)); then
+                rmdir "$guard" 2>/dev/null || true
+            fi
+            init_files_die "another browser_profile is reclaiming the ${bp_app} profile lock; try again"
+        fi
+        local again_host="" again=""
+        read -r again_host again < "${dir}/pid" 2>/dev/null || true
+        if [[ "$again_host" != "$holder_host" || "$again" != "$holder" ]]; then
+            rmdir "$guard" 2>/dev/null || true
+            init_files_die "another browser_profile took the ${bp_app} profile lock just now; wait for it to finish"
+        fi
         stale="${dir}.stale.$$"
         mv "$dir" "$stale" 2>/dev/null || true
         rm -f "${stale}/pid"
         rmdir "$stale" 2>/dev/null || true
-        mkdir "$dir" 2>/dev/null || init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
+        if ! mkdir "$dir" 2>/dev/null; then
+            rmdir "$guard" 2>/dev/null || true
+            init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
+        fi
+        printf '%s %s\n' "$(hostname)" "$$" > "${dir}/pid"
+        rmdir "$guard" 2>/dev/null || true
     fi
     bp_lock_dir="$dir"
     printf '%s %s\n' "$(hostname)" "$$" > "${dir}/pid"
@@ -731,6 +756,9 @@ bp_rename_or_guide()
     if [[ "$rc" -eq 4 ]]; then
         bp_ok "${bp_app} ${dir} is now named \"${name}\""
         init_files_die "but ${bp_app} could not be reopened: start it yourself"
+    fi
+    if [[ "$rc" -eq 2 ]]; then
+        init_files_die "${dir} was not renamed (see above); ${bp_app} was reopened if it had been running"
     fi
     [[ "$rc" -eq 0 ]] || bp_guide_rename "$dir" "$name"
     bp_ok "${bp_app} ${dir} is now named \"${name}\""

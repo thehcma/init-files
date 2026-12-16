@@ -505,6 +505,9 @@ mkdir -p "$lockdir"
 sleep 30 &
 holder=$!
 printf '%s %s\n' "$(hostname)" "$holder" > "${lockdir}/pid"
+run_xdg() { rc=0; out="$(XDG_STATE_HOME="${work}/other-state" OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?; }
+run_xdg rename 'Twin' 'Twin 2' --yes
+assert_exit_nonzero 'a different XDG_STATE_HOME does not get round the lock (it follows HOME)' "$rc"
 run rename 'Twin' 'Twin 2' --yes
 assert_exit_nonzero 'a live holder blocks a second run' "$rc"
 assert_contains 'the refusal names the holder' "$out" "pid ${holder}"
@@ -514,6 +517,14 @@ kill "$holder" 2> /dev/null || true
 wait "$holder" 2> /dev/null || true
 run rename 'Twin' 'Twin 2' --yes
 assert_exit_0 'a leftover lock from a dead run is reclaimed' "$rc"
+# Two callers that read the same dead pid: the second finds the guard taken (or the holder changed) and stops.
+mkdir -p "$lockdir" "${lockdir}.reclaim"
+printf '%s %s\n' "$(hostname)" 999999 > "${lockdir}/pid"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc"
+assert_contains 'and says so' "$out" 'reclaiming'
+rmdir "${lockdir}.reclaim"
+rm -rf "$lockdir"
 if [[ -e "$lockdir" ]]; then
     fail_case 'the lock is released when the run ends'
 else
@@ -722,7 +733,22 @@ run rename atom@corp.test 'Atom 4' --yes
 assert_contains 'the browser was reopened on that profile even though the edit failed' \
     "$(grep -x 'open|-na|Google Chrome|--args|--profile-directory=Profile 13' "${work}/open.log" || true)" \
     'open|-na|Google Chrome|--args|--profile-directory=Profile 13'
+assert_exit_nonzero 'a failed edit is an error, not a manual-rename detour' "$rc"
+assert_not_contains 'and it does not open the settings guide' "$(cat "${work}/open.log")" 'manageProfile'
+assert_not_contains 'nor print the manual steps' "$out" 'Cmd-Q'
 rm -f "${work}/running"
+
+# The only-profile rule is applied again on the list as it is after shutdown (review round 6): the
+# python side refuses when one profile is left, even if the earlier shell-side check passed.
+only_home="${work}/only-home"
+only_root="${only_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${only_root}/Solo"
+printf '{"profile":{"info_cache":{"Solo":{"name":"Solo","user_name":"solo@corp.test"}}}}' > "${only_root}/Local State"
+py_rc=0
+py_src="$(awk '/^    cat <<.PY.$/ { on = 1; next } /^PY$/ { on = 0 } on' "$tool")"
+python3 -I -c "$py_src" delete "$only_root" Solo 2> /dev/null || py_rc=$?
+assert_eq 'deleting the last profile is refused by the editor itself (exit 3)' "$py_rc" 3
+assert_contains 'and Local State still lists it' "$(cat "${only_root}/Local State")" 'Solo'
 
 # A lock that is still being taken is busy; only a stale one is reclaimed.
 mkdir -p "${lockdir}"
