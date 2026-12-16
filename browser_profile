@@ -4,8 +4,8 @@
 # The email is the handle: every PROFILE argument matches the account first, then the profile name,
 # then its directory. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
 # carry its shell completion. See README.md ("Browser profiles").
-# shellcheck disable=SC2317  # functions run indirectly (bp_with_browser_closed "$@", the EXIT trap), which the
-# final `; exit` makes shellcheck read as unreachable
+# shellcheck disable=SC2317,SC2329  # functions run indirectly (bp_with_browser_closed "$@", the EXIT trap),
+# which the final `; exit` makes shellcheck read as unreachable / never invoked (SC2329 in 0.11)
 set -euo pipefail
 
 bp_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
