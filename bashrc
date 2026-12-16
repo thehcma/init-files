@@ -1866,17 +1866,37 @@ function _init_files_browser_profile_reply()
 # delete) profiles by the account email signed in to them (name, then directory, for profiles with none). Bash 3.2-safe.
 function _init_files_browser_profile_complete()
 {
-    local cur="${COMP_WORDS[COMP_CWORD]}" prev="" cmd="${COMP_WORDS[0]}"
+    local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i w line
-    local -a pos=()
-    local words=""
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0
+    local -a words=() pos=()
+    local list=""
 
     COMPREPLY=()
-    [[ $COMP_CWORD -ge 1 ]] && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    # Readline breaks words at "@" (COMP_WORDBREAKS), which would cut an email in two, so the line up
+    # to the cursor is split here instead: on blanks outside quotes. cur is the word under the cursor.
+    line="${COMP_LINE:0:COMP_POINT}"
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [[ -n "$q" ]]; then
+            cur+="$c"
+            [[ "$c" == "$q" ]] && q=""
+        elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
+            if [[ "$started" -eq 1 ]]; then
+                words+=("$cur")
+                cur=""
+                started=0
+            fi
+        else
+            [[ "$c" == '"' || "$c" == "'" ]] && q="$c"
+            cur+="$c"
+            started=1
+        fi
+    done
+    [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
     [[ "$cmd" == edge ]] && { browser=edge; other=chrome; }
-    for ((i = 1; i < COMP_CWORD; i++)); do
-        w="${COMP_WORDS[i]}"
+    for ((i = 1; i < ${#words[@]}; i++)); do
+        w="${words[i]}"
         case "$w" in
             --chrome) browser=chrome; other=edge ;;
             --edge) browser=edge; other=chrome ;;
@@ -1895,15 +1915,15 @@ function _init_files_browser_profile_complete()
             # First word: the actions only (the bare `chrome EMAIL` form still works, but the
             # explicit `open` is what completes the emails).
             if [[ "$cur" == -* ]]; then
-                words='--chrome --edge --help'
+                list='--chrome --edge --help'
             else
-                words='list new rename open delete help'
+                list='list new rename open delete help'
             fi
             ;;
-        list) words='--accounts --complete --chrome --edge' ;;
+        list) list='--accounts --complete --chrome --edge' ;;
         new)
             if [[ "$cur" == -* ]]; then
-                words='--name --no-signin --wait --yes --chrome --edge'
+                list='--name --no-signin --wait --yes --chrome --edge'
             elif [[ "$prev" != --name && "$prev" != --wait && ${#pos[@]} -eq 1 ]]; then
                 # Offer the accounts already signed in to the other browser: the common case.
                 _init_files_browser_profile_reply "$script" "--$other" list --accounts
@@ -1911,14 +1931,14 @@ function _init_files_browser_profile_complete()
             ;;
         delete)
             if [[ "$cur" == -* ]]; then
-                words='--yes --chrome --edge'
+                list='--yes --chrome --edge'
             elif [[ ${#pos[@]} -eq 1 ]]; then
                 _init_files_browser_profile_reply "$script" "--$browser" list --complete
             fi
             ;;
         rename)
             if [[ "$cur" == -* ]]; then
-                words='--yes --chrome --edge'
+                list='--yes --chrome --edge'
             elif [[ ${#pos[@]} -eq 1 ]]; then
                 _init_files_browser_profile_reply "$script" "--$browser" list --complete
             elif [[ ${#pos[@]} -eq 2 ]]; then
@@ -1927,16 +1947,24 @@ function _init_files_browser_profile_complete()
             ;;
         open)
             if [[ "$cur" == -* ]]; then
-                words='--chrome --edge'
+                list='--chrome --edge'
             elif [[ ${#pos[@]} -eq 1 ]]; then
                 _init_files_browser_profile_reply "$script" "--$browser" list --complete
             fi
             ;;
         *) ;;
     esac
-    if [[ -n "$words" ]]; then
+    if [[ -n "$list" ]]; then
         # shellcheck disable=SC2207
-        COMPREPLY=($(compgen -W "$words" -- "$cur"))
+        COMPREPLY=($(compgen -W "$list" -- "$cur"))
+    fi
+    # Readline replaces only what follows the last "@" of the word, so a candidate must start there:
+    # for me@g that is "gmail.test", not "me@gmail.test".
+    if [[ "$cur" == *@* && ${#COMPREPLY[@]} -gt 0 ]]; then
+        local keep="${cur%"${cur##*@}"}"
+        for i in "${!COMPREPLY[@]}"; do
+            COMPREPLY[i]="${COMPREPLY[i]#"$keep"}"
+        done
     fi
     return 0
 }
@@ -2856,6 +2884,11 @@ function check_tool_versions()
 # Linux the alias of the same name launches the binary instead). See browser_profile.
 function chrome()
 {
+    # Off macOS this is not ours: keep whatever `chrome` the PATH provides.
+    if ! _init_is_darwin; then
+        command chrome "$@"
+        return
+    fi
     browser_profile --chrome "$@"
 }
 
@@ -3861,6 +3894,10 @@ EOF
 # Microsoft Edge on a profile chosen by its signed-in account: edge EMAIL [URL...] (macOS only).
 function edge()
 {
+    if ! _init_is_darwin; then
+        command edge "$@"
+        return
+    fi
     browser_profile --edge "$@"
 }
 

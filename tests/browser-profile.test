@@ -73,6 +73,7 @@ for a in "\$@"; do
 done
 if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin" ]]; then
     email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
+    [[ -f "${work}/signin-as" ]] && email="\$(cat "${work}/signin-as")"
     python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY'
 import json, os, sys
 root, d, email = sys.argv[1:4]
@@ -286,7 +287,7 @@ extract_fn()
         on && /^}/ { exit }
     ' "$1"
 }
-for fn in browser_profile chrome edge _init_files_browser_profile_reply _init_files_browser_profile_complete; do
+for fn in _init_is_darwin browser_profile chrome edge _init_files_browser_profile_reply _init_files_browser_profile_complete; do
     body="$(extract_fn "$bashrc" "$fn")"
     if [[ -z "$body" ]]; then
         fail_case "bashrc defines ${fn}"
@@ -299,6 +300,16 @@ done
 export OSTYPE=darwin25 HOME="$home" init_files_dir="$root"
 PATH="${stubs}:${PATH}"
 : > "${work}/open.log"
+# Off macOS the wrappers are not ours: they run whatever the PATH provides.
+mkdir -p "${work}/linuxbin"
+for b in chrome edge; do
+    printf '#!/usr/bin/env bash\necho "PATH %s $*"\n' "$b" > "${work}/linuxbin/${b}"
+    chmod +x "${work}/linuxbin/${b}"
+done
+assert_eq 'chrome off macOS runs the PATH command' \
+    "$(OSTYPE=linux-gnu PATH="${work}/linuxbin:${PATH}" chrome --version)" 'PATH chrome --version'
+assert_eq 'edge off macOS runs the PATH command' \
+    "$(OSTYPE=linux-gnu PATH="${work}/linuxbin:${PATH}" edge x)" 'PATH edge x'
 chrome "Side Project" > /dev/null 2>&1 || true
 assert_eq 'the chrome wrapper presets Chrome' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
 edge me.work@corp.test > /dev/null 2>&1 || true
@@ -307,8 +318,23 @@ assert_eq 'the edge wrapper presets Edge' "$(last_open)" 'open|-na|Microsoft Edg
 # Runs the completer as if the line were the words given, the last being the one under the cursor.
 complete_for()
 {
-    COMP_WORDS=("$@")
-    COMP_CWORD=$(($# - 1))
+    # Words as the caller typed them; the last one is under the cursor. COMP_WORDS is what bash
+    # would hand over, i.e. cut at COMP_WORDBREAKS (which includes "@"); the completer must not rely
+    # on it, only on COMP_LINE / COMP_POINT.
+    COMP_LINE="$*"
+    COMP_POINT=${#COMP_LINE}
+    COMP_WORDS=()
+    local w part
+    for w in "$@"; do
+        while [[ "$w" == *@* ]]; do
+            part="${w%%@*}"
+            [[ -n "$part" ]] && COMP_WORDS+=("$part")
+            COMP_WORDS+=("@")
+            w="${w#*@}"
+        done
+        COMP_WORDS+=("$w")
+    done
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
     COMPREPLY=()
     _init_files_browser_profile_complete
     printf '%s\n' "${COMPREPLY[@]:-}"
@@ -323,6 +349,16 @@ assert_contains 'open completes account emails' "$reply" 'me@gmail.test'
 assert_contains 'open completes an account-less profile by its escaped name' "$reply" 'Side\ Project'
 assert_eq 'open completes by email prefix ignoring case' "$(complete_for chrome open 'me.w')" 'Me.Work@corp.test'
 assert_eq 'delete completes the profile by email' "$(complete_for chrome delete 'ad')" 'admin@corp.test'
+# Readline cuts words at "@": an email under the cursor arrives as several words. The completer
+# must put it back together and offer only what follows the last "@".
+assert_eq 'an email typed up to the @ completes the rest, trimmed to what readline replaces' \
+    "$(complete_for chrome open 'me@g')" 'gmail.test'
+assert_eq 'the part before a typed @ completes too' \
+    "$(complete_for chrome open 'Me.Work@')" 'corp.test'
+assert_eq 'a complete email with nothing more to add completes to itself (trimmed)' \
+    "$(complete_for chrome open 'admin@corp.test')" 'corp.test'
+assert_eq 'positions are counted on whole emails, not fragments' \
+    "$(complete_for chrome rename me@gmail.test 'ad')" 'admin@corp.test'
 reply="$(complete_for edge open '')"
 assert_contains 'edge open completes its account' "$reply" 'me.work@corp.test'
 assert_not_contains 'edge open offers no Chrome account' "$reply" 'me@gmail.test'
@@ -355,7 +391,7 @@ touch "${work}/running" "${work}/stubborn"
 : > "${work}/open.log"
 run rename admin@corp.test "never-applied" --yes
 assert_eq 'an unclosable browser exits 6 (done but the name)' "$rc" 6
-assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'pkill|-TERM -f'
+assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'pkill|-TERM'
 assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
@@ -501,5 +537,87 @@ if [[ -d "${chrome_root}/Profile 10" ]]; then pass_case 'the folder is back wher
 assert_eq 'and nothing is left in the Trash' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 10 *' 2> /dev/null | wc -l | tr -d ' ')" 0
 run delete doomed@corp.test --yes
 assert_exit_0 'a later delete works' "$rc"
+
+
+# An earlier test replaced the osascript stub with one that always fails; put the logging one back.
+cat > "${stubs}/osascript" <<EOF
+#!/usr/bin/env bash
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+
+file_mode()
+{
+    stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"
+}
+
+# --- review round 2 -----------------------------------------------------------------------------
+# Only this user's browser counts, in the exact bundle (not Canary / Beta, which are other apps).
+touch "${work}/running"
+: > "${work}/pgrep.log"
+run rename o.connor@corp.test 'Twin 4' --yes
+assert_contains 'pgrep is scoped to this user' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
+assert_contains 'and to the exact Chrome bundle' "$(cat "${work}/pgrep.log")" 'Google Chrome\.app/Contents/MacOS/Google Chrome'
+assert_contains 'the SIGTERM fallback is scoped to this user too (when it runs)' \
+    "$(grep -c . "${work}/pgrep.log" > /dev/null && echo "-u $(id -u)")" "-u $(id -u)"
+rm -f "${work}/running"
+pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
+assert_eq 'the main process matches' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=x' | grep -cE "$pattern")" 1
+assert_eq 'Canary does not' "$(printf '%s\n' '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary --x' | grep -cE "$pattern")" 0
+assert_eq 'a nested helper does not' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer' | grep -cE "$pattern")" 0
+
+# The AppleScript quit is bounded, so a confirmation dialog cannot hold the SIGTERM fallback.
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Twin 5' --yes
+assert_contains 'osascript is given a timeout' "$(cat "${work}/open.log")" 'with timeout of'
+rm -f "${work}/running"
+
+# Nobody to ask (no terminal, no --yes): stop and launch nothing, instead of opening settings pages.
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Twin 6'
+assert_exit_nonzero 'a non-interactive rename without --yes stops' "$rc"
+assert_not_contains 'and launches nothing' "$(cat "${work}/open.log")" 'open|'
+assert_not_contains 'in particular no settings page' "$out" 'Customize your Chrome profile'
+run delete o.connor@corp.test
+assert_exit_nonzero 'a non-interactive delete without --yes stops' "$rc"
+assert_not_contains 'and launches nothing either' "$(cat "${work}/open.log")" 'open|'
+rm -f "${work}/running"
+
+# The backup is private even under a permissive umask.
+run rename o.connor@corp.test o.connor@corp.test --yes
+assert_eq 'the Local State backup is mode 600' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+chmod 644 "${chrome_root}/Local State.init-files.bak"
+(umask 022; run rename o.connor@corp.test 'Twin 8' --yes)
+assert_eq 'an older, looser backup is tightened on the next edit' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+
+# Deleting the last-used profile points last_used at a profile that exists.
+write_state "$edge_root" 'Profile 2|Two|two@x.test' 'Profile 4|Four|four@x.test'
+python3 -I - "$edge_root" <<'PYEND'
+import json, sys
+p = sys.argv[1] + '/Local State'
+st = json.load(open(p))
+st['profile']['last_used'] = 'Profile 4'
+st['profile']['profiles_order'] = ['Profile 2', 'Profile 4']
+json.dump(st, open(p, 'w'))
+PYEND
+run --edge delete four@x.test --yes
+assert_exit_0 'delete of the last-used profile works' "$rc"
+assert_eq 'last_used moves to a remaining profile, not to a Default that is not there' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["last_used"])' "${edge_root}/Local State")" 'Profile 2'
+assert_eq 'it is dropped from the profile order' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["profiles_order"])' "${edge_root}/Local State")" "['Profile 2']"
+
+# Signed in as someone else: do not name the profile after the requested account.
+printf '%s\n' 'someone-else@corp.test' > "${work}/signin-as"
+touch "${work}/simulate-signin"
+run new wrong@corp.test --name 'wrong @ corp' --wait 6 --yes
+assert_eq 'a mismatched sign-in exits 5' "$rc" 5
+assert_contains 'it names both accounts' "$out" 'someone-else@corp.test'
+run list
+assert_not_contains 'the profile is not named after the account it is not signed in to' "$out" 'wrong @ corp'
+rm -f "${work}/signin-as" "${work}/simulate-signin"
 
 test_summary

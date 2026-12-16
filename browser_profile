@@ -140,7 +140,7 @@ bp_select_browser()
             bp_app="Google Chrome"
             bp_root="${HOME}/Library/Application Support/Google/Chrome"
             bp_signin_url_prefix="https://accounts.google.com/ServiceLogin?Email="
-            bp_main_pattern='^/.*\.app/Contents/MacOS/Google Chrome( |$)'
+            bp_main_pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
             bp_settings_url="chrome://settings/manageProfile"
             bp_settings_steps="In the Chrome tab that opened, click the name field under \"Customize your Chrome profile\", type the new name and press Enter."
             ;;
@@ -148,7 +148,7 @@ bp_select_browser()
             bp_app="Microsoft Edge"
             bp_root="${HOME}/Library/Application Support/Microsoft Edge"
             bp_signin_url_prefix="https://login.microsoftonline.com/?login_hint="
-            bp_main_pattern='^/.*\.app/Contents/MacOS/Microsoft Edge( |$)'
+            bp_main_pattern='^/.*/Microsoft Edge\.app/Contents/MacOS/Microsoft Edge( |$)'
             bp_settings_url="edge://settings/profiles"
             bp_settings_steps="In the Edge tab that opened, find this profile's card, choose Edit, type the new name and Save."
             ;;
@@ -188,8 +188,13 @@ def write_json(path, obj):
     # Atomic, same mode as before, compact like the browser writes it. <file>.init-files.bak is the
     # file as it was just before this edit, so restoring it (browser closed) undoes exactly this edit.
     st = os.stat(path)
-    with open(path, 'rb') as src, open(path + '.init-files.bak', 'wb') as dst:
+    bak = path + '.init-files.bak'
+    # Private from the first byte (the caller's umask would make it world-readable), also when an
+    # older backup exists with a looser mode.
+    fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as dst, open(path, 'rb') as src:
         dst.write(src.read())
+    os.chmod(bak, 0o600)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -303,7 +308,10 @@ elif mode == 'delete':
         if isinstance(prof.get(key), list):
             prof[key] = [x for x in prof[key] if x != d]
     if prof.get('last_used') == d:
-        prof['last_used'] = 'Default'
+        # Default only when it is there; else the first profile left (never a name the browser
+        # would have to create empty).
+        left = sorted(prof['info_cache'], key=order)
+        prof['last_used'] = 'Default' if 'Default' in prof['info_cache'] else (left[0] if left else 'Default')
     write_json(ls_path, ls)
 
 else:
@@ -333,10 +341,12 @@ bp_require_data()
 
 # True while the browser's main process runs. Not `pgrep -x "$bp_app"`: Edge and Chrome keep
 # background processes of the same name under Contents/Frameworks/ (parent PID 1) after the app
-# quits, so a name match says "running" forever. The main one lives in Contents/MacOS/.
+# quits, so a name match says "running" forever. The main one lives in Contents/MacOS/, in the
+# exact bundle (a Canary / Beta build is another app), and is this user's (another logged-in user's
+# browser cannot be closed from here and would read as "never quits").
 bp_running()
 {
-    pgrep -f "$bp_main_pattern" >/dev/null 2>&1
+    pgrep -u "$(id -u)" -f "$bp_main_pattern" >/dev/null 2>&1
 }
 
 # Opens the browser on DIR, handing any further arguments to it. `-n` makes `open` pass the
@@ -348,14 +358,15 @@ bp_launch()
     open -na "$bp_app" --args "--profile-directory=${dir}" "$@"
 }
 
-# "? QUESTION [Y/n]" with a yes default; --yes answers it. A non-interactive run without --yes fails.
+# "? QUESTION [Y/n]" with a yes default; --yes answers it. Returns 1 for an answer of no and 2 when
+# there is nobody to ask (no terminal) and no --yes: the callers treat those differently.
 bp_confirm()
 {
     local question="$1" reply=""
     [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
     if [[ ! -t 0 ]]; then
         init_files_warn "${question}: not interactive; pass --yes to allow it"
-        return 1
+        return 2
     fi
     read -r -p "$(init_files_paint 2 '1;36' '?') ${question} $(bp_yn_hint y) " reply || return 1
     [[ -z "$reply" || "$reply" =~ ^[Yy] ]]
@@ -368,7 +379,7 @@ bp_confirm_no()
     [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
     if [[ ! -t 0 ]]; then
         init_files_warn "${question}: not interactive; pass --yes to allow it"
-        return 1
+        return 2
     fi
     read -r -p "$(init_files_paint 2 '1;36' '?') ${question} $(bp_yn_hint n) " reply || return 1
     [[ "$reply" =~ ^[Yy] ]]
@@ -397,9 +408,11 @@ bp_quit_browser()
     [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=10
     wait_s=$((10#$wait_s))
     ((wait_s <= 300)) || wait_s=300
-    osascript -e "tell application \"${bp_app}\" to quit" >/dev/null 2>&1 || true
+    # Bounded: a confirmation dialog in the browser would otherwise hold this call (the Apple event
+    # timeout is minutes) and the SIGTERM fallback would not run on time.
+    osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
     bp_wait_gone "$wait_s" && return 0
-    pkill -TERM -f "$bp_main_pattern" >/dev/null 2>&1 || true
+    pkill -TERM -u "$(id -u)" -f "$bp_main_pattern" >/dev/null 2>&1 || true
     bp_wait_gone "$wait_s"
 }
 
@@ -553,8 +566,10 @@ bp_cmd_open()
 }
 
 # Quit the browser if it is running (after asking), run "$@", reopen it on DIR (the last-used
-# profile when DIR is empty) if it had been up. Returns 1, having changed nothing, when the
-# browser is left running or will not quit; the caller then says what to do by hand.
+# profile when DIR is empty) if it had been up. Having changed nothing, returns 1 when the browser
+# is left running by an answer of no or will not quit (the caller then guides the manual route),
+# 3 when there was nobody to ask (no terminal, no --yes: the caller stops and launches nothing),
+# and 2 when the operation itself failed (the browser is reopened).
 bp_with_browser_closed()
 {
     local dir="$1" was_running=0
@@ -568,7 +583,9 @@ bp_with_browser_closed()
         bp_note "The browser rewrites its profile list when it exits, so it must be closed to change it."
         bp_note "It reopens on ${dir:-its last-used profile}."
         bp_fd=1
-        bp_confirm "Close ${bp_app} and continue?" || return 1
+        local asked=0
+        bp_confirm "Close ${bp_app} and continue?" || asked=$?
+        [[ "$asked" -eq 0 ]] || { [[ "$asked" -eq 2 ]] && return 3; return 1; }
         if ! bp_quit_browser; then
             init_files_warn "${bp_app} did not quit (a prompt may be holding it)"
             return 1
@@ -607,6 +624,7 @@ bp_rename_or_guide()
 {
     local dir="$1" name="$2" rc=0
     bp_with_browser_closed "$dir" bp_do_rename "$dir" "$name" || rc=$?
+    [[ "$rc" -ne 3 ]] || init_files_die "nothing changed: pass --yes to close ${bp_app} and rename ${dir}"
     [[ "$rc" -eq 0 ]] || bp_guide_rename "$dir" "$name"
     bp_ok "${bp_app} ${dir} is now named \"${name}\""
 }
@@ -703,7 +721,12 @@ bp_cmd_new()
         exit 4
     fi
     if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
-        init_files_warn "${dir} is signed in as ${signed}, not ${account}"
+        # Naming it after an account it is not signed in to would be a lie in the profile list.
+        bp_fd=2
+        bp_warn "${dir} is signed in as ${signed}, not ${account}; not naming it"
+        bp_step "Sign it out and in as ${account} in the browser, or remove the profile"
+        bp_cmd "browser_profile --${bp_browser} delete $(bp_q "$dir")"
+        exit 5
     fi
     bp_ok "Signed in as ${signed}"
     bp_step "Naming the profile \"${name}\""
@@ -772,6 +795,7 @@ bp_cmd_delete()
     bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
     case "$rc" in
         0) ;;
+        3) init_files_die "nothing changed: pass --yes to close ${bp_app} and delete ${dir}" ;;
         1)
             bp_fd=2
             bp_warn "Could not delete ${dir}: ${bp_app} is still running"
