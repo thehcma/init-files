@@ -408,6 +408,8 @@ touch "${work}/running" "${work}/stubborn"
 run rename admin@corp.test "never-applied" --yes
 assert_eq 'an unclosable browser exits 6 (done but the name)' "$rc" 6
 assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'pkill|-TERM'
+assert_contains 'SIGTERM is scoped to this user and to the main process only' "$(cat "${work}/open.log")" \
+    'pkill|-TERM -u '"$(id -u)"' -f ^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
 assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
@@ -575,8 +577,6 @@ touch "${work}/running"
 run rename o.connor@corp.test 'Twin 4' --yes
 assert_contains 'pgrep is scoped to this user' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
 assert_contains 'and to the exact Chrome bundle' "$(cat "${work}/pgrep.log")" 'Google Chrome\.app/Contents/MacOS/Google Chrome'
-assert_contains 'the SIGTERM fallback is scoped to this user too (when it runs)' \
-    "$(grep -c . "${work}/pgrep.log" > /dev/null && echo "-u $(id -u)")" "-u $(id -u)"
 rm -f "${work}/running"
 pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
 assert_eq 'the main process matches' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=x' | grep -cE "$pattern")" 1
@@ -682,6 +682,37 @@ chmod u+w "${chrome_root}/Profile 13"
 assert_exit_nonzero 'a failed Preferences write fails the rename' "$rc"
 run list
 assert_not_contains 'and the Local State edit is undone' "$out" 'Atom 3'
+
+# A Preferences whose shape is wrong is refused before Local State is written (review round 5).
+rm -f "${work}/running"
+printf '{"profile":"oops"}' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 5'
+assert_exit_nonzero 'a Preferences with a non-object profile fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State kept the old name' "$out" 'Atom 5'
+printf '{"profile":null}' > "${chrome_root}/Profile 13/Preferences"
+rm -f "${work}/running"
+run rename atom@corp.test 'Atom 6'
+assert_exit_0 'a null profile is repaired and the rename works' "$rc"
+assert_eq 'and the Preferences carry the name' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["name"])' "${chrome_root}/Profile 13/Preferences")" 'Atom 6'
+
+# A browser that will not reopen after a successful edit is reported, not claimed as success.
+cat > "${stubs}/open.real" < "${stubs}/open"
+cat > "${stubs}/open" <<EOF
+#!/usr/bin/env bash
+printf 'open|%s\n' "\$*" >> "${work}/open.log"
+exit 1
+EOF
+chmod +x "${stubs}/open"
+touch "${work}/running"
+run rename atom@corp.test 'Atom 7' --yes
+assert_exit_nonzero 'a failed reopen after a rename is not success' "$rc"
+assert_contains 'it says the edit was applied' "$out" 'is now named "Atom 7"'
+assert_contains 'and that the browser could not be reopened' "$out" 'could not be reopened'
+cat "${stubs}/open.real" > "${stubs}/open"
+chmod +x "${stubs}/open"
+rm -f "${work}/running" "${stubs}/open.real"
 
 # A failed rename after a confirmed quit still reopens the browser.
 printf '{not json' > "${chrome_root}/Profile 13/Preferences"
