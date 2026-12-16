@@ -9,6 +9,9 @@ readonly script_dir
 source "${script_dir}/lib/test-assert"
 test_init
 
+# Inherited colour settings must not decide what these tests see; they are set per case below.
+unset NO_COLOR CLICOLOR_FORCE
+
 root="$(cd "${script_dir}/.." && pwd)"
 readonly root
 

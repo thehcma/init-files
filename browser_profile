@@ -216,6 +216,27 @@ def profiles(root):
     rows.sort(key=lambda r: order(r[0]))
     return rows
 
+def resolve(ps, query):
+    # ('ok', dir) | ('amb', rows) | ('none', None). Exact matches (account, folder, name) come
+    # before the fuzzy ones (start or part of an account, part of a name), so a profile named "Work"
+    # is not shadowed by another one signed in as work@example.com.
+    q = query.lower()
+    steps = [
+        lambda p: p[2].lower() == q,
+        lambda p: p[0].lower() == q,
+        lambda p: p[1].lower() == q,
+        lambda p: p[2] != '' and p[2].lower().startswith(q),
+        lambda p: p[2] != '' and q in p[2].lower(),
+        lambda p: q in p[1].lower(),
+    ]
+    for test in steps:
+        hits = [p for p in ps if test(p)]
+        if len(hits) == 1:
+            return 'ok', hits[0][0]
+        if len(hits) > 1:
+            return 'amb', hits
+    return 'none', None
+
 mode, root = sys.argv[1], sys.argv[2]
 
 if mode == 'list':
@@ -223,26 +244,42 @@ if mode == 'list':
         print('\t'.join(r))
 
 elif mode == 'resolve':
-    q = sys.argv[3].lower()
-    ps = profiles(root)
-    steps = [
-        lambda p: p[2].lower() == q,
-        lambda p: p[2] != '' and p[2].lower().startswith(q),
-        lambda p: p[0].lower() == q,
-        lambda p: p[1].lower() == q,
-        lambda p: p[2] != '' and q in p[2].lower(),
-        lambda p: q in p[1].lower(),
-    ]
-    for test in steps:
-        hits = [p for p in ps if test(p)]
-        if len(hits) == 1:
-            print(hits[0][0])
-            sys.exit(0)
-        if len(hits) > 1:
-            for h in hits:
-                print('\t'.join(h))
-            sys.exit(2)
+    kind, res = resolve(profiles(root), sys.argv[3])
+    if kind == 'ok':
+        print(res)
+        sys.exit(0)
+    if kind == 'amb':
+        for h in res:
+            print('\t'.join(h))
+        sys.exit(2)
     sys.exit(1)
+
+elif mode == 'complete':
+    # Completion candidates, each checked against the resolver: a candidate is offered only if it
+    # selects its own profile; otherwise that profile is offered by its full folder path (which
+    # always means exactly that folder). So Tab never proposes a word that opens another profile.
+    seen = set()
+    ps = profiles(root)
+
+    def offer(cand, d):
+        kind, res = resolve(ps, cand)
+        return kind == 'ok' and res == d
+
+    for d, name, email in ps:
+        cands = []
+        if email:
+            cands.append(email)
+        else:
+            if name and not re.fullmatch(r'Profile \d+', name):
+                cands.append(name)
+            cands.append(d)
+        good = [c for c in cands if offer(c, d)]
+        if not good:
+            good = [os.path.join(root, d)]
+        for c in good:
+            if c.lower() not in seen:
+                seen.add(c.lower())
+                print(c)
 
 elif mode == 'resolvedir':
     # An explicit folder (e.g. the full path `list` prints): exact folder identity, never an account
@@ -281,20 +318,28 @@ elif mode == 'account':
 elif mode == 'rename':
     d, name = sys.argv[3], sys.argv[4]
     ls_path = os.path.join(root, 'Local State')
+    pref_path = os.path.join(root, d, 'Preferences')
+    # Everything is read and validated before anything is written: an unreadable Preferences must
+    # not leave the new name in Local State alone.
     ls = read_json(ls_path)
     entry = ls.get('profile', {}).get('info_cache', {}).get(d)
     if entry is None:
         sys.exit(1)
+    prefs = read_json(pref_path) if os.path.exists(pref_path) else None
+    ls_before = open(ls_path, 'rb').read()
     entry['name'] = name
     entry['is_using_default_name'] = False
     write_json(ls_path, ls)
     # The profile's own Preferences carries the name too; keep them in step so the browser does
     # not overwrite the list from it on the next start.
-    pref_path = os.path.join(root, d, 'Preferences')
-    if os.path.exists(pref_path):
-        prefs = read_json(pref_path)
+    if prefs is not None:
         prefs.setdefault('profile', {})['name'] = name
-        write_json(pref_path, prefs)
+        try:
+            write_json(pref_path, prefs)
+        except BaseException:
+            with open(ls_path, 'wb') as f:
+                f.write(ls_before)
+            raise
 
 elif mode == 'delete':
     d = sys.argv[3]
@@ -449,7 +494,7 @@ bp_resolve()
         2)
             bp_fd=2
             bp_warn "\"${query}\" matches more than one ${bp_app} profile; name one by its folder:"
-            printf '%s\n' "$out" | awk -F'\t' '{ printf "    %-10s %s  <%s>\n", $1, $2, ($3 == "" ? "no account" : $3) }' >&2
+            printf '%s\n' "$out" | awk -F'\t' -v r="$bp_root" '{ printf "    %s  %s  <%s>\n", "\047" r "/" $1 "\047", $2, ($3 == "" ? "no account" : $3) }' >&2
             exit 2
             ;;
         1) init_files_die "no ${bp_app} profile matches \"${query}\" (see: browser_profile --${bp_browser} list)" ;;
@@ -465,17 +510,26 @@ bp_resolve()
 
 bp_lock_dir=""
 
+# Releases the lock only if it is still ours: a stale-lock reclaimer may have replaced it.
 bp_unlock()
 {
     [[ -n "$bp_lock_dir" ]] || return 0
-    rm -f "${bp_lock_dir}/pid"
-    rmdir "$bp_lock_dir" 2>/dev/null || true
+    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "$$" ]]; then
+        rm -f "${bp_lock_dir}/pid"
+        rmdir "$bp_lock_dir" 2>/dev/null || true
+    fi
     bp_lock_dir=""
+}
+
+# Modification time of a path in epoch seconds (GNU stat, else BSD stat).
+bp_mtime()
+{
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
 bp_lock()
 {
-    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder dir
+    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder dir stale
     mkdir -p "$state"
     dir="${state}/browser-profile.${bp_browser}.lock"
     if ! mkdir "$dir" 2>/dev/null; then
@@ -483,10 +537,19 @@ bp_lock()
         if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
             init_files_die "another browser_profile (pid ${holder}) is changing the ${bp_app} profiles; wait for it to finish"
         fi
-        # No live holder: a run that was killed. Reclaim it.
-        rm -f "${dir}/pid"
-        rmdir "$dir" 2>/dev/null || true
-        mkdir "$dir" 2>/dev/null || init_files_die "could not take the ${bp_app} profile lock (${dir})"
+        # A directory without a pid yet is a run that is still taking the lock, not a dead one:
+        # busy, unless it has sat that way for a while.
+        if [[ -z "$holder" ]] && (($(date +%s) - $(bp_mtime "$dir") < 10)); then
+            init_files_die "another browser_profile is taking the ${bp_app} profile lock; wait for it to finish"
+        fi
+        # No live holder: a run that was killed. Move it aside atomically (only one reclaimer's
+        # rename can succeed, and it can never remove a lock somebody else has just taken), then
+        # take a fresh one.
+        stale="${dir}.stale.$$"
+        mv "$dir" "$stale" 2>/dev/null || true
+        rm -f "${stale}/pid"
+        rmdir "$stale" 2>/dev/null || true
+        mkdir "$dir" 2>/dev/null || init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
     fi
     bp_lock_dir="$dir"
     printf '%s\n' "$$" > "${dir}/pid"
@@ -529,10 +592,9 @@ bp_cmd_list()
             bp_py list | awk -F'\t' '$3 != "" && !seen[tolower($3)]++ { print $3 }'
             ;;
         complete)
-            # Account emails first (the memorable handle); profiles without one by name, then dir.
-            bp_py list | awk -F'\t' '
-                $3 != "" { if (!seen[tolower($3)]++) print $3; next }
-                { if ($2 != "" && $2 !~ /^Profile [0-9]+$/) print $2; print $1 }'
+            # Account emails first (the memorable handle); profiles without one by name, then folder;
+            # each candidate is checked against the resolver, else the full folder path is offered.
+            bp_py complete
             ;;
         table)
             {
@@ -601,7 +663,10 @@ bp_with_browser_closed()
 
 bp_do_rename()
 {
-    bp_py rename "$1" "$2" || init_files_die "could not rename ${1} (not in the profile list?)"
+    if ! bp_py rename "$1" "$2"; then
+        init_files_warn "could not rename ${1} (not in the profile list, or its files could not be updated); nothing was changed"
+        return 1
+    fi
 }
 
 # The browser could not be closed, so the name cannot be changed from here: open its own profile
@@ -615,7 +680,7 @@ bp_guide_rename()
     bp_note "${bp_settings_steps}"
     bp_field "name" "$name"
     bp_step "Or close ${bp_app} (Cmd-Q) and run"
-    bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
+    bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
     exit 6
 }
 
@@ -700,7 +765,7 @@ bp_cmd_new()
         bp_launch "$dir"
         bp_ok "Opened in ${bp_app}, not signed in"
         bp_step "Next: sign in there, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
+        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         return 0
     fi
 
@@ -717,7 +782,7 @@ bp_cmd_new()
         bp_fd=2
         bp_warn "No account signed in on ${dir} after ${wait_s}s"
         bp_step "Finish the sign-in, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
+        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         exit 4
     fi
     if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
@@ -725,7 +790,7 @@ bp_cmd_new()
         bp_fd=2
         bp_warn "${dir} is signed in as ${signed}, not ${account}; not naming it"
         bp_step "Sign it out and in as ${account} in the browser, or remove the profile"
-        bp_cmd "browser_profile --${bp_browser} delete $(bp_q "$dir")"
+        bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
         exit 5
     fi
     bp_ok "Signed in as ${signed}"
@@ -800,7 +865,7 @@ bp_cmd_delete()
             bp_fd=2
             bp_warn "Could not delete ${dir}: ${bp_app} is still running"
             bp_step "Close it (Cmd-Q), then run"
-            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "$dir")"
+            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
             exit 6
             ;;
         *) init_files_die "${dir} was not deleted (see above); ${bp_app} was reopened if it had been running" ;;

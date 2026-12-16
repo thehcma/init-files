@@ -17,6 +17,9 @@ readonly root
 tool="${root}/browser_profile"
 bashrc="${root}/bashrc"
 
+# Nothing inherited may decide colour or where state lives: both are set per test below.
+unset NO_COLOR CLICOLOR_FORCE XDG_STATE_HOME
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -262,7 +265,7 @@ assert_eq 'new reads as steps, labelled fields and a copyable command' "$out" "$
     '    name      ui @ corp' \
     '✓ Opened in Google Chrome, not signed in' \
     '▸ Next: sign in there, then name the profile' \
-    "    \$ browser_profile --chrome rename ui-check@corp.test 'ui @ corp'")"
+    "    \$ browser_profile --chrome rename '${chrome_root}/ui-check@corp.test' 'ui @ corp'")"
 assert_not_contains 'no colour without a terminal' "$out" $'\033['
 colour_out="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-colour@corp.test --no-signin 2>&1)"
 assert_contains 'CLICOLOR_FORCE=1 colours it' "$colour_out" $'\033['
@@ -396,7 +399,7 @@ assert_contains 'it opens the browser profile settings on that profile' "$(cat "
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
 assert_contains 'it says how to retry, quoted so it pastes and runs' "$out" \
-    "browser_profile --chrome rename 'Profile 3' never-applied"
+    "browser_profile --chrome rename '${chrome_root}/Profile 3' never-applied"
 run list
 assert_not_contains 'nothing was changed' "$out" 'never-applied'
 rm -f "${work}/stubborn"
@@ -619,5 +622,77 @@ assert_contains 'it names both accounts' "$out" 'someone-else@corp.test'
 run list
 assert_not_contains 'the profile is not named after the account it is not signed in to' "$out" 'wrong @ corp'
 rm -f "${work}/signin-as" "${work}/simulate-signin"
+
+
+# --- review round 3 -----------------------------------------------------------------------------
+# Exact matches (account, folder, name) come before fuzzy ones: a profile named "Work" is not
+# shadowed by another one signed in as work@example.com.
+add_profile 'Profile 11' 'Work' ''
+add_profile 'Profile 12' 'Elsewhere' 'work@example.com'
+run Work
+assert_eq 'an exact name beats the start of another profile account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 11'
+run work@example.com
+assert_eq 'the exact account still opens its own profile' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 12'
+run work@ex
+assert_eq 'the start of an account still works when no name matches exactly' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 12'
+
+# Completion only offers words that select their own profile; otherwise the full folder path.
+run list --complete
+assert_contains 'the unsigned profile is offered by name' "$out" 'Work'
+assert_contains 'the signed-in one by account' "$out" 'work@example.com'
+add_profile 'dup1' 'D1' 'dup@corp.test'
+add_profile 'dup2' 'D2' 'dup@corp.test'
+run list --complete
+assert_contains 'two profiles with one account are offered by full folder path' "$out" "${chrome_root}/dup1"
+assert_contains 'both of them' "$out" "${chrome_root}/dup2"
+assert_eq 'and the ambiguous account is not offered bare' "$(grep -cxF 'dup@corp.test' <<< "$out" || true)" 0
+run "${chrome_root}/dup2"
+assert_eq 'the offered path opens exactly that profile' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=dup2'
+run dup@corp.test
+assert_eq 'the ambiguous account is refused, listing full paths' "$rc" 2
+assert_contains 'the candidates are full, quoted folder paths' "$out" "'${chrome_root}/dup1'"
+
+# Rename keeps Local State and Preferences consistent.
+add_profile 'Profile 13' 'Atom' 'atom@corp.test'
+printf '{not json' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 2'
+assert_exit_nonzero 'an unreadable Preferences fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State was not touched' "$out" 'Atom 2'
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+chmod a-w "${chrome_root}/Profile 13"
+run rename atom@corp.test 'Atom 3'
+chmod u+w "${chrome_root}/Profile 13"
+assert_exit_nonzero 'a failed Preferences write fails the rename' "$rc"
+run list
+assert_not_contains 'and the Local State edit is undone' "$out" 'Atom 3'
+
+# A failed rename after a confirmed quit still reopens the browser.
+printf '{not json' > "${chrome_root}/Profile 13/Preferences"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename atom@corp.test 'Atom 4' --yes
+assert_contains 'the browser was reopened on that profile even though the edit failed' \
+    "$(grep -x 'open|-na|Google Chrome|--args|--profile-directory=Profile 13' "${work}/open.log" || true)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 13'
+rm -f "${work}/running"
+
+# A lock that is still being taken is busy; only a stale one is reclaimed.
+mkdir -p "${lockdir}"
+run rename atom@corp.test 'Atom 5' --yes
+assert_exit_nonzero 'a lock directory without a pid yet is a run that is still starting: busy' "$rc"
+assert_contains 'and it says so' "$out" 'taking'
+touch -t 202001010000 "${lockdir}"
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 5' --yes
+assert_exit_0 'the same directory left for a while is reclaimed' "$rc"
+if [[ -e "$lockdir" || -e "${lockdir}.stale.$$" ]]; then
+    fail_case 'the lock and its reclaimed leftover are gone'
+else
+    pass_case 'the lock and its reclaimed leftover are gone'
+fi
 
 test_summary
