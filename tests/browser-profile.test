@@ -102,11 +102,21 @@ EOF
 cat > "${stubs}/pgrep" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${work}/pgrep.log"
-[[ -e "${work}/running" ]] && echo 4242
+if [[ -e "${work}/running" ]]; then
+    echo 4242
+    [[ -e "${work}/other-pid" ]] && cat "${work}/other-pid"
+    exit 0
+fi
+exit 1
 EOF
+# ps -o command= -p PID: the command line of PID, from ps-cmd-PID, else ps-cmd, else the main Chrome.
 cat > "${stubs}/ps" <<EOF
 #!/usr/bin/env bash
-if [[ -e "${work}/ps-cmd" ]]; then cat "${work}/ps-cmd"; else echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; fi
+pid=""
+while [[ \$# -gt 0 ]]; do [[ "\$1" == -p ]] && pid="\$2"; shift; done
+if [[ -e "${work}/ps-cmd-\${pid}" ]]; then cat "${work}/ps-cmd-\${pid}"
+elif [[ -e "${work}/ps-cmd" ]]; then cat "${work}/ps-cmd"
+else echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; fi
 EOF
 cat > "${stubs}/killer" <<EOF
 #!/usr/bin/env bash
@@ -1124,6 +1134,76 @@ else
 fi
 tail -n 1 "$tool" > "${work}/last-line"
 assert_eq 'the script ends with the call and the exit in one line' "$(cat "${work}/last-line")" '{ bp_main "$@"; exit; }'
+
+# --- review round 12 ----------------------------------------------------------------------
+# Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
+bpfn="$(awk '/^bp_cmd_is_this_root\(\)$/,/^}$/' "$tool")"
+chk() { # command line -> yes / no
+    ( bp_root="/R/Chrome Dir"; eval "$bpfn"; if bp_cmd_is_this_root "$1"; then echo yes; else echo no; fi )
+}
+assert_eq 'no --user-data-dir: the default root, this instance' "$(chk '/A/Chrome')" yes
+assert_eq 'the exact root' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir')" yes
+assert_eq 'the root with a trailing slash' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir/')" yes
+assert_eq 'the root followed by another switch' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir --no-first-run')" yes
+assert_eq 'the root followed by a URL' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir https://example.test')" yes
+assert_eq 'a sibling that merely starts with the root is another instance' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir-proxy')" no
+assert_eq 'another directory is another instance' "$(chk '/A/Chrome --user-data-dir=/elsewhere/proxy --proxy-server=x')" no
+assert_eq 'URL text that holds the flag is not the flag' "$(chk '/A/Chrome https://example.test/?--user-data-dir=/elsewhere')" yes
+assert_eq 'the space form is not a Chromium switch value: the default root' "$(chk '/A/Chrome --user-data-dir /elsewhere/proxy')" yes
+
+# With another instance running, the graceful quit by app name is left out (it would reach both).
+printf '/A/Google Chrome --user-data-dir=/elsewhere/proxy' > "${work}/ps-cmd-4343"
+echo 4343 > "${work}/other-pid"
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Two-Instances' --yes
+assert_not_contains 'AppleScript is not used while another instance of the app runs' "$(cat "${work}/open.log")" 'osascript'
+assert_contains 'only this data directory pid is signalled' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+assert_not_contains 'and the other instance is not' "$(cat "${work}/open.log")" 'kill|-TERM 4343'
+rm -f "${work}/ps-cmd-4343" "${work}/other-pid" "${work}/running" "${work}/stubborn"
+
+# A browser whose command line only CONTAINS the flag text (a URL) still counts as running.
+printf '/A/Google Chrome https://example.test/?--user-data-dir=/elsewhere' > "${work}/ps-cmd"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Url-Flag' --yes
+assert_contains 'a URL holding the flag text does not hide a running browser' "$(cat "${work}/open.log")" 'osascript'
+rm -f "${work}/ps-cmd" "${work}/running"
+
+# An interrupted delete is recovered by the next run, before anything else (also `open`).
+add_profile 'Profile 21' 'Crash' 'crash@corp.test'
+pend="${home}/.local/state/init-files/browser-profile.chrome.pending"
+mkdir -p "${home}/.Trash" "${home}/.local/state/init-files"
+mv "${chrome_root}/Profile 21" "${home}/.Trash/Google Chrome Profile 21 crashed"
+printf 'Profile 21\t%s\n' "${home}/.Trash/Google Chrome Profile 21 crashed" > "$pend"
+rm -f "${work}/running"
+run open crash@corp.test
+assert_exit_0 'a run after an interrupted delete still works' "$rc"
+assert_contains 'it says it put the folder back' "$out" 'put back from the Trash'
+if [[ -d "${chrome_root}/Profile 21" && ! -e "$pend" ]]; then pass_case 'the folder is back and the note is gone'; else fail_case 'the folder is back and the note is gone'; fi
+
+# If the list edit had been done, the note is obsolete and the Trash copy stays.
+mkdir -p "${home}/.Trash/Google Chrome Gone 1"
+printf 'GoneProfile\t%s\n' "${home}/.Trash/Google Chrome Gone 1" > "$pend"
+run open crash@corp.test
+assert_exit_0 'a note for a profile the list no longer names is dropped' "$rc"
+if [[ ! -e "$pend" && -d "${home}/.Trash/Google Chrome Gone 1" ]]; then pass_case 'and the Trash copy is left alone'; else fail_case 'and the Trash copy is left alone'; fi
+
+# A folder that cannot be put back stops the next run, with where it is.
+mkdir -p "${home}/.Trash/Google Chrome Stuck 1"
+python3 -I - "$chrome_root" <<'PYS'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Stuck21'] = {'name': 'Stuck', 'user_name': 'stuck21@corp.test'}
+json.dump(d, open(p, 'w'))
+PYS
+mkdir -p "${chrome_root}/Stuck21"
+printf 'Stuck21\t%s\n' "${home}/.Trash/Google Chrome Stuck 1" > "$pend"
+run open crash@corp.test
+assert_exit_0 'a profile folder that exists again drops the note' "$rc"
+rm -f "$pend"
+rm -rf "${chrome_root}/Stuck21"
 
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).

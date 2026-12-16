@@ -473,19 +473,54 @@ bp_running()
     [[ -n "$(bp_pids)" ]]
 }
 
+# Every main process of this browser bundle for this user, whatever data directory it uses.
+bp_main_pids()
+{
+    pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null || true
+}
+
+# True when the command line COMMAND belongs to the instance on this data directory: it names no
+# --user-data-dir (the browser's default root, which is bp_root), or the one it names is bp_root.
+# The switch counts only at an argument boundary, so URL text such as ?--user-data-dir=/x does not;
+# its value runs to the next " --" (the root holds a space, so it cannot stop at the first one),
+# and is compared whole: <root>-proxy is another directory, <root>/ and <root> followed by
+# positional arguments (a URL) are this one. `ps` joins the arguments with spaces, so an argument
+# that itself holds " --" inside a data directory path cannot be told apart; that is not a path a
+# browser is started with.
+bp_cmd_is_this_root()
+{
+    local value tail
+    if [[ ! "$1" =~ (^|[[:space:]])--user-data-dir=(.*)$ ]]; then
+        return 0
+    fi
+    value="${BASH_REMATCH[2]}"
+    value="${value%% --*}"
+    tail="${value#"$bp_root"}"
+    [[ "$tail" != "$value" ]] || return 1
+    [[ -z "$tail" || "$tail" == / || "$tail" == " "* || "$tail" == "/ "* ]]
+}
+
 # Pids of the browser's main process for THIS data directory, one per line. A browser started with
 # its own --user-data-dir (a proxy profile, say) is another instance that must neither hold this
-# tool up nor be terminated by it, so those are left out unless the directory is this one.
+# tool up nor be terminated by it.
 bp_pids()
 {
     local pid cmd
-    for pid in $(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null); do
-        cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
-        if [[ "$cmd" == *"--user-data-dir="* && "$cmd" != *"--user-data-dir=${bp_root}"* ]]; then
-            continue
+    for pid in $(bp_main_pids); do
+        cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null || true)"
+        if bp_cmd_is_this_root "$cmd"; then
+            printf '%s\n' "$pid"
         fi
-        printf '%s\n' "$pid"
     done
+}
+
+# True when a main process of this bundle belongs to another data directory.
+bp_other_instance_running()
+{
+    local all mine
+    all="$(bp_main_pids | wc -l | tr -d ' ')"
+    mine="$(bp_pids | wc -l | tr -d ' ')"
+    [[ "$all" -gt "$mine" ]]
 }
 
 # Opens the browser on DIR, handing any further arguments to it. `-n` makes `open` pass the
@@ -549,8 +584,13 @@ bp_quit_browser()
     ((wait_s <= 300)) || wait_s=300
     # Bounded: a confirmation dialog in the browser would otherwise hold this call (the Apple event
     # timeout is minutes) and the SIGTERM fallback would not run on time.
-    osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
-    bp_wait_gone "$wait_s" && return 0
+    # AppleScript names the app, not a process: with another instance of it running (a proxy profile
+    # on its own data directory) the quit would reach that one too, so it is left out and only the
+    # verified pids of this data directory are signalled.
+    if ! bp_other_instance_running; then
+        osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
+        bp_wait_gone "$wait_s" && return 0
+    fi
     # BROWSER_PROFILE_KILL: the program that sends the signal (tests point it at a stub).
     local pid
     for pid in $(bp_pids); do
@@ -709,6 +749,41 @@ bp_lock()
     bp_lock_dir="$dir"
     printf '%s %s\n' "$bp_host" "$$" > "${dir}/pid"
     trap bp_unlock EXIT
+    bp_pending="${state}/browser-profile.${bp_browser}.pending"
+    bp_recover_pending
+}
+
+# A delete moves the folder to the Trash and then edits the list. A run that dies between the two
+# (a kill, a power cut) leaves the list naming a profile whose data is in the Trash, and a browser
+# started then would recreate an empty one. The move is therefore written down first
+# (<dir> TAB <trash path>); every later run, `open` included, finishes or undoes it under the lock
+# before doing anything else.
+bp_pending=""
+bp_recover_pending()
+{
+    [[ -f "$bp_pending" ]] || return 0
+    local dir="" dest=""
+    IFS=$'\t' read -r dir dest < "$bp_pending" || true
+    if [[ -z "$dir" || -z "$dest" ]]; then
+        rm -f "$bp_pending"
+        return 0
+    fi
+    # The list no longer names it: the edit was done, the Trash copy is meant to be there.
+    if [[ -f "${bp_root}/Local State" ]] && ! bp_py list 2>/dev/null | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+        rm -f "$bp_pending"
+        return 0
+    fi
+    # Not moved yet (the run died right after writing this note): nothing to do.
+    if [[ -d "${bp_root}/${dir}" || ! -e "$dest" ]]; then
+        rm -f "$bp_pending"
+        return 0
+    fi
+    if mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
+        rm -f "$bp_pending"
+        init_files_warn "an earlier delete of ${dir} was interrupted; its folder was put back from the Trash"
+        return 0
+    fi
+    init_files_die "an earlier delete of ${dir} was interrupted and its folder is still in the Trash (${dest}); the ${bp_app} profile list still names it. Move it back to '${bp_root}/${dir}', then run again"
 }
 
 # --- actions ---------------------------------------------------------------------------------------
@@ -1025,15 +1100,23 @@ bp_do_delete()
             n=$((n + 1))
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
+        # Written before the move, removed when the list edit is done or the move is undone.
+        [[ -z "$bp_pending" ]] || printf '%s\t%s\n' "$dir" "$dest" > "$bp_pending"
         if ! { mkdir -p "$trash" && mv -n "${bp_root}/${dir}" "$dest" && [[ ! -e "${bp_root}/${dir}" ]]; }; then
+            [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
             init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
             return 1
         fi
     fi
-    if ! bp_py delete "$dir"; then
+    if bp_py delete "$dir"; then
+        [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+        return 0
+    fi
+    if true; then
         init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
         if [[ -n "$dest" ]]; then
             if [[ ! -e "${bp_root}/${dir}" ]] && mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
+                [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
                 init_files_warn "its folder was put back; nothing was changed"
             else
                 # Local State still lists a profile whose data is in the Trash: reopening the
