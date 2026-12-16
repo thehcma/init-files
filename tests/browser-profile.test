@@ -1074,6 +1074,57 @@ assert_eq 'without @ as a break the whole email is offered' "$(complete_for chro
 COMP_WORDBREAKS="$saved_wb"
 assert_eq 'with @ as a break only the tail is offered' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
 
+# A run is not broken by the script file being replaced underneath it (a pasted breakage: "syntax
+# error near unexpected token" printed after the work was done). bash reads a script as it runs, so
+# a file replaced meanwhile is read on from the old byte offset. The copy sleeps in a stubbed `open`,
+# the file is rewritten in place with extra lines on top, and the run must still end cleanly; the
+# same scenario on a copy whose final exit is on its own line must show the failure, so the test can fail.
+live="${work}/live-tool"
+mkdir -p "${live}/lib" "${work}/slowbin"
+cp "${root}/lib/error" "${live}/lib/error"
+cat > "${work}/slowbin/open" <<'SLOW'
+#!/usr/bin/env bash
+sleep 2
+exit 0
+SLOW
+chmod +x "${work}/slowbin/open"
+rm -f "${work}/running"
+live_run()
+{
+    # $1 = script to run, $2 = lines to insert after its first line while it runs
+    cp "$1" "${live}/browser_profile"
+    (
+        OSTYPE=darwin25 HOME="$home" PATH="${work}/slowbin:${stubs}:${PATH}" bash "${live}/browser_profile" > "${work}/live.out" 2>&1
+        echo "exit=$?" >> "${work}/live.out"
+    ) &
+    local pid=$! k
+    sleep 0.7
+    {
+        head -n 1 "$1"
+        for ((k = 0; k < $2; k++)); do printf '# shifted line %d, with a ) and a }\n' "$k"; done
+        tail -n +2 "$1"
+    } > "${live}/browser_profile.new"
+    cat "${live}/browser_profile.new" > "${live}/browser_profile"
+    wait "$pid" || true
+}
+head -n -1 "$tool" > "${live}/old-script"
+printf 'bp_main "$@"\nexit\n' >> "${live}/old-script"
+old_failures=0
+for shift_by in 3 7 29; do
+    live_run "$tool" "$shift_by"
+    assert_contains "the script survives being replaced mid-run (shifted by ${shift_by})" "$(cat "${work}/live.out")" 'exit=0'
+    assert_not_contains "with no syntax error (shifted by ${shift_by})" "$(cat "${work}/live.out")" 'syntax error'
+    live_run "${live}/old-script" "$shift_by"
+    if grep -q 'syntax error' "${work}/live.out"; then old_failures=$((old_failures + 1)); fi
+done
+if [[ "$old_failures" -ge 1 ]]; then
+    pass_case 'an exit on its own line does break under the same replacement (the test can fail)'
+else
+    fail_case 'an exit on its own line does break under the same replacement (the test can fail)'
+fi
+tail -n 1 "$tool" > "${work}/last-line"
+assert_eq 'the script ends with the call and the exit in one line' "$(cat "${work}/last-line")" '{ bp_main "$@"; exit; }'
+
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
 # shellcheck disable=SC2016  # the $( ) is the point: it must stay literal

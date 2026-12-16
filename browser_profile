@@ -4,6 +4,8 @@
 # The email is the handle: every PROFILE argument matches the account first, then the profile name,
 # then its directory. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
 # carry its shell completion. See README.md ("Browser profiles").
+# shellcheck disable=SC2317  # functions run indirectly (bp_with_browser_closed "$@", the EXIT trap), which the
+# final `; exit` makes shellcheck read as unreachable
 set -euo pipefail
 
 bp_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1143,4 +1145,8 @@ bp_main()
     esac
 }
 
-bp_main "$@"
+# `exit` inside a one-line group with the call: bash reads a script from disk as it runs, and a line that is
+# not parsed yet is read from the old byte offset. A file replaced while a run is in progress (a
+# refresh, a commit in this clone) would otherwise yield a syntax error after the work is done.
+# Parsed together with the call, the exit needs nothing more from the file.
+{ bp_main "$@"; exit; }
