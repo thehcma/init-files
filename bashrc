@@ -1929,10 +1929,16 @@ function _init_files_browser_profile_complete()
         quote="${cur:0:1}"
         cur="${cur:1}"
     fi
-    # Readline replaces only what follows the last "@" of an unquoted word (an open quote protects
-    # the "@", so there it replaces the whole word): candidates are cut after that prefix.
-    if [[ -z "$quote" && "$cur" == *@* ]]; then
-        keep="${cur%"${cur##*@}"}"
+    # Readline replaces only what follows the last word-break character ("@" here, and whatever
+    # COMP_WORDBREAKS holds, ":" by default) of an unquoted word; an open quote protects them, so
+    # there it replaces the whole word. Candidates are cut after that prefix.
+    if [[ -z "$quote" ]]; then
+        local wb="@${COMP_WORDBREAKS:-:}" k=0
+        for ((i = 0; i < ${#cur}; i++)); do
+            c="${cur:i:1}"
+            [[ "$c" != [[:space:]\"\'] && "$wb" == *"$c"* ]] && k=$((i + 1))
+        done
+        keep="${cur:0:k}"
     fi
 
     case "${pos[0]:-}" in

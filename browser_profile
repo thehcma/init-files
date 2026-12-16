@@ -225,20 +225,21 @@ def write_json(path, obj):
             os.unlink(tmp)
         raise
 
-def restore_bytes(path, data):
-    # Puts saved bytes back through a temporary file and an atomic replace, with the file's own
-    # mode, so a failed restore can never leave a truncated or partly written file behind.
+def stage_bytes(path, data):
+    # Writes DATA to a temporary file next to PATH, with PATH's mode, and returns its name. Done
+    # before a change is committed, so that undoing it is only an atomic os.replace that needs no
+    # new space and cannot leave a truncated file behind.
     st = os.stat(path)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
         os.chmod(tmp, st.st_mode & 0o777)
-        os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    return tmp
 
 def order(d):
     m = re.fullmatch(r'Profile (\d+)', d)
@@ -371,6 +372,7 @@ elif mode == 'rename':
             prefs['profile'] = {}
         prefs['profile']['name'] = name
     ls_before = open(ls_path, 'rb').read()
+    undo = stage_bytes(ls_path, ls_before)
     entry['name'] = name
     entry['is_using_default_name'] = False
     try:
@@ -380,8 +382,14 @@ elif mode == 'rename':
         if prefs is not None:
             write_json(pref_path, prefs)
     except BaseException:
-        restore_bytes(ls_path, ls_before)
+        try:
+            os.replace(undo, ls_path)
+        except BaseException:
+            sys.stderr.write('could not undo the change to %s\n' % ls_path)
+            sys.exit(7)
         raise
+    else:
+        os.unlink(undo)
 
 elif mode == 'delete':
     d = sys.argv[3]
@@ -390,19 +398,22 @@ elif mode == 'delete':
     prof = ls.get('profile', {})
     if d not in prof.get('info_cache', {}):
         sys.exit(1)
-    if len(prof['info_cache']) <= 1:
-        # Re-checked here, on the list as it is now (the browser was closed after the first check).
+    # What is left is judged by the folders that exist: a cached entry whose folder is gone is not a
+    # profile the browser can open, so it neither makes this "not the last one" nor a fallback.
+    existing = [k for k in prof['info_cache'] if k != d and os.path.isdir(os.path.join(root, k))]
+    if not existing:
+        # Re-checked here, on the data as it is now (the browser was closed after the first check).
         sys.stderr.write('refusing to delete the only profile\n')
         sys.exit(3)
     del prof['info_cache'][d]
     for key in ('profiles_order', 'last_active_profiles'):
         if isinstance(prof.get(key), list):
             prof[key] = [x for x in prof[key] if x != d]
-    if prof.get('last_used') == d:
-        # Default only when it is there; else the first profile left (never a name the browser
-        # would have to create empty).
-        left = sorted(prof['info_cache'], key=order)
-        prof['last_used'] = 'Default' if 'Default' in prof['info_cache'] else (left[0] if left else 'Default')
+    if prof.get('last_used') == d or prof.get('last_used') not in existing:
+        # Default only when it is there on disk; else the first existing profile (never a name the
+        # browser would have to create empty).
+        left = sorted(existing, key=order)
+        prof['last_used'] = 'Default' if 'Default' in existing else left[0]
     write_json(ls_path, ls)
 
 else:
@@ -709,6 +720,9 @@ bp_cmd_open()
             *) break ;;
         esac
     done
+    # The same lock as new / rename / delete: opening while one of them has the browser closed would
+    # restart it before its files are written, and the running browser would then overwrite them.
+    bp_lock
     if [[ $# -eq 0 ]]; then
         open -na "$bp_app"
         return
@@ -745,8 +759,14 @@ bp_with_browser_closed()
             return 1
         fi
     fi
-    local rc=0
-    "$@" || rc=2
+    local rc=0 op=0
+    "$@" || op=$?
+    [[ "$op" -eq 0 ]] || rc=2
+    # An undo that failed leaves the profile list inconsistent: the browser stays closed (reopening
+    # it would let it rewrite that list), and the caller says how to recover.
+    if [[ "$op" -eq 7 ]]; then
+        return 7
+    fi
     if [[ "$was_running" -eq 1 ]]; then
         local reopened=0
         if [[ -n "$dir" ]]; then bp_launch "$dir" || reopened=$?; else open -na "$bp_app" || reopened=$?; fi
@@ -758,10 +778,20 @@ bp_with_browser_closed()
 
 bp_do_rename()
 {
-    if ! bp_py rename "$1" "$2"; then
-        init_files_warn "could not rename ${1} (not in the profile list, or its files could not be updated); nothing was changed"
-        return 1
-    fi
+    local rc=0
+    bp_py rename "$1" "$2" || rc=$?
+    case "$rc" in
+        0) ;;
+        7)
+            # The undo itself failed: the profile list may hold the new name while Preferences does not.
+            init_files_warn "the change could not be undone; ${bp_root}/Local State may be inconsistent (the state before is in 'Local State.init-files.bak')"
+            return 7
+            ;;
+        *)
+            init_files_warn "could not rename ${1} (not in the profile list, or its files could not be updated); nothing was changed"
+            return 1
+            ;;
+    esac
 }
 
 # The browser could not be closed, so the name cannot be changed from here: open its own profile
@@ -788,6 +818,9 @@ bp_rename_or_guide()
     if [[ "$rc" -eq 4 ]]; then
         bp_ok "${bp_app} ${dir} is now named \"${name}\""
         init_files_die "but ${bp_app} could not be reopened: start it yourself"
+    fi
+    if [[ "$rc" -eq 7 ]]; then
+        init_files_die "${dir}: the rename failed half way and could not be undone; ${bp_app} was left closed. Restore '${bp_root}/Local State.init-files.bak' over '${bp_root}/Local State', then start ${bp_app}"
     fi
     if [[ "$rc" -eq 2 ]]; then
         init_files_die "${dir} was not renamed (see above); ${bp_app} was reopened if it had been running"

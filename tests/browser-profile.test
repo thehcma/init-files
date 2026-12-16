@@ -514,6 +514,9 @@ sleep 30 &
 holder=$!
 printf '%s %s\n' "$(host_key)" "$holder" > "${lockdir}/pid"
 run_xdg() { rc=0; out="$(XDG_STATE_HOME="${work}/other-state" OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?; }
+run open twin@corp.test
+assert_exit_nonzero 'open waits for the lock too (a held lock blocks it)' "$rc"
+assert_contains 'and names the holder' "$out" "pid ${holder}"
 run_xdg rename 'Twin' 'Twin 2' --yes
 assert_exit_nonzero 'a different XDG_STATE_HOME does not get round the lock (it follows HOME)' "$rc"
 run rename 'Twin' 'Twin 2' --yes
@@ -750,10 +753,10 @@ chmod 444 "${rb}/f"
 restored="$(python3 -I - "$py_src" "${rb}/f" <<'PYT'
 import sys, re
 src, path = sys.argv[1], sys.argv[2]
-m = re.search(r'def restore_bytes\(path, data\):.*?\n(?=\ndef |\n[a-z])', src, re.S)
+m = re.search(r'def stage_bytes\(path, data\):.*?\n(?=\ndef |\n[a-z])', src, re.S)
 import os, tempfile
 exec(m.group(0))
-restore_bytes(path, b'restored')
+os.replace(stage_bytes(path, b'restored'), path)
 print(open(path, 'rb').read().decode(), oct(os.stat(path).st_mode & 0o777))
 PYT
 )"
@@ -832,6 +835,59 @@ assert_contains 'the refusal names that host' "$out" 'some-other-host'
 assert_contains 'and says how to clear it' "$out" "remove ${lockdir}"
 if [[ -d "$lockdir" ]]; then pass_case 'the foreign lock is left in place'; else fail_case 'the foreign lock is left in place'; fi
 rm -rf "$lockdir"
+
+# Delete counts only folders that exist (review round 9): a cached entry without a folder is not
+# a profile left behind.
+ghost_home="${work}/ghost-home"
+ghost_root="${ghost_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${ghost_root}/Real" "${ghost_root}/Default-less"
+python3 -I - "$ghost_root" <<'PYG'
+import json, os, sys
+root = sys.argv[1]
+json.dump({'profile': {'last_used': 'Real', 'info_cache': {
+    'Real': {'name': 'Real', 'user_name': 'real@corp.test'},
+    'Ghost': {'name': 'Ghost', 'user_name': 'ghost@corp.test'}}}}, open(root + '/Local State', 'w'))
+PYG
+py_rc=0
+python3 -I -c "$py_src" delete "$ghost_root" Real 2> /dev/null || py_rc=$?
+assert_eq 'the only profile with a folder is not deleted, though another is cached' "$py_rc" 3
+assert_contains 'and Local State still lists it' "$(cat "${ghost_root}/Local State")" 'Real'
+mkdir -p "${ghost_root}/Other"
+python3 -I - "$ghost_root" <<'PYG'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Other'] = {'name': 'Other', 'user_name': 'other@corp.test'}
+d['profile']['last_used'] = 'Real'
+json.dump(d, open(p, 'w'))
+PYG
+python3 -I -c "$py_src" delete "$ghost_root" Real
+assert_eq 'last_used moves to a profile that exists, not to the folderless one' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["last_used"])' "${ghost_root}/Local State")" 'Other'
+
+# A word with ":" in it is cut after the ":" too, since readline breaks words there.
+add_profile 'Profile 16' 'Work:Team' ''
+colon="$(complete_for chrome open 'Work:T')"
+assert_eq 'a name with a colon completes to its tail only' "$colon" 'Team'
+
+# An undo that fails keeps the browser closed and says how to recover (review round 9).
+add_profile 'Profile 17' 'Undo' 'undo@corp.test'
+printf '{"profile":{"name":"Undo"}}' > "${chrome_root}/Profile 17/Preferences"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Makes the rename's undo fail: exit 7 is what the editor reports when it cannot put the list back.
+[[ "\$4" == rename ]] && { echo 'could not undo the change' >&2; exit 7; }
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Undo 2' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed undo fails the rename' "$rc"
+assert_contains 'it says how to recover' "$out" 'Local State.init-files.bak'
+assert_not_contains 'and the browser is not reopened' "$(cat "${work}/open.log")" 'open|-na'
+rm -f "${work}/running"
 
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
