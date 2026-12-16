@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# browser_profile + its bashrc wrappers / completion: profile listing, resolving a profile by
+# email / name / directory, open, new, rename, the macOS-only gate, and tab completion.
+# Hermetic: HOME is a temp dir holding fake Chrome / Edge "Local State" files; open, osascript and
+# pgrep are PATH stubs, so no browser is started and no real profile is touched.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+tool="${root}/browser_profile"
+bashrc="${root}/bashrc"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+home="${work}/home"
+stubs="${work}/stubs"
+chrome_root="${home}/Library/Application Support/Google/Chrome"
+edge_root="${home}/Library/Application Support/Microsoft Edge"
+mkdir -p "$chrome_root" "$edge_root" "$stubs"
+
+# --- fixtures --------------------------------------------------------------------------------
+write_state()
+{
+    # $1 = data root; remaining args: dir|name|email (email may be empty)
+    local state_root="$1"
+    shift
+    python3 -I - "$state_root" "$@" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+cache = {}
+for spec in sys.argv[2:]:
+    d, name, email = spec.split('|')
+    cache[d] = {'name': name, 'user_name': email, 'is_using_default_name': True}
+    os.makedirs(os.path.join(root, d), exist_ok=True)
+    with open(os.path.join(root, d, 'Preferences'), 'w') as f:
+        json.dump({'profile': {'name': name}}, f)
+with open(os.path.join(root, 'Local State'), 'w') as f:
+    json.dump({'profile': {'info_cache': cache}, 'other': {'keep': [1, 2]}}, f)
+PY
+}
+
+write_state "$chrome_root" \
+    'Default|Henrique|me@gmail.test' \
+    'Profile 1|Work Main|Me.Work@corp.test' \
+    'Profile 3|work2|admin@corp.test' \
+    'Profile 5|Profile 1|' \
+    'Profile 6|Side Project|'
+# A folder the browser knows nothing about (a removed profile's leftover), named like a future one.
+mkdir -p "${chrome_root}/collide@corp.test"
+write_state "$edge_root" 'Default|Edge Home|me.work@corp.test'
+
+# --- stubs -----------------------------------------------------------------------------------
+# open: logs its arguments one per line between "--" markers; a sign-in launch of a new profile
+# plays the browser: it records the profile signed in as the email in the URL and starts "running".
+cat > "${stubs}/open" <<EOF
+#!/usr/bin/env bash
+{ printf 'open'; for a in "\$@"; do printf '|%s' "\$a"; done; printf '\n'; } >> "${work}/open.log"
+touch "${work}/running"
+dir=""; url=""
+for a in "\$@"; do
+    case "\$a" in
+        --profile-directory=*) dir="\${a#--profile-directory=}" ;;
+        http*) url="\$a" ;;
+    esac
+done
+if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin" ]]; then
+    email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
+    python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY'
+import json, os, sys
+root, d, email = sys.argv[1:4]
+p = os.path.join(root, 'Local State')
+s = json.load(open(p))
+s['profile']['info_cache'][d] = {'name': 'Henrique', 'user_name': email, 'is_using_default_name': True}
+json.dump(s, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': 'Henrique'}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PY
+fi
+exit 0
+EOF
+# osascript / pkill: quit the "browser" unless the test made it stubborn.
+for quitter in osascript pkill; do
+    cat > "${stubs}/${quitter}" <<EOF
+#!/usr/bin/env bash
+printf '${quitter}|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+done
+cat > "${stubs}/pgrep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${work}/pgrep.log"
+[[ -e "${work}/running" ]]
+EOF
+chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pkill" "${stubs}/pgrep"
+
+run()
+{
+    rc=0
+    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?
+}
+
+last_open()
+{
+    grep '^open|' "${work}/open.log" | tail -1
+}
+
+# --- gate ------------------------------------------------------------------------------------
+rc=0
+out="$(OSTYPE=linux-gnu HOME="$home" PATH="${stubs}:${PATH}" "$tool" list 2>&1)" || rc=$?
+assert_exit_nonzero 'fails closed off macOS' "$rc"
+assert_contains 'off-macOS message names the limit' "$out" 'macOS only'
+
+# --- list ------------------------------------------------------------------------------------
+run list
+assert_exit_0 'list succeeds' "$rc"
+assert_eq 'list columns are ACCOUNT, NAME, PATH' "$(head -1 <<< "$out" | tr -s ' ')" 'ACCOUNT NAME PATH'
+assert_eq 'a row reads account, name, absolute path' "$(grep '^Me.Work' <<< "$out" | tr -s ' ')" \
+    "Me.Work@corp.test Work Main ${chrome_root}/Profile 1"
+assert_not_contains 'folders that exist are not marked' "$out" '(missing)'
+mv "${chrome_root}/Profile 5" "${work}/Profile 5.away"
+run list
+assert_contains 'a listed profile whose folder is gone is marked' "$out" "${chrome_root}/Profile 5 (missing)"
+mv "${work}/Profile 5.away" "${chrome_root}/Profile 5"
+assert_contains 'list shows the account' "$out" 'Me.Work@corp.test'
+assert_contains 'list marks a profile without an account' "$out" '-'
+run --edge list
+assert_contains 'list --edge reads Edge' "$out" 'me.work@corp.test'
+assert_not_contains 'list --edge does not show Chrome profiles' "$out" 'Side Project'
+run list --accounts
+assert_eq 'list --accounts is the emails, in profile order' "$out" $'me@gmail.test\nMe.Work@corp.test\nadmin@corp.test'
+run list --complete
+assert_contains 'completion candidates carry a named profile with no account' "$out" 'Side Project'
+# Profile 5 is *named* "Profile 1", the directory of another profile: offering that name would
+# make Tab suggest a word that opens the wrong one, so only its directory is a candidate.
+assert_eq 'a default "Profile N" name is not offered as a name' "$(grep -cx 'Profile 1' <<< "$out" || true)" 0
+assert_contains 'its directory is offered instead' "$out" 'Profile 5'
+
+# --- resolve / open -------------------------------------------------------------------------
+: > "${work}/open.log"
+run "${chrome_root}/Profile 3"
+assert_eq 'a full folder path, as list prints it, names the profile' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run Me.Work@corp.test https://example.test --incognito
+assert_exit_0 'open by exact email succeeds' "$rc"
+assert_eq 'open launches the profile directory and passes the rest through' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1|https://example.test|--incognito'
+run me.work@
+assert_eq 'email match is case-insensitive and by prefix' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1'
+run admin
+assert_eq 'part of an email is enough' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run "Side Project"
+assert_eq 'a profile without an account opens by name' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+run "Profile 1"
+assert_eq 'an exact directory beats a name that happens to look like it' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1'
+run "Profile 5"
+assert_eq 'the profile named like another directory is reached by its own directory' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 5'
+run me
+assert_eq 'ambiguous match exits 2' "$rc" 2
+assert_contains 'ambiguous match lists the candidates' "$out" 'Profile 1'
+run nobody@nowhere.test
+assert_eq 'no match exits 1' "$rc" 1
+assert_contains 'no match points at list' "$out" 'list'
+run --edge me.work@corp.test https://example.test
+assert_eq 'edge opens Microsoft Edge' "$(last_open)" \
+    'open|-na|Microsoft Edge|--args|--profile-directory=Default|https://example.test'
+run open Side
+assert_eq 'open as an action is the same as the bare form' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+run
+assert_eq 'no profile opens the browser as-is' "$(last_open)" 'open|-na|Google Chrome'
+
+# --- rename ----------------------------------------------------------------------------------
+rm -f "${work}/running"
+: > "${work}/open.log"
+run rename admin@corp.test "admin @ corp"
+assert_exit_0 'rename with the browser closed succeeds' "$rc"
+run list
+assert_contains 'rename shows in Local State' "$out" 'admin @ corp'
+assert_eq 'rename keeps the profile Preferences in step' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["name"])' "${chrome_root}/Profile 3/Preferences")" 'admin @ corp'
+assert_eq 'rename leaves unrelated Local State alone' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["other"]["keep"])' "${chrome_root}/Local State")" '[1, 2]'
+if [[ -f "${chrome_root}/Local State.init-files.bak" ]]; then
+    pass_case 'rename keeps a backup of Local State'
+else
+    fail_case 'rename keeps a backup of Local State'
+fi
+assert_not_contains 'a closed browser is not launched' "$(cat "${work}/open.log")" 'open|'
+
+touch "${work}/running"
+run rename admin@corp.test "second"
+assert_exit_nonzero 'rename with the browser running needs --yes when not interactive' "$rc"
+assert_contains 'the refusal says what to pass' "$out" '--yes'
+run list
+assert_not_contains 'a refused rename changes nothing' "$out" 'second'
+: > "${work}/open.log"
+run rename admin@corp.test "second" --yes
+assert_exit_0 'rename --yes quits, edits and succeeds' "$rc"
+assert_contains 'the browser was asked to quit' "$(cat "${work}/open.log")" 'osascript|'
+assert_eq 'the browser is reopened on that profile' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run list
+assert_contains 'the new name is in Local State' "$out" 'second'
+run rename nobody@nowhere.test x
+assert_exit_nonzero 'rename of an unknown profile fails' "$rc"
+run rename admin@corp.test
+assert_exit_nonzero 'rename needs a name' "$rc"
+
+# --- new -------------------------------------------------------------------------------------
+rm -f "${work}/running"
+: > "${work}/open.log"
+run new not-an-email
+assert_exit_nonzero 'new rejects a non-email' "$rc"
+run new me@gmail.test
+assert_exit_nonzero 'new refuses an account that already has a profile' "$rc"
+assert_contains 'the refusal names where it is' "$out" 'Default'
+
+run new fresh@corp.test --no-signin
+assert_exit_0 'new --no-signin creates and opens' "$rc"
+assert_eq 'the new profile folder is named after the account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=fresh@corp.test'
+assert_contains 'new prints the full folder path' "$out" "${chrome_root}/fresh@corp.test"
+run new Up.Per+Tag@Corp.Test --no-signin
+assert_eq 'the folder name is lower-cased (the filesystem folds case)' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=up.per+tag@corp.test'
+run new collide@corp.test --no-signin
+assert_eq 'a taken folder name gets a numeric suffix' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=collide@corp.test-2'
+run new 'x/../y@corp.test' --no-signin
+assert_eq 'path characters in an email cannot make the folder escape the data directory' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=x_.._y@corp.test'
+
+touch "${work}/simulate-signin"
+: > "${work}/open.log"
+run new fresh+tag@corp.test --name "fresh @ corp" --wait 6 --yes
+assert_exit_0 'new signs in, then names the profile' "$rc"
+assert_contains 'the sign-in page is Google with the email prefilled and encoded' "$(cat "${work}/open.log")" \
+    'https://accounts.google.com/ServiceLogin?Email=fresh%2Btag%40corp.test'
+run list
+assert_contains 'the new profile is listed with its account and chosen name' "$out" 'fresh @ corp'
+assert_contains 'the signed-in profile lives in its email-named folder' "$out" "${chrome_root}/fresh+tag@corp.test"
+assert_contains 'the new profile carries the account' "$out" 'fresh+tag@corp.test'
+
+rm -f "${work}/simulate-signin"
+run new late@corp.test --wait 2 --yes
+assert_eq 'new exits 4 when the sign-in never shows up' "$rc" 4
+assert_contains 'the timeout message says how to finish' "$out" 'rename'
+
+# --- bashrc wrappers and completion ---------------------------------------------------------
+extract_fn()
+{
+    awk -v name="$2" '
+        $0 ~ "^(function )?" name "\\(\\)" { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$1"
+}
+for fn in browser_profile chrome edge _init_files_browser_profile_reply _init_files_browser_profile_complete; do
+    body="$(extract_fn "$bashrc" "$fn")"
+    if [[ -z "$body" ]]; then
+        fail_case "bashrc defines ${fn}"
+        continue
+    fi
+    pass_case "bashrc defines ${fn}"
+    eval "$body"
+done
+
+export OSTYPE=darwin25 HOME="$home" init_files_dir="$root"
+PATH="${stubs}:${PATH}"
+: > "${work}/open.log"
+chrome "Side Project" > /dev/null 2>&1 || true
+assert_eq 'the chrome wrapper presets Chrome' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+edge me.work@corp.test > /dev/null 2>&1 || true
+assert_eq 'the edge wrapper presets Edge' "$(last_open)" 'open|-na|Microsoft Edge|--args|--profile-directory=Default'
+
+# Runs the completer as if the line were the words given, the last being the one under the cursor.
+complete_for()
+{
+    COMP_WORDS=("$@")
+    COMP_CWORD=$(($# - 1))
+    COMPREPLY=()
+    _init_files_browser_profile_complete
+    printf '%s\n' "${COMPREPLY[@]:-}"
+}
+
+assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
+assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
+assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
+assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
+reply="$(complete_for chrome open '')"
+assert_contains 'open completes account emails' "$reply" 'me@gmail.test'
+assert_contains 'open completes an account-less profile by its escaped name' "$reply" 'Side\ Project'
+assert_eq 'open completes by email prefix ignoring case' "$(complete_for chrome open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'delete completes the profile by email' "$(complete_for chrome delete 'ad')" 'admin@corp.test'
+reply="$(complete_for edge open '')"
+assert_contains 'edge open completes its account' "$reply" 'me.work@corp.test'
+assert_not_contains 'edge open offers no Chrome account' "$reply" 'me@gmail.test'
+reply="$(complete_for browser_profile --edge open '')"
+assert_contains 'browser_profile --edge open completes Edge accounts' "$reply" 'me.work@corp.test'
+assert_eq 'new completes the other browser accounts' "$(complete_for chrome new '')" 'me.work@corp.test'
+reply="$(complete_for chrome new --)"
+assert_contains 'new completes its options' "$reply" '--no-signin'
+assert_contains 'new completes --name' "$reply" '--name'
+assert_eq 'a value after --name is not completed' "$(complete_for chrome new fresh@corp.test --name '')" ''
+reply="$(complete_for chrome rename 'me')"
+assert_contains 'rename completes the profile by email' "$reply" 'me@gmail.test'
+assert_eq 'rename completes the new name with accounts' "$(complete_for chrome rename admin@corp.test 'ad')" 'admin@corp.test'
+assert_eq 'nothing is completed after the profile (those are browser args)' "$(complete_for chrome open Me.Work@corp.test '')" ''
+assert_eq 'an open quote keeps the name unescaped' "$(complete_for chrome open '"Side')" 'Side Project'
+reply="$(complete_for chrome list --)"
+assert_contains 'list completes --accounts' "$reply" '--accounts'
+
+# --- the browser counts as running by its main process only ------------------------------------
+# (After the completion checks: the delete tests below remove profiles those rely on.)
+touch "${work}/running"
+: > "${work}/pgrep.log"
+run rename admin@corp.test "pg-check" --yes
+assert_contains 'running is judged by the main process path, not by a bare name' "$(cat "${work}/pgrep.log")" 'Contents/MacOS/Google Chrome'
+assert_not_contains 'never by pgrep -x, which also matches the background helpers' "$(cat "${work}/pgrep.log")" '-x'
+rm -f "${work}/running"
+
+# --- a browser that will not quit: fall back to guidance ---------------------------------------
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename admin@corp.test "never-applied" --yes
+assert_eq 'an unclosable browser exits 6 (done but the name)' "$rc" 6
+assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'pkill|-TERM -f'
+assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
+assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
+assert_contains 'it says how to retry' "$out" 'browser_profile --chrome rename Profile 3 "never-applied"'
+run list
+assert_not_contains 'nothing was changed' "$out" 'never-applied'
+rm -f "${work}/stubborn"
+
+# SIGTERM is enough when AppleScript is refused.
+touch "${work}/running"
+cat > "${stubs}/osascript" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+: > "${work}/open.log"
+run rename admin@corp.test "via-sigterm" --yes
+assert_exit_0 'rename works when only SIGTERM closes the browser' "$rc"
+assert_contains 'SIGTERM was used' "$(cat "${work}/open.log")" 'pkill|-TERM'
+rm -f "${work}/running"
+
+# --- delete ------------------------------------------------------------------------------------
+run delete Default --yes
+assert_exit_nonzero 'delete refuses the Default profile' "$rc"
+assert_contains 'the refusal says why' "$out" 'Default'
+run delete "Side Project"
+assert_exit_nonzero 'delete asks first (non-interactive without --yes refuses)' "$rc"
+if [[ -d "${chrome_root}/Profile 6" ]]; then
+    pass_case 'a refused delete leaves the folder'
+else
+    fail_case 'a refused delete leaves the folder'
+fi
+run delete "Side Project" --yes
+assert_exit_0 'delete --yes succeeds' "$rc"
+run list
+assert_not_contains 'the deleted profile is gone from the list' "$out" 'Side Project'
+if [[ ! -d "${chrome_root}/Profile 6" ]]; then
+    pass_case 'its folder left the data directory'
+else
+    fail_case 'its folder left the data directory'
+fi
+assert_eq 'the folder is in the Trash, not erased' \
+    "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 6 *' | wc -l | tr -d ' ')" 1
+run delete nobody@nowhere.test --yes
+assert_exit_nonzero 'delete of an unknown profile fails' "$rc"
+touch "${work}/running"
+: > "${work}/open.log"
+run delete admin@corp.test --yes
+assert_exit_0 'delete quits a running browser and reopens it' "$rc"
+assert_eq 'it reopens on the last-used profile, not the deleted one' "$(last_open)" 'open|-na|Google Chrome'
+rm -f "${work}/running"
+
+test_summary

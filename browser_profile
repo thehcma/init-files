@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+# browser_profile — open Chrome / Edge on a profile picked by the account signed in to it, list
+# the profiles, create one for an account, and rename one. macOS only (fails closed elsewhere).
+# The email is the handle: every PROFILE argument matches the account first, then the profile name,
+# then its directory. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
+# carry its shell completion. See README.md ("Browser profiles").
+set -euo pipefail
+
+bp_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly bp_script_dir
+# shellcheck disable=SC1091
+. "${bp_script_dir}/lib/error"
+
+readonly bp_default_wait=600
+
+bp_usage()
+{
+    cat <<'EOF'
+Usage: browser_profile [--chrome|--edge] [PROFILE [BROWSER-ARGS...]]
+       browser_profile [--chrome|--edge] ACTION ...
+
+Open Chrome (default) or Edge on a profile, chosen by the account signed in to it.
+PROFILE is the account email, an unambiguous start or part of it, the profile name, or the profile
+folder (Default, Profile 3, or the full path `list` prints). Everything after PROFILE is handed to the browser unchanged
+(URLs, --incognito, ...). With no PROFILE the browser opens on its last-used profile.
+
+  open PROFILE [ARGS...]   the same as the bare form (use it when a profile is named like an action)
+  list [--accounts|--complete]
+                           account, name and full folder path of every profile (a folder that is
+                           listed but gone is marked); --accounts prints just the emails,
+                           --complete one completion candidate per line
+  new ACCOUNT [--name NAME] [--no-signin] [--wait SECONDS] [--yes]
+                           create a profile for ACCOUNT (an email; its folder is named after it, sanitized:
+                           lower case, safe characters only): open it, open the browser's
+                           sign-in page with the email prefilled, wait for you to finish (the
+                           browser has no way to sign in without you), then name the profile NAME
+                           (default: the email). Naming needs the browser closed, so it asks first
+  rename PROFILE NAME [--yes]
+                           rename a profile; quits the browser (asking first), edits its profile
+                           list, and reopens it on that profile. The browser rewrites that list
+                           when it exits, so it must close entirely (all windows, every profile)
+                           for the edit to stick. If it cannot be closed, the tool opens the
+                           browser's profile settings on that profile and says what to click
+  delete PROFILE [--yes]   remove a profile from the browser and move its folder to the Trash
+                           (asks first; closes the whole browser like rename, then reopens it on
+                           its last-used profile; never the Default profile)
+
+Options:
+      --chrome            Google Chrome (default)
+      --edge              Microsoft Edge
+      --yes               answer the questions (quit the browser, delete) with yes
+      --wait SECONDS      with new: how long to wait for the sign-in (default: 600)
+      --no-signin         with new: only create and open the profile
+  -h, --help              this help
+
+Examples:
+  chrome me@example.com https://github.com     # the profile signed in as me@example.com
+  edge new me@brk.example --name "me @ BRK"
+  browser_profile --edge list
+EOF
+}
+
+# --- browser table -------------------------------------------------------------------------------
+
+bp_browser=chrome
+bp_app=""
+bp_root=""
+bp_signin_url_prefix=""
+bp_main_pattern=""
+bp_settings_url=""
+bp_settings_steps=""
+
+# Sets the per-browser globals. Chrome and Edge share the --profile-directory flag and the
+# Local State layout, so everything else is browser-independent.
+bp_select_browser()
+{
+    case "$1" in
+        chrome)
+            bp_app="Google Chrome"
+            bp_root="${HOME}/Library/Application Support/Google/Chrome"
+            bp_signin_url_prefix="https://accounts.google.com/ServiceLogin?Email="
+            bp_main_pattern='^/.*\.app/Contents/MacOS/Google Chrome( |$)'
+            bp_settings_url="chrome://settings/manageProfile"
+            bp_settings_steps="In the Chrome tab that opened, click the name field under \"Customize your Chrome profile\", type the new name and press Enter."
+            ;;
+        edge)
+            bp_app="Microsoft Edge"
+            bp_root="${HOME}/Library/Application Support/Microsoft Edge"
+            bp_signin_url_prefix="https://login.microsoftonline.com/?login_hint="
+            bp_main_pattern='^/.*\.app/Contents/MacOS/Microsoft Edge( |$)'
+            bp_settings_url="edge://settings/profiles"
+            bp_settings_steps="In the Edge tab that opened, find this profile's card, choose Edit, type the new name and Save."
+            ;;
+        *) init_files_die "unknown browser: $1" ;;
+    esac
+    bp_browser="$1"
+}
+
+# --- profile data (Local State) --------------------------------------------------------------------
+# JSON is read and written by python3 (macOS ships one with the Command Line Tools, which this
+# repo already requires for git). One embedded program, one mode per call.
+
+bp_python=""
+
+bp_find_python()
+{
+    [[ -n "$bp_python" ]] && return 0
+    bp_python="$(command -v python3 2>/dev/null || true)"
+    [[ -n "$bp_python" ]] || init_files_die "python3 not found (needed to read the browser's profile list)"
+}
+
+bp_py_src=$(
+    cat <<'PY'
+import json, os, re, sys, tempfile
+
+def clean(s):
+    return re.sub(r'[\t\r\n]+', ' ', s or '')
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+
+def write_json(path, obj):
+    # Atomic, same mode as before, compact like the browser writes it; the first edit keeps a copy.
+    st = os.stat(path)
+    bak = path + '.init-files.bak'
+    if not os.path.exists(bak):
+        with open(path, 'rb') as src, open(bak, 'wb') as dst:
+            dst.write(src.read())
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, separators=(',', ':'), ensure_ascii=False)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+def order(d):
+    m = re.fullmatch(r'Profile (\d+)', d)
+    return (d != 'Default', int(m.group(1)) if m else 10 ** 9, d)
+
+def profiles(root):
+    cache = read_json(os.path.join(root, 'Local State')).get('profile', {}).get('info_cache', {})
+    rows = [(d, clean(v.get('name')), clean(v.get('user_name'))) for d, v in cache.items()]
+    rows.sort(key=lambda r: order(r[0]))
+    return rows
+
+mode, root = sys.argv[1], sys.argv[2]
+
+if mode == 'list':
+    for r in profiles(root):
+        print('\t'.join(r))
+
+elif mode == 'resolve':
+    q = sys.argv[3].lower()
+    ps = profiles(root)
+    steps = [
+        lambda p: p[2].lower() == q,
+        lambda p: p[2] != '' and p[2].lower().startswith(q),
+        lambda p: p[0].lower() == q,
+        lambda p: p[1].lower() == q,
+        lambda p: p[2] != '' and q in p[2].lower(),
+        lambda p: q in p[1].lower(),
+    ]
+    for test in steps:
+        hits = [p for p in ps if test(p)]
+        if len(hits) == 1:
+            print(hits[0][0])
+            sys.exit(0)
+        if len(hits) > 1:
+            for h in hits:
+                print('\t'.join(h))
+            sys.exit(2)
+    sys.exit(1)
+
+elif mode == 'nextdir':
+    # The folder is named after the account: readable on disk and in `list`. Lower-cased (the
+    # filesystem folds case, so two spellings would be one folder), anything outside a small safe
+    # set becomes "_", never a leading "." or "-"; a taken name (in the list or on disk, any case)
+    # gets -2, -3, ...
+    base = re.sub(r'[^a-z0-9@._+-]', '_', sys.argv[3].lower()).lstrip('.-')[:100] or 'profile'
+    taken = set(n.lower() for n in [r[0] for r in profiles(root)])
+    try:
+        taken |= set(n.lower() for n in os.listdir(root))
+    except OSError:
+        pass
+    name, n = base, 1
+    while name.lower() in taken:
+        n += 1
+        name = '%s-%d' % (base, n)
+    print(name)
+
+elif mode == 'account':
+    for r in profiles(root):
+        if r[0] == sys.argv[3]:
+            print(r[2])
+            sys.exit(0)
+    sys.exit(1)
+
+elif mode == 'rename':
+    d, name = sys.argv[3], sys.argv[4]
+    ls_path = os.path.join(root, 'Local State')
+    ls = read_json(ls_path)
+    entry = ls.get('profile', {}).get('info_cache', {}).get(d)
+    if entry is None:
+        sys.exit(1)
+    entry['name'] = name
+    entry['is_using_default_name'] = False
+    write_json(ls_path, ls)
+    # The profile's own Preferences carries the name too; keep them in step so the browser does
+    # not overwrite the list from it on the next start.
+    pref_path = os.path.join(root, d, 'Preferences')
+    if os.path.exists(pref_path):
+        prefs = read_json(pref_path)
+        prefs.setdefault('profile', {})['name'] = name
+        write_json(pref_path, prefs)
+
+elif mode == 'delete':
+    d = sys.argv[3]
+    ls_path = os.path.join(root, 'Local State')
+    ls = read_json(ls_path)
+    prof = ls.get('profile', {})
+    if d not in prof.get('info_cache', {}):
+        sys.exit(1)
+    del prof['info_cache'][d]
+    for key in ('profiles_order', 'last_active_profiles'):
+        if isinstance(prof.get(key), list):
+            prof[key] = [x for x in prof[key] if x != d]
+    if prof.get('last_used') == d:
+        prof['last_used'] = 'Default'
+    write_json(ls_path, ls)
+
+else:
+    sys.exit(64)
+PY
+)
+
+# Runs one mode of the embedded program against this browser's data directory.
+bp_py()
+{
+    bp_find_python
+    "$bp_python" -I -c "$bp_py_src" "$1" "$bp_root" "${@:2}"
+}
+
+# --- helpers ---------------------------------------------------------------------------------------
+
+bp_require_macos()
+{
+    [[ "${OSTYPE:-}" == darwin* ]] || init_files_die "browser_profile is macOS only"
+}
+
+bp_require_data()
+{
+    [[ -f "${bp_root}/Local State" ]] ||
+        init_files_die "${bp_app} has no profile data at ${bp_root} (not installed, or never started)"
+}
+
+# True while the browser's main process runs. Not `pgrep -x "$bp_app"`: Edge and Chrome keep
+# background processes of the same name under Contents/Frameworks/ (parent PID 1) after the app
+# quits, so a name match says "running" forever. The main one lives in Contents/MacOS/.
+bp_running()
+{
+    pgrep -f "$bp_main_pattern" >/dev/null 2>&1
+}
+
+# Opens the browser on DIR, handing any further arguments to it. `-n` makes `open` pass the
+# arguments even when the browser is already running; the running instance picks them up.
+bp_launch()
+{
+    local dir="$1"
+    shift
+    open -na "$bp_app" --args "--profile-directory=${dir}" "$@"
+}
+
+# y/N-style prompt with a yes default; --yes answers it. A non-interactive run without --yes fails.
+bp_confirm()
+{
+    local prompt="$1" reply=""
+    [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
+    if [[ ! -t 0 ]]; then
+        printf 'ERROR: %s — not interactive; pass --yes to allow it\n' "$prompt" >&2
+        return 1
+    fi
+    read -r -p "${prompt} [Y/n] " reply || return 1
+    [[ -z "$reply" || "$reply" =~ ^[Yy] ]]
+}
+
+# Like bp_confirm but the default is no (for what cannot be undone from here); --yes answers it.
+bp_confirm_no()
+{
+    local prompt="$1" reply=""
+    [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
+    if [[ ! -t 0 ]]; then
+        printf 'ERROR: %s — not interactive; pass --yes to allow it\n' "$prompt" >&2
+        return 1
+    fi
+    read -r -p "${prompt}? [y/N] " reply || return 1
+    [[ "$reply" =~ ^[Yy] ]]
+}
+
+# Waits up to $1 seconds for the browser to go; 0 when it has.
+bp_wait_gone()
+{
+    local i
+    for ((i = 0; i < $1 * 2; i++)); do
+        bp_running || return 0
+        sleep 0.5
+    done
+    bp_running && return 1
+    return 0
+}
+
+# Asks the browser to quit (AppleScript, which can be refused by macOS Automation or by a "close
+# all windows?" prompt), then terminates its main process: Chromium shuts down cleanly on SIGTERM
+# and writes its profile list on the way out. 1 when it is still there after both.
+bp_quit_browser()
+{
+    local wait_s="${BROWSER_PROFILE_QUIT_WAIT:-10}"
+    # Used in arithmetic below: anything but digits falls back to the default.
+    [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=10
+    osascript -e "tell application \"${bp_app}\" to quit" >/dev/null 2>&1 || true
+    bp_wait_gone "$wait_s" && return 0
+    pkill -TERM -f "$bp_main_pattern" >/dev/null 2>&1 || true
+    bp_wait_gone "$wait_s"
+}
+
+# Percent-encodes the characters that can occur in an email.
+bp_urlencode()
+{
+    local s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) out+="$c" ;;
+            *) out+="$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Resolves QUERY to one profile directory on stdout, or dies with what is ambiguous / missing.
+bp_resolve()
+{
+    local query="$1" out rc=0
+    [[ -n "$query" ]] || init_files_die "empty profile"
+    # A path as `list` prints it (or pasted from Finder) names the profile by its folder.
+    query="${query#"${bp_root}/"}"
+    bp_require_data
+    out="$(bp_py resolve "$query")" || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$out" ;;
+        2)
+            printf 'ERROR: "%s" matches more than one %s profile; name one by directory:\n' "$query" "$bp_app" >&2
+            printf '%s\n' "$out" | awk -F'\t' '{ printf "  %-10s %s  <%s>\n", $1, $2, ($3 == "" ? "no account" : $3) }' >&2
+            exit 2
+            ;;
+        1) init_files_die "no ${bp_app} profile matches \"${query}\" (see: browser_profile --${bp_browser} list)" ;;
+        *) init_files_die "could not read the ${bp_app} profile list (exit ${rc})" ;;
+    esac
+}
+
+# --- actions ---------------------------------------------------------------------------------------
+
+bp_cmd_list()
+{
+    local mode=table
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --accounts) mode=accounts ;;
+            --complete) mode=complete ;;
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            -h | --help) bp_usage; exit 0 ;;
+            *) init_files_die "list: unexpected argument: $1" ;;
+        esac
+        shift
+    done
+    # Completion must stay quiet when the browser is absent or has no profiles yet.
+    if [[ "$mode" != table && ! -f "${bp_root}/Local State" ]]; then
+        return 0
+    fi
+    bp_require_data
+    case "$mode" in
+        accounts)
+            bp_py list | awk -F'\t' '$3 != "" && !seen[tolower($3)]++ { print $3 }'
+            ;;
+        complete)
+            # Account emails first (the memorable handle); profiles without one by name, then dir.
+            bp_py list | awk -F'\t' '
+                $3 != "" { if (!seen[tolower($3)]++) print $3; next }
+                { if ($2 != "" && $2 !~ /^Profile [0-9]+$/) print $2; print $1 }'
+            ;;
+        table)
+            {
+                printf 'ACCOUNT\tNAME\tPATH\n'
+                bp_py list | while IFS=$'\t' read -r d n a; do
+                    printf '%s\t%s\t%s%s\n' "${a:--}" "$n" "${bp_root}/${d}" "$([[ -d "${bp_root}/${d}" ]] || printf ' (missing)')"
+                done
+            } | column -t -s "$(printf '\t')"
+            ;;
+    esac
+}
+
+# Open PROFILE (or the last-used one with none), then pass the rest to the browser.
+bp_cmd_open()
+{
+    local dir
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome; shift ;;
+            --edge) bp_select_browser edge; shift ;;
+            *) break ;;
+        esac
+    done
+    if [[ $# -eq 0 ]]; then
+        open -na "$bp_app"
+        return
+    fi
+    dir="$(bp_resolve "$1")"
+    shift
+    bp_launch "$dir" "$@"
+}
+
+# Quit the browser if it is running (after asking), run "$@", reopen it on DIR (the last-used
+# profile when DIR is empty) if it had been up. Returns 1, having changed nothing, when the
+# browser is left running or will not quit; the caller then says what to do by hand.
+bp_with_browser_closed()
+{
+    local dir="$1" was_running=0
+    shift
+    if bp_running; then
+        was_running=1
+        # The browser rewrites its profile list when it exits, so an edit under a running one is lost:
+        # it has to close entirely (every window of every profile), not just the profile concerned.
+        bp_confirm "This closes ALL ${bp_app} windows, in every profile, to edit its profile list; it reopens on ${dir:-its last-used profile}. Continue" || return 1
+        if ! bp_quit_browser; then
+            init_files_warn "${bp_app} did not quit (a prompt may be holding it)"
+            return 1
+        fi
+    fi
+    "$@" || return 2
+    if [[ "$was_running" -eq 1 ]]; then
+        if [[ -n "$dir" ]]; then bp_launch "$dir"; else open -na "$bp_app"; fi
+    fi
+}
+
+bp_do_rename()
+{
+    bp_py rename "$1" "$2" || init_files_die "could not rename ${1} (not in the profile list?)"
+}
+
+# The browser could not be closed, so the name cannot be changed from here: open its own profile
+# settings on that profile and say what to click, then how to retry. Exit 6 = all done but the name.
+bp_guide_rename()
+{
+    local dir="$1" name="$2"
+    bp_launch "$dir" "$bp_settings_url" || true
+    printf '%s\n' "Could not rename ${dir} automatically. Rename it in the browser:" \
+        "  ${bp_settings_steps}" \
+        "  New name: ${name}" \
+        "Or close ${bp_app} (Cmd-Q) and run: browser_profile --${bp_browser} rename ${dir} \"${name}\"" >&2
+    exit 6
+}
+
+# Rename DIR to NAME with the browser closed, or fall back to the guided steps above.
+bp_rename_or_guide()
+{
+    local dir="$1" name="$2" rc=0
+    bp_with_browser_closed "$dir" bp_do_rename "$dir" "$name" || rc=$?
+    [[ "$rc" -eq 0 ]] || bp_guide_rename "$dir" "$name"
+    init_files_log "${bp_app} ${dir} is now named \"${name}\""
+}
+
+bp_cmd_rename()
+{
+    local -a args=()
+    local dir name
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            -h | --help) bp_usage; exit 0 ;;
+            -*) init_files_die "rename: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 2 ]] || init_files_die "usage: browser_profile rename PROFILE NAME"
+    name="${args[1]}"
+    [[ -n "$name" ]] || init_files_die "rename: empty NAME"
+    dir="$(bp_resolve "${args[0]}")"
+    bp_rename_or_guide "$dir" "$name"
+}
+
+bp_cmd_new()
+{
+    local -a args=()
+    local account name="" signin=1 wait_s="$bp_default_wait" dir existing signed="" i
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            --no-signin) signin=0 ;;
+            --name)
+                [[ $# -ge 2 ]] || init_files_die "new: --name needs a value"
+                name="$2"
+                shift
+                ;;
+            --wait)
+                [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || init_files_die "new: --wait needs a number of seconds"
+                wait_s="$2"
+                shift
+                ;;
+            -h | --help) bp_usage; exit 0 ;;
+            -*) init_files_die "new: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 1 ]] || init_files_die "usage: browser_profile new ACCOUNT [--name NAME] [--no-signin] [--wait SECONDS] [--yes]"
+    account="${args[0]}"
+    [[ "$account" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] ||
+        init_files_die "new: ACCOUNT must be an email address, got: ${account}"
+    [[ -n "$name" ]] || name="$account"
+    bp_require_data
+
+    existing="$(bp_py list | awk -F'\t' -v a="$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" 'tolower($3) == a { print $1 " (" $2 ")"; exit }')"
+    [[ -z "$existing" ]] ||
+        init_files_die "${bp_app} already has ${account} signed in on ${existing}; open it with: browser_profile --${bp_browser} ${account}"
+
+    dir="$(bp_py nextdir "$account")"
+    init_files_log "Creating ${bp_app} profile for ${account} in ${bp_root}/${dir}"
+    if [[ "$signin" -eq 0 ]]; then
+        bp_launch "$dir"
+        init_files_log "Opened ${dir} without signing in. Sign in there, then: browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        return 0
+    fi
+
+    bp_launch "$dir" "${bp_signin_url_prefix}$(bp_urlencode "$account")"
+    init_files_log "Sign in as ${account} in the window that opened, and accept the browser's sign-in prompt."
+    init_files_log "Waiting up to ${wait_s}s for ${bp_app} to record the account on ${dir} (Ctrl-C to stop)…"
+    for ((i = 0; i < wait_s; i += 2)); do
+        signed="$(bp_py account "$dir" 2>/dev/null || true)"
+        [[ -n "$signed" ]] && break
+        sleep 2
+    done
+    if [[ -z "$signed" ]]; then
+        init_files_die 4 "no account signed in on ${dir} after ${wait_s}s. Finish the sign-in, then: browser_profile --${bp_browser} rename ${dir} \"${name}\""
+    fi
+    if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
+        init_files_warn "${dir} is signed in as ${signed}, not ${account}"
+    fi
+    init_files_log "${dir} is signed in as ${signed}"
+    bp_rename_or_guide "$dir" "$name"
+}
+
+# Removes PROFILE from the browser's list and moves its folder to the Trash (recoverable; the
+# list edit is too, from Local State.init-files.bak). Never Default: the browser's fallback.
+bp_do_delete()
+{
+    local dir="$1" trash stamp
+    bp_py delete "$dir" || init_files_die "could not remove ${dir} from the profile list"
+    if [[ -d "${bp_root}/${dir}" ]]; then
+        stamp="$(date +%Y%m%d-%H%M%S)"
+        trash="${HOME}/.Trash"
+        mkdir -p "$trash"
+        mv "${bp_root}/${dir}" "${trash}/${bp_app} ${dir} ${stamp}"
+    fi
+}
+
+bp_cmd_delete()
+{
+    local -a args=()
+    local dir row account name
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            -h | --help) bp_usage; exit 0 ;;
+            -*) init_files_die "delete: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 1 ]] || init_files_die "usage: browser_profile delete PROFILE [--yes]"
+    dir="$(bp_resolve "${args[0]}")"
+    [[ "$dir" != Default ]] ||
+        init_files_die "refusing to delete Default, the browser's fallback profile; remove it in the browser's own profile settings if you really want it gone"
+    [[ "$(bp_py list | wc -l | tr -d ' ')" -gt 1 ]] || init_files_die "refusing to delete the only profile"
+    row="$(bp_py list | awk -F'\t' -v d="$dir" '$1 == d { print }')"
+    name="$(cut -f2 <<< "$row")"
+    account="$(cut -f3 <<< "$row")"
+    bp_confirm_no "Delete ${bp_app} profile ${dir} \"${name}\"${account:+ (${account})}? Its folder moves to the Trash" ||
+        init_files_die "not deleted"
+    bp_with_browser_closed "" bp_do_delete "$dir" || {
+        printf '%s\n' "Could not delete ${dir}: ${bp_app} is still running. Close it (Cmd-Q) and run: browser_profile --${bp_browser} delete ${dir}" >&2
+        exit 6
+    }
+    init_files_log "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
+}
+
+# --- main ------------------------------------------------------------------------------------------
+
+bp_main()
+{
+    bp_assume_yes=0
+    bp_select_browser chrome
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            -h | --help) bp_usage; exit 0 ;;
+            --) shift; break ;;
+            -*) init_files_die "unknown option: $1 (see --help)" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    bp_require_macos
+    if [[ $# -eq 0 ]]; then
+        bp_cmd_open
+        return
+    fi
+    case "$1" in
+        list) shift; bp_cmd_list "$@" ;;
+        new) shift; bp_cmd_new "$@" ;;
+        rename) shift; bp_cmd_rename "$@" ;;
+        delete) shift; bp_cmd_delete "$@" ;;
+        open) shift; bp_cmd_open "$@" ;;
+        help) bp_usage ;;
+        *) bp_cmd_open "$@" ;;
+    esac
+}
+
+bp_main "$@"
