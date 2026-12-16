@@ -759,6 +759,15 @@ bp_with_browser_closed()
             return 1
         fi
     fi
+    # Something outside this tool (the Dock, a link, another launcher) can start the browser between
+    # the quit and the edit, and a running browser rewrites the profile list when it exits, undoing
+    # the edit or recreating a deleted profile. So it is looked at once more right before the edit,
+    # and a browser that is back means nothing is changed. (A start after this check is the one
+    # case a tool cannot rule out; the lock only covers launches through browser_profile.)
+    if bp_running; then
+        init_files_warn "${bp_app} was started again (outside browser_profile) before the change was made; nothing was changed"
+        return 1
+    fi
     local rc=0 op=0
     "$@" || op=$?
     [[ "$op" -eq 0 ]] || rc=2

@@ -889,6 +889,41 @@ assert_contains 'it says how to recover' "$out" 'Local State.init-files.bak'
 assert_not_contains 'and the browser is not reopened' "$(cat "${work}/open.log")" 'open|-na'
 rm -f "${work}/running"
 
+# A browser started again by something else between the quit and the edit stops the change.
+relaunch="${work}/relaunch"
+mkdir -p "$relaunch"
+cat > "${relaunch}/osascript" <<EOF
+#!/usr/bin/env bash
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
+rm -f "${work}/running"
+: > "${work}/quit-done"
+exit 0
+EOF
+cat > "${relaunch}/pgrep" <<EOF
+#!/usr/bin/env bash
+if [[ -e "${work}/quit-done" ]]; then
+    # the first look after the quit (waiting for it to go) sees nothing; the next one sees it back
+    n=\$(cat "${work}/quit-calls" 2> /dev/null || echo 0)
+    echo \$((n + 1)) > "${work}/quit-calls"
+    [[ \$((n + 1)) -ge 2 ]]
+else
+    [[ -e "${work}/running" ]]
+fi
+EOF
+chmod +x "${relaunch}/osascript" "${relaunch}/pgrep"
+printf '{"profile":{"name":"Undo"}}' > "${chrome_root}/Profile 17/Preferences"
+touch "${work}/running"
+rm -f "${work}/quit-done" "${work}/quit-calls"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${relaunch}:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Relaunched' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a browser started again before the edit stops the rename' "$rc"
+assert_contains 'it says so' "$out" 'was started again'
+assert_contains 'and that nothing was changed' "$out" 'nothing was changed'
+run list
+assert_not_contains 'the profile list kept the old name' "$out" 'Relaunched'
+rm -f "${work}/running" "${work}/quit-done" "${work}/quit-calls"
+
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
 # shellcheck disable=SC2016  # the $( ) is the point: it must stay literal
