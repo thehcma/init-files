@@ -500,11 +500,19 @@ run new x@corp.test --wait 999999
 assert_exit_nonzero 'an absurd --wait is refused' "$rc"
 
 # One run at a time per browser.
+# The host key the lock records (ComputerName on macOS, else the short hostname; sanitised).
+host_key()
+{
+    local n=""
+    if command -v scutil > /dev/null 2>&1; then n="$(scutil --get ComputerName 2> /dev/null || true)"; fi
+    [[ -n "$n" ]] || n="$(hostname -s 2> /dev/null || hostname)"
+    printf '%s' "${n//[^A-Za-z0-9._-]/_}"
+}
 lockdir="${home}/.local/state/init-files/browser-profile.chrome.lock"
 mkdir -p "$lockdir"
 sleep 30 &
 holder=$!
-printf '%s %s\n' "$(hostname)" "$holder" > "${lockdir}/pid"
+printf '%s %s\n' "$(host_key)" "$holder" > "${lockdir}/pid"
 run_xdg() { rc=0; out="$(XDG_STATE_HOME="${work}/other-state" OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?; }
 run_xdg rename 'Twin' 'Twin 2' --yes
 assert_exit_nonzero 'a different XDG_STATE_HOME does not get round the lock (it follows HOME)' "$rc"
@@ -519,7 +527,7 @@ run rename 'Twin' 'Twin 2' --yes
 assert_exit_0 'a leftover lock from a dead run is reclaimed' "$rc"
 # Two callers that read the same dead pid: the second finds the guard taken (or the holder changed) and stops.
 mkdir -p "$lockdir" "${lockdir}.reclaim"
-printf '%s %s\n' "$(hostname)" 999999 > "${lockdir}/pid"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
 run rename 'Twin 2' 'Twin 3' --yes
 assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc"
 assert_contains 'and says so' "$out" 'reclaiming'
@@ -724,6 +732,43 @@ assert_contains 'and that the browser could not be reopened' "$out" 'could not b
 cat "${stubs}/open.real" > "${stubs}/open"
 chmod +x "${stubs}/open"
 rm -f "${work}/running" "${stubs}/open.real"
+
+# A Preferences file holding JSON null is invalid, not "missing" (review round 7).
+printf 'null' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 8'
+assert_exit_nonzero 'a Preferences containing null fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State kept the old name' "$out" 'Atom 8'
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+
+# The rollback puts the saved bytes back atomically, also over a read-only Local State.
+py_src="$(awk '/^    cat <<.PY.$/ { on = 1; next } /^PY$/ { on = 0 } on' "$tool")"
+rb="${work}/rb"
+mkdir -p "$rb"
+printf 'original' > "${rb}/f"
+chmod 444 "${rb}/f"
+restored="$(python3 -I - "$py_src" "${rb}/f" <<'PYT'
+import sys, re
+src, path = sys.argv[1], sys.argv[2]
+m = re.search(r'def restore_bytes\(path, data\):.*?\n(?=\ndef |\n[a-z])', src, re.S)
+import os, tempfile
+exec(m.group(0))
+restore_bytes(path, b'restored')
+print(open(path, 'rb').read().decode(), oct(os.stat(path).st_mode & 0o777))
+PYT
+)"
+assert_eq 'restore replaces the file atomically, keeping its mode' "$restored" 'restored 0o444'
+
+# A Trash entry that already exists is never nested into or restored from (review round 7).
+mkdir -p "${chrome_root}/Profile 14"
+add_profile 'Profile 14' 'Trashy' 'trashy@corp.test'
+stamp_name="Google Chrome Profile 14 $(date +%Y%m%d-%H%M%S)"
+mkdir -p "${home}/.Trash/${stamp_name}"
+printf keep > "${home}/.Trash/${stamp_name}/old"
+run delete trashy@corp.test --yes
+assert_exit_0 'delete works when a same-named Trash entry exists' "$rc"
+assert_eq 'the older Trash entry is untouched' "$(cat "${home}/.Trash/${stamp_name}/old")" keep
+if [[ ! -e "${home}/.Trash/${stamp_name}/Profile 14" ]]; then pass_case 'and the profile was not nested inside it'; else fail_case 'and the profile was not nested inside it'; fi
 
 # A failed rename after a confirmed quit still reopens the browser.
 printf '{not json' > "${chrome_root}/Profile 13/Preferences"

@@ -225,6 +225,21 @@ def write_json(path, obj):
             os.unlink(tmp)
         raise
 
+def restore_bytes(path, data):
+    # Puts saved bytes back through a temporary file and an atomic replace, with the file's own
+    # mode, so a failed restore can never leave a truncated or partly written file behind.
+    st = os.stat(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
 def order(d):
     m = re.fullmatch(r'Profile (\d+)', d)
     return (d != 'Default', int(m.group(1)) if m else 10 ** 9, d)
@@ -345,6 +360,8 @@ elif mode == 'rename':
     if entry is None:
         sys.exit(1)
     prefs = read_json(pref_path) if os.path.exists(pref_path) else None
+    if os.path.exists(pref_path) and not isinstance(prefs, dict):
+        sys.exit(1)  # present but not an object (null, a list, ...): refused before anything is written
     if prefs is not None:
         # A Preferences file whose shape is not what we edit (a null "profile", say) is refused
         # here, before Local State is touched.
@@ -363,8 +380,7 @@ elif mode == 'rename':
         if prefs is not None:
             write_json(pref_path, prefs)
     except BaseException:
-        with open(ls_path, 'wb') as f:
-            f.write(ls_before)
+        restore_bytes(ls_path, ls_before)
         raise
 
 elif mode == 'delete':
@@ -546,7 +562,7 @@ bp_lock_dir=""
 bp_unlock()
 {
     [[ -n "$bp_lock_dir" ]] || return 0
-    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "$(hostname) $$" ]]; then
+    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "${bp_host} $$" ]]; then
         rm -f "${bp_lock_dir}/pid"
         rmdir "$bp_lock_dir" 2>/dev/null || true
     fi
@@ -559,8 +575,24 @@ bp_mtime()
     stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
+# The host the lock records: macOS ComputerName (like lib/ssh_master and the other per-host keys),
+# else the short hostname, read once. A network-driven hostname change in the middle of a run must
+# not turn this run's own lock into a foreign one.
+bp_host=""
+bp_host_key()
+{
+    local name=""
+    if [[ "${OSTYPE:-}" == darwin* ]] && command -v scutil >/dev/null 2>&1; then
+        name="$(scutil --get ComputerName 2>/dev/null || true)"
+    fi
+    [[ -n "$name" ]] || name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+    name="${name//[^A-Za-z0-9._-]/_}"
+    printf '%s' "${name:-host}"
+}
+
 bp_lock()
 {
+    [[ -n "$bp_host" ]] || bp_host="$(bp_host_key)"
     # HOME, not XDG_STATE_HOME: the browser data is found through HOME, so the lock must not be able
     # to vary on its own while the data stays the same.
     local state="${HOME}/.local/state/init-files" holder holder_host dir stale guard
@@ -570,7 +602,7 @@ bp_lock()
         holder_host="" holder=""
         read -r holder_host holder < "${dir}/pid" 2>/dev/null || true
         if [[ "$holder" =~ ^[0-9]+$ ]]; then
-            if [[ "$holder_host" != "$(hostname)" ]]; then
+            if [[ "$holder_host" != "$bp_host" ]]; then
                 init_files_die "the ${bp_app} profiles are locked by pid ${holder} on ${holder_host}, which cannot be checked from here; if that run is gone, remove ${dir}"
             fi
             if kill -0 "$holder" 2>/dev/null; then
@@ -607,11 +639,11 @@ bp_lock()
             rmdir "$guard" 2>/dev/null || true
             init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
         fi
-        printf '%s %s\n' "$(hostname)" "$$" > "${dir}/pid"
+        printf '%s %s\n' "$bp_host" "$$" > "${dir}/pid"
         rmdir "$guard" 2>/dev/null || true
     fi
     bp_lock_dir="$dir"
-    printf '%s %s\n' "$(hostname)" "$$" > "${dir}/pid"
+    printf '%s %s\n' "$bp_host" "$$" > "${dir}/pid"
     trap bp_unlock EXIT
 }
 
@@ -876,8 +908,15 @@ bp_do_delete()
     if [[ -d "${bp_root}/${dir}" ]]; then
         stamp="$(date +%Y%m%d-%H%M%S)"
         trash="${HOME}/.Trash"
+        # A unique entry: a name that already exists would make mv nest the folder inside it, and
+        # the rollback would then put back the wrong thing. mv -n never overwrites either.
         dest="${trash}/${bp_app} ${dir} ${stamp}"
-        if ! { mkdir -p "$trash" && mv "${bp_root}/${dir}" "$dest"; }; then
+        local n=1
+        while [[ -e "$dest" ]]; do
+            n=$((n + 1))
+            dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
+        done
+        if ! { mkdir -p "$trash" && mv -n "${bp_root}/${dir}" "$dest" && [[ ! -e "${bp_root}/${dir}" ]]; }; then
             init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
             return 1
         fi
