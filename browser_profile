@@ -192,9 +192,9 @@ def write_json(path, obj):
     # Private from the first byte (the caller's umask would make it world-readable), also when an
     # older backup exists with a looser mode.
     fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # before the first byte: the creation mode does not touch an existing file
     with os.fdopen(fd, 'wb') as dst, open(path, 'rb') as src:
         dst.write(src.read())
-    os.chmod(bak, 0o600)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -506,7 +506,9 @@ bp_resolve()
 # rename / delete / new read the profile list, change it and write it back (with the browser shut
 # down in between). Two runs at once would each write from a stale read, and the second would undo
 # the first, so one run per browser holds this lock from before the first read to the last write.
-# mkdir is the atomic step; the holder's pid tells a live holder from a leftover.
+# mkdir is the atomic step; the holder's "host pid" tells a live holder from a leftover. The pid is
+# only meaningful on the host that wrote it (the state directory may sit on a shared home), so a
+# lock from another host is never judged or reclaimed here: it is reported and left for the user.
 
 bp_lock_dir=""
 
@@ -514,7 +516,7 @@ bp_lock_dir=""
 bp_unlock()
 {
     [[ -n "$bp_lock_dir" ]] || return 0
-    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "$$" ]]; then
+    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "$(hostname) $$" ]]; then
         rm -f "${bp_lock_dir}/pid"
         rmdir "$bp_lock_dir" 2>/dev/null || true
     fi
@@ -529,13 +531,19 @@ bp_mtime()
 
 bp_lock()
 {
-    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder dir stale
+    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder holder_host dir stale
     mkdir -p "$state"
     dir="${state}/browser-profile.${bp_browser}.lock"
     if ! mkdir "$dir" 2>/dev/null; then
-        holder="$(cat "${dir}/pid" 2>/dev/null || true)"
-        if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
-            init_files_die "another browser_profile (pid ${holder}) is changing the ${bp_app} profiles; wait for it to finish"
+        holder_host="" holder=""
+        read -r holder_host holder < "${dir}/pid" 2>/dev/null || true
+        if [[ "$holder" =~ ^[0-9]+$ ]]; then
+            if [[ "$holder_host" != "$(hostname)" ]]; then
+                init_files_die "the ${bp_app} profiles are locked by pid ${holder} on ${holder_host}, which cannot be checked from here; if that run is gone, remove ${dir}"
+            fi
+            if kill -0 "$holder" 2>/dev/null; then
+                init_files_die "another browser_profile (pid ${holder}) is changing the ${bp_app} profiles; wait for it to finish"
+            fi
         fi
         # A directory without a pid yet is a run that is still taking the lock, not a dead one:
         # busy, unless it has sat that way for a while.
@@ -552,7 +560,7 @@ bp_lock()
         mkdir "$dir" 2>/dev/null || init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
     fi
     bp_lock_dir="$dir"
-    printf '%s\n' "$$" > "${dir}/pid"
+    printf '%s %s\n' "$(hostname)" "$$" > "${dir}/pid"
     trap bp_unlock EXIT
 }
 

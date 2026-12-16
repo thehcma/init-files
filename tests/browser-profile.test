@@ -362,6 +362,19 @@ assert_eq 'a complete email with nothing more to add completes to itself (trimme
     "$(complete_for chrome open 'admin@corp.test')" 'corp.test'
 assert_eq 'positions are counted on whole emails, not fragments' \
     "$(complete_for chrome rename me@gmail.test 'ad')" 'admin@corp.test'
+# An escaped space (which this completion itself inserts) stays inside the word.
+assert_eq 'typing on past an escaped space keeps completing the same name' \
+    "$(complete_for chrome open 'Side\ P')" 'Side\ Project'
+assert_eq 'an escaped first argument still counts as one argument' \
+    "$(complete_for chrome rename 'Side\ Project' 'me@g')" 'gmail.test'
+# Inside an open quote readline replaces the whole word, so nothing is trimmed.
+assert_eq 'a quoted email is completed whole, not cut after the @' \
+    "$(complete_for chrome open '"me@g')" 'me@gmail.test'
+# The match ignores case, so the part readline keeps is removed by length, not by text.
+assert_eq 'a differently cased prefix with an @ completes the rest only' \
+    "$(complete_for chrome open 'me.work@c')" 'corp.test'
+assert_eq 'and an upper-cased one, where readline replaces the typed CO with the whole remainder' \
+    "$(complete_for chrome open 'ME.WORK@CO')" 'corp.test'
 reply="$(complete_for edge open '')"
 assert_contains 'edge open completes its account' "$reply" 'me.work@corp.test'
 assert_not_contains 'edge open offers no Chrome account' "$reply" 'me@gmail.test'
@@ -489,7 +502,7 @@ lockdir="${home}/.local/state/init-files/browser-profile.chrome.lock"
 mkdir -p "$lockdir"
 sleep 30 &
 holder=$!
-printf '%s\n' "$holder" > "${lockdir}/pid"
+printf '%s %s\n' "$(hostname)" "$holder" > "${lockdir}/pid"
 run rename 'Twin' 'Twin 2' --yes
 assert_exit_nonzero 'a live holder blocks a second run' "$rc"
 assert_contains 'the refusal names the holder' "$out" "pid ${holder}"
@@ -694,5 +707,28 @@ if [[ -e "$lockdir" || -e "${lockdir}.stale.$$" ]]; then
 else
     pass_case 'the lock and its reclaimed leftover are gone'
 fi
+
+
+# --- review round 4 -----------------------------------------------------------------------------
+# An older, looser backup is never written to while it is still readable by others: the
+# descriptor is tightened before the first byte (the creation mode alone leaves an existing file).
+if grep -q 'os.fchmod(fd, 0o600)' "${root}/browser_profile"; then
+    pass_case 'the backup descriptor is tightened before anything is written'
+else
+    fail_case 'the backup descriptor is tightened before anything is written'
+fi
+chmod 644 "${chrome_root}/Local State.init-files.bak"
+run rename o.connor@corp.test 'Twin 9' --yes
+assert_eq 'an older, looser backup ends up private' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+
+# A lock written on another host is never judged by a local pid check.
+mkdir -p "$lockdir"
+printf 'some-other-host 99999\n' > "${lockdir}/pid"
+run rename o.connor@corp.test 'Twin 10' --yes
+assert_exit_nonzero 'a lock from another host is refused, not reclaimed' "$rc"
+assert_contains 'the refusal names that host' "$out" 'some-other-host'
+assert_contains 'and says how to clear it' "$out" "remove ${lockdir}"
+if [[ -d "$lockdir" ]]; then pass_case 'the foreign lock is left in place'; else fail_case 'the foreign lock is left in place'; fi
+rm -rf "$lockdir"
 
 test_summary

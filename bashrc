@@ -1848,12 +1848,15 @@ function browser_profile()
     "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile" "$@"
 }
 
-# Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY,
-# shell-escaped unless the word is already open-quoted. Reads cur / quote / line of its caller.
+# Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY: each
+# without its first ${#keep} characters (the part of the word readline does not replace; by length,
+# because the match above ignored case), then shell-escaped unless the word is already open-quoted.
+# Reads cur / quote / keep / line of its caller.
 function _init_files_browser_profile_reply()
 {
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
+        line="${line:${#keep}}"
         if [[ -n "$quote" ]]; then
             COMPREPLY+=("$line")
         else
@@ -1868,7 +1871,7 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep=""
     local -a words=() pos=()
     local list=""
 
@@ -1881,6 +1884,12 @@ function _init_files_browser_profile_complete()
         if [[ -n "$q" ]]; then
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
+        elif [[ "$c" == '\' ]]; then
+            # An escaped character (the "\ " in Side\ Project, which this completion inserts itself)
+            # is part of the word, as the character it stands for.
+            i=$((i + 1))
+            cur+="${line:i:1}"
+            started=1
         elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
             if [[ "$started" -eq 1 ]]; then
                 words+=("$cur")
@@ -1908,6 +1917,11 @@ function _init_files_browser_profile_complete()
     if [[ "$cur" == [\"\']* ]]; then
         quote="${cur:0:1}"
         cur="${cur:1}"
+    fi
+    # Readline replaces only what follows the last "@" of an unquoted word (an open quote protects
+    # the "@", so there it replaces the whole word): candidates are cut after that prefix.
+    if [[ -z "$quote" && "$cur" == *@* ]]; then
+        keep="${cur%"${cur##*@}"}"
     fi
 
     case "${pos[0]:-}" in
@@ -1957,14 +1971,6 @@ function _init_files_browser_profile_complete()
     if [[ -n "$list" ]]; then
         # shellcheck disable=SC2207
         COMPREPLY=($(compgen -W "$list" -- "$cur"))
-    fi
-    # Readline replaces only what follows the last "@" of the word, so a candidate must start there:
-    # for me@g that is "gmail.test", not "me@gmail.test".
-    if [[ "$cur" == *@* && ${#COMPREPLY[@]} -gt 0 ]]; then
-        local keep="${cur%"${cur##*@}"}"
-        for i in "${!COMPREPLY[@]}"; do
-            COMPREPLY[i]="${COMPREPLY[i]#"$keep"}"
-        done
     fi
     return 0
 }
