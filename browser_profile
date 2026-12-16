@@ -319,11 +319,17 @@ elif mode == 'complete':
 elif mode == 'resolvedir':
     # An explicit folder (e.g. the full path `list` prints): exact folder identity, never an account
     # or name match: a folder named after one account can sit beside a profile signed in as another.
-    q = sys.argv[3].lower()
-    for r in profiles(root):
-        if r[0].lower() == q:
-            print(r[0])
-            sys.exit(0)
+    q = sys.argv[3]
+    names = [r[0] for r in profiles(root)]
+    if q in names:
+        print(q)
+        sys.exit(0)
+    # A case-insensitive volume folds case, a case-sensitive one can hold Work and work side by
+    # side: the exact spelling wins, and a differently cased one only when it is unambiguous.
+    folded = [n for n in names if n.lower() == q.lower()]
+    if len(folded) == 1:
+        print(folded[0])
+        sys.exit(0)
     sys.exit(1)
 
 elif mode == 'nextdir':
@@ -586,6 +592,12 @@ bp_mtime()
     stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
+# Inode of a directory: which lock directory this is, as opposed to a fresh one with the same name.
+bp_inode()
+{
+    stat -c %i "$1" 2>/dev/null || stat -f %i "$1" 2>/dev/null || echo 0
+}
+
 # The host the lock records: macOS ComputerName (like lib/ssh_master and the other per-host keys),
 # else the short hostname, read once. A network-driven hostname change in the middle of a run must
 # not turn this run's own lock into a foreign one.
@@ -611,7 +623,7 @@ bp_lock()
     dir="${state}/browser-profile.${bp_browser}.lock"
     if ! mkdir "$dir" 2>/dev/null; then
         holder_host="" holder=""
-        read -r holder_host holder < "${dir}/pid" 2>/dev/null || true
+        { read -r holder_host holder < "${dir}/pid"; } 2>/dev/null || true
         if [[ "$holder" =~ ^[0-9]+$ ]]; then
             if [[ "$holder_host" != "$bp_host" ]]; then
                 init_files_die "the ${bp_app} profiles are locked by pid ${holder} on ${holder_host}, which cannot be checked from here; if that run is gone, remove ${dir}"
@@ -628,6 +640,8 @@ bp_lock()
         # No live holder: a run that was killed. Reclaiming is serialised by a second mkdir guard, and
         # the holder is read again inside it, so a caller that read the same dead pid as another
         # cannot move aside a lock the first one has just taken.
+        local ino_before
+        ino_before="$(bp_inode "$dir")"
         guard="${dir}.reclaim"
         if ! mkdir "$guard" 2>/dev/null; then
             # A guard left by a reclaimer that was killed is not respected for ever.
@@ -637,8 +651,12 @@ bp_lock()
             init_files_die "another browser_profile is reclaiming the ${bp_app} profile lock; try again"
         fi
         local again_host="" again=""
-        read -r again_host again < "${dir}/pid" 2>/dev/null || true
-        if [[ "$again_host" != "$holder_host" || "$again" != "$holder" ]]; then
+        { read -r again_host again < "${dir}/pid"; } 2>/dev/null || true
+        # An empty pid does not say which lock this is: a fresh directory taken after the first look
+        # reads the same. So the directory itself must be the one seen before, and one that still has
+        # no pid must still be old enough to be abandoned.
+        if [[ "$again_host" != "$holder_host" || "$again" != "$holder" || "$(bp_inode "$dir")" != "$ino_before" ]] \
+            || { [[ -z "$again" ]] && (($(date +%s) - $(bp_mtime "$dir") < 10)); }; then
             rmdir "$guard" 2>/dev/null || true
             init_files_die "another browser_profile took the ${bp_app} profile lock just now; wait for it to finish"
         fi
@@ -969,7 +987,10 @@ bp_do_delete()
             if mv "$dest" "${bp_root}/${dir}"; then
                 init_files_warn "its folder was put back; nothing was changed"
             else
+                # Local State still lists a profile whose data is in the Trash: reopening the
+                # browser now would let it recreate an empty one. Leave it closed, say where it is.
                 init_files_warn "its folder is still in the Trash: ${dest}"
+                return 7
             fi
         fi
         return 1
@@ -1011,6 +1032,7 @@ bp_cmd_delete()
     bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
     case "$rc" in
         0) ;;
+        7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
             bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
             init_files_die "but ${bp_app} could not be reopened: start it yourself"

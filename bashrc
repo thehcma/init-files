@@ -1882,7 +1882,7 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\'
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="@${COMP_WORDBREAKS:-:}"
     local -a words=() pos=()
     local list=""
 
@@ -1906,11 +1906,17 @@ function _init_files_browser_profile_complete()
                 words+=("$cur")
                 cur=""
                 started=0
+                lastbreak=0
             fi
         else
             [[ "$c" == '"' || "$c" == "'" ]] && q="$c"
             cur+="$c"
             started=1
+            # Readline breaks the word at an UNescaped break character only (an escaped one, as in
+            # Work\;Team, stays inside the word it replaces), so the span is noted as it is read.
+            if [[ -z "$q" && "$c" != '"' && "$c" != "'" && "$wb" == *"$c"* ]]; then
+                lastbreak=${#cur}
+            fi
         fi
     done
     [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
@@ -1933,12 +1939,7 @@ function _init_files_browser_profile_complete()
     # COMP_WORDBREAKS holds, ":" by default) of an unquoted word; an open quote protects them, so
     # there it replaces the whole word. Candidates are cut after that prefix.
     if [[ -z "$quote" ]]; then
-        local wb="@${COMP_WORDBREAKS:-:}" k=0
-        for ((i = 0; i < ${#cur}; i++)); do
-            c="${cur:i:1}"
-            [[ "$c" != [[:space:]\"\'] && "$wb" == *"$c"* ]] && k=$((i + 1))
-        done
-        keep="${cur:0:k}"
+        keep="${cur:0:lastbreak}"
     fi
 
     case "${pos[0]:-}" in

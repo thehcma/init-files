@@ -924,6 +924,67 @@ run list
 assert_not_contains 'the profile list kept the old name' "$out" 'Relaunched'
 rm -f "${work}/running" "${work}/quit-done" "${work}/quit-calls"
 
+# --- review round 10 -----------------------------------------------------------------------
+# Folder identity: the exact spelling wins; a differently cased one only when it is unambiguous.
+case_home="${work}/case-home"
+case_root="${case_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${case_root}/Work" "${case_root}/work" "${case_root}/Solo"
+python3 -I - "$case_root" <<'PYC'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Work': {'name': 'Upper', 'user_name': 'upper@corp.test'},
+    'work': {'name': 'Lower', 'user_name': 'lower@corp.test'},
+    'Solo': {'name': 'Solo', 'user_name': 'solo@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYC
+res_dir() { python3 -I -c "$py_src" resolvedir "$case_root" "$1" 2> /dev/null || echo NONE; }
+assert_eq 'an exact-case folder picks that folder (Work)' "$(res_dir Work)" 'Work'
+assert_eq 'and the other spelling picks the other folder (work)' "$(res_dir work)" 'work'
+assert_eq 'a differently cased spelling of a unique folder still resolves' "$(res_dir SOLO)" 'Solo'
+assert_eq 'an ambiguous differently cased spelling does not guess' "$(res_dir WORK)" 'NONE'
+
+# A lock directory that was replaced after it was first looked at is not moved aside.
+rm -rf "$lockdir" "${lockdir}.reclaim"
+mkdir -p "$lockdir"
+touch -t 202001010000 "$lockdir"
+run rename o.connor@corp.test 'Twin 40' --yes
+assert_exit_0 'an old lock directory with no pid is reclaimed' "$rc"
+rm -rf "$lockdir"
+mkdir -p "$lockdir"
+run rename o.connor@corp.test 'Twin 50' --yes
+assert_not_contains 'a fresh no-pid lock leaks no redirect noise' "$out" 'No such file'
+assert_exit_nonzero 'a fresh lock directory with no pid yet is not reclaimed' "$rc"
+assert_contains 'it is reported as being taken' "$out" 'taking'
+rm -rf "$lockdir"
+
+# A folder that cannot be put back keeps the browser closed (review round 10).
+add_profile 'Profile 18' 'Stuck' 'stuck@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Fails the list edit of a delete, and makes the folder impossible to put back.
+if [[ "\$4" == delete ]]; then
+    printf x > "${chrome_root}/Profile 18"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete stuck@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a delete whose folder cannot be put back fails' "$rc"
+assert_contains 'it says the folder is still in the Trash' "$out" 'still in the Trash'
+assert_contains 'and that the browser was left closed' "$out" 'left closed'
+assert_not_contains 'the browser was not reopened' "$(cat "${work}/open.log")" 'open|-na'
+rm -rf "${chrome_root}/Profile 18"
+rm -f "${work}/running"
+
+# Completion: an escaped break character stays inside the word; an unescaped one ends it.
+add_profile 'Profile 19' 'Work;Team' ''
+assert_eq 'an unescaped ; is a word break: only the tail is offered' "$(complete_for chrome open 'Work;T')" 'Team'
+assert_eq 'an escaped ; is part of the word: the whole name is offered, escaped' "$(complete_for chrome open 'Work\;T')" 'Work\;Team'
+assert_eq 'an email after the @ is offered without it (readline keeps the @)' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
+
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
 # shellcheck disable=SC2016  # the $( ) is the point: it must stay literal
