@@ -261,7 +261,7 @@ assert_eq 'new reads as steps, labelled fields and a copyable command' "$out" "$
     '    name      ui @ corp' \
     '✓ Opened in Google Chrome, not signed in' \
     '▸ Next: sign in there, then name the profile' \
-    '    $ browser_profile --chrome rename ui-check@corp.test "ui @ corp"')"
+    "    \$ browser_profile --chrome rename ui-check@corp.test 'ui @ corp'")"
 assert_not_contains 'no colour without a terminal' "$out" $'\033['
 colour_out="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-colour@corp.test --no-signin 2>&1)"
 assert_contains 'CLICOLOR_FORCE=1 colours it' "$colour_out" $'\033['
@@ -359,7 +359,8 @@ assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")"
 assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
-assert_contains 'it says how to retry' "$out" 'browser_profile --chrome rename Profile 3 "never-applied"'
+assert_contains 'it says how to retry, quoted so it pastes and runs' "$out" \
+    "browser_profile --chrome rename 'Profile 3' never-applied"
 run list
 assert_not_contains 'nothing was changed' "$out" 'never-applied'
 rm -f "${work}/stubborn"
@@ -406,5 +407,99 @@ run delete admin@corp.test --yes
 assert_exit_0 'delete quits a running browser and reopens it' "$rc"
 assert_eq 'it reopens on the last-used profile, not the deleted one' "$(last_open)" 'open|-na|Google Chrome'
 rm -f "${work}/running"
+
+
+# --- review fixes -------------------------------------------------------------------------------
+add_profile()
+{
+    # $1 = dir, $2 = name, $3 = email (may be empty); registers it in Chrome's Local State + folder
+    python3 -I - "$chrome_root" "$1" "$2" "$3" <<'PYEND'
+import json, os, sys
+root, d, name, email = sys.argv[1:5]
+p = os.path.join(root, 'Local State')
+st = json.load(open(p))
+st['profile']['info_cache'][d] = {'name': name, 'user_name': email, 'is_using_default_name': False}
+json.dump(st, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': name}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PYEND
+}
+
+# An explicit folder path means that folder, even when its name is another profile's account.
+add_profile 'Profile 9' 'Owner' 'o_connor@corp.test'
+add_profile 'o_connor@corp.test' 'Twin' 'o.connor@corp.test'
+run "${chrome_root}/o_connor@corp.test"
+assert_eq 'a full path opens that folder, not the profile whose account spells it' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=o_connor@corp.test'
+run o_connor@corp.test
+assert_eq 'the same text as a plain query is still the account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 9'
+run "${chrome_root}/nothing-here"
+assert_exit_nonzero 'a path that is not a profile folder fails' "$rc"
+
+# Leading zeros are decimal (bash would read 08 as an invalid octal number and 010 as 8).
+touch "${work}/simulate-signin"
+run new okwait@corp.test --wait 08 --yes
+assert_exit_0 '--wait 08 is eight seconds, not an arithmetic error' "$rc"
+rm -f "${work}/simulate-signin"
+run new x@corp.test --wait 999999
+assert_exit_nonzero 'an absurd --wait is refused' "$rc"
+
+# One run at a time per browser.
+lockdir="${home}/.local/state/init-files/browser-profile.chrome.lock"
+mkdir -p "$lockdir"
+sleep 30 &
+holder=$!
+printf '%s\n' "$holder" > "${lockdir}/pid"
+run rename 'Twin' 'Twin 2' --yes
+assert_exit_nonzero 'a live holder blocks a second run' "$rc"
+assert_contains 'the refusal names the holder' "$out" "pid ${holder}"
+run list
+assert_not_contains 'the blocked run changed nothing' "$out" 'Twin 2'
+kill "$holder" 2> /dev/null || true
+wait "$holder" 2> /dev/null || true
+run rename 'Twin' 'Twin 2' --yes
+assert_exit_0 'a leftover lock from a dead run is reclaimed' "$rc"
+if [[ -e "$lockdir" ]]; then
+    fail_case 'the lock is released when the run ends'
+else
+    pass_case 'the lock is released when the run ends'
+fi
+
+# The backup is the file as it was before the latest edit, so restoring it undoes exactly that edit.
+run rename 'Twin 2' 'Twin 3' --yes
+assert_contains 'the backup holds the state before the last edit' \
+    "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 2"'
+assert_not_contains 'and not the one before' "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 3"'
+
+# Delete: a filesystem failure changes nothing; a failed list edit puts the folder back.
+add_profile 'Profile 10' 'Doomed' 'doomed@corp.test'
+rm -rf "${home}/.Trash"
+: > "${home}/.Trash"
+run delete doomed@corp.test --yes
+assert_exit_nonzero 'delete fails when the Trash cannot be used' "$rc"
+assert_contains 'it says nothing was changed' "$out" 'nothing was changed'
+run list
+assert_contains 'the profile is still listed' "$out" 'doomed@corp.test'
+if [[ -d "${chrome_root}/Profile 10" ]]; then pass_case 'and its folder is still in place'; else fail_case 'and its folder is still in place'; fi
+rm -f "${home}/.Trash"
+
+mkdir -p "${work}/pystub"
+real_python="$(command -v python3)"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Fails the list edit of a delete; everything else is the real python3.
+[[ "\$4" == delete ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete doomed@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed list edit fails the delete' "$rc"
+assert_contains 'it says the folder was put back' "$out" 'put back'
+if [[ -d "${chrome_root}/Profile 10" ]]; then pass_case 'the folder is back where it was'; else fail_case 'the folder is back where it was'; fi
+assert_eq 'and nothing is left in the Trash' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 10 *' 2> /dev/null | wc -l | tr -d ' ')" 0
+run delete doomed@corp.test --yes
+assert_exit_0 'a later delete works' "$rc"
 
 test_summary

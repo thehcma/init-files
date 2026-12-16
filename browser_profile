@@ -109,6 +109,18 @@ bp_yn_hint()
     fi
 }
 
+# Shell-quotes one word for a command we print, so it can be pasted: as is when it is plain,
+# else in single quotes ("Profile 3" -> 'Profile 3', a name with a quote -> '...'\\''...').
+bp_q()
+{
+    local s="$1" esc="'\\''"
+    if [[ "$s" =~ ^[A-Za-z0-9@._+:/=-]+$ ]]; then
+        printf '%s' "$s"
+    else
+        printf "'%s'" "${s//\'/$esc}"
+    fi
+}
+
 # --- browser table -------------------------------------------------------------------------------
 
 bp_browser=chrome
@@ -173,12 +185,11 @@ def read_json(path):
         return {}
 
 def write_json(path, obj):
-    # Atomic, same mode as before, compact like the browser writes it; the first edit keeps a copy.
+    # Atomic, same mode as before, compact like the browser writes it. <file>.init-files.bak is the
+    # file as it was just before this edit, so restoring it (browser closed) undoes exactly this edit.
     st = os.stat(path)
-    bak = path + '.init-files.bak'
-    if not os.path.exists(bak):
-        with open(path, 'rb') as src, open(bak, 'wb') as dst:
-            dst.write(src.read())
+    with open(path, 'rb') as src, open(path + '.init-files.bak', 'wb') as dst:
+        dst.write(src.read())
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -226,6 +237,16 @@ elif mode == 'resolve':
             for h in hits:
                 print('\t'.join(h))
             sys.exit(2)
+    sys.exit(1)
+
+elif mode == 'resolvedir':
+    # An explicit folder (e.g. the full path `list` prints): exact folder identity, never an account
+    # or name match: a folder named after one account can sit beside a profile signed in as another.
+    q = sys.argv[3].lower()
+    for r in profiles(root):
+        if r[0].lower() == q:
+            print(r[0])
+            sys.exit(0)
     sys.exit(1)
 
 elif mode == 'nextdir':
@@ -371,8 +392,11 @@ bp_wait_gone()
 bp_quit_browser()
 {
     local wait_s="${BROWSER_PROFILE_QUIT_WAIT:-10}"
-    # Used in arithmetic below: anything but digits falls back to the default.
+    # Used in arithmetic below: anything but digits falls back to the default; 10# keeps 08 / 010
+    # decimal (bash would read them as octal); capped so a typo cannot hang for hours.
     [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=10
+    wait_s=$((10#$wait_s))
+    ((wait_s <= 300)) || wait_s=300
     osascript -e "tell application \"${bp_app}\" to quit" >/dev/null 2>&1 || true
     bp_wait_gone "$wait_s" && return 0
     pkill -TERM -f "$bp_main_pattern" >/dev/null 2>&1 || true
@@ -398,9 +422,14 @@ bp_resolve()
 {
     local query="$1" out rc=0
     [[ -n "$query" ]] || init_files_die "empty profile"
-    # A path as `list` prints it (or pasted from Finder) names the profile by its folder.
-    query="${query#"${bp_root}/"}"
     bp_require_data
+    # A path as `list` prints it (or pasted from Finder) names the profile by its folder, exactly.
+    if [[ "$query" == "${bp_root}/"* ]]; then
+        query="${query#"${bp_root}/"}"
+        out="$(bp_py resolvedir "$query")" || init_files_die "no ${bp_app} profile in the folder ${bp_root}/${query} (see: browser_profile --${bp_browser} list)"
+        printf '%s\n' "$out"
+        return 0
+    fi
     out="$(bp_py resolve "$query")" || rc=$?
     case "$rc" in
         0) printf '%s\n' "$out" ;;
@@ -413,6 +442,42 @@ bp_resolve()
         1) init_files_die "no ${bp_app} profile matches \"${query}\" (see: browser_profile --${bp_browser} list)" ;;
         *) init_files_die "could not read the ${bp_app} profile list (exit ${rc})" ;;
     esac
+}
+
+# --- lock -----------------------------------------------------------------------------------------
+# rename / delete / new read the profile list, change it and write it back (with the browser shut
+# down in between). Two runs at once would each write from a stale read, and the second would undo
+# the first, so one run per browser holds this lock from before the first read to the last write.
+# mkdir is the atomic step; the holder's pid tells a live holder from a leftover.
+
+bp_lock_dir=""
+
+bp_unlock()
+{
+    [[ -n "$bp_lock_dir" ]] || return 0
+    rm -f "${bp_lock_dir}/pid"
+    rmdir "$bp_lock_dir" 2>/dev/null || true
+    bp_lock_dir=""
+}
+
+bp_lock()
+{
+    local state="${XDG_STATE_HOME:-${HOME}/.local/state}/init-files" holder dir
+    mkdir -p "$state"
+    dir="${state}/browser-profile.${bp_browser}.lock"
+    if ! mkdir "$dir" 2>/dev/null; then
+        holder="$(cat "${dir}/pid" 2>/dev/null || true)"
+        if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+            init_files_die "another browser_profile (pid ${holder}) is changing the ${bp_app} profiles; wait for it to finish"
+        fi
+        # No live holder: a run that was killed. Reclaim it.
+        rm -f "${dir}/pid"
+        rmdir "$dir" 2>/dev/null || true
+        mkdir "$dir" 2>/dev/null || init_files_die "could not take the ${bp_app} profile lock (${dir})"
+    fi
+    bp_lock_dir="$dir"
+    printf '%s\n' "$$" > "${dir}/pid"
+    trap bp_unlock EXIT
 }
 
 # --- actions ---------------------------------------------------------------------------------------
@@ -509,10 +574,12 @@ bp_with_browser_closed()
             return 1
         fi
     fi
-    "$@" || return 2
+    local rc=0
+    "$@" || rc=2
     if [[ "$was_running" -eq 1 ]]; then
         if [[ -n "$dir" ]]; then bp_launch "$dir"; else open -na "$bp_app"; fi
     fi
+    return "$rc"
 }
 
 bp_do_rename()
@@ -531,7 +598,7 @@ bp_guide_rename()
     bp_note "${bp_settings_steps}"
     bp_field "name" "$name"
     bp_step "Or close ${bp_app} (Cmd-Q) and run"
-    bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
+    bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
     exit 6
 }
 
@@ -562,6 +629,7 @@ bp_cmd_rename()
     [[ ${#args[@]} -eq 2 ]] || init_files_die "usage: browser_profile rename PROFILE NAME"
     name="${args[1]}"
     [[ -n "$name" ]] || init_files_die "rename: empty NAME"
+    bp_lock
     dir="$(bp_resolve "${args[0]}")"
     bp_rename_or_guide "$dir" "$name"
 }
@@ -583,7 +651,8 @@ bp_cmd_new()
                 ;;
             --wait)
                 [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || init_files_die "new: --wait needs a number of seconds"
-                wait_s="$2"
+                wait_s=$((10#$2))
+                ((wait_s <= 86400)) || init_files_die "new: --wait is at most 86400 seconds"
                 shift
                 ;;
             -h | --help) bp_usage; exit 0 ;;
@@ -598,6 +667,7 @@ bp_cmd_new()
         init_files_die "new: ACCOUNT must be an email address, got: ${account}"
     [[ -n "$name" ]] || name="$account"
     bp_require_data
+    bp_lock
 
     existing="$(bp_py list | awk -F'\t' -v a="$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" 'tolower($3) == a { print $1 " (" $2 ")"; exit }')"
     [[ -z "$existing" ]] ||
@@ -612,7 +682,7 @@ bp_cmd_new()
         bp_launch "$dir"
         bp_ok "Opened in ${bp_app}, not signed in"
         bp_step "Next: sign in there, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
         return 0
     fi
 
@@ -629,7 +699,7 @@ bp_cmd_new()
         bp_fd=2
         bp_warn "No account signed in on ${dir} after ${wait_s}s"
         bp_step "Finish the sign-in, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename ${dir} \"${name}\""
+        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "$dir") $(bp_q "$name")"
         exit 4
     fi
     if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
@@ -644,13 +714,26 @@ bp_cmd_new()
 # list edit is too, from Local State.init-files.bak). Never Default: the browser's fallback.
 bp_do_delete()
 {
-    local dir="$1" trash stamp
-    bp_py delete "$dir" || init_files_die "could not remove ${dir} from the profile list"
+    local dir="$1" trash dest="" stamp
     if [[ -d "${bp_root}/${dir}" ]]; then
         stamp="$(date +%Y%m%d-%H%M%S)"
         trash="${HOME}/.Trash"
-        mkdir -p "$trash"
-        mv "${bp_root}/${dir}" "${trash}/${bp_app} ${dir} ${stamp}"
+        dest="${trash}/${bp_app} ${dir} ${stamp}"
+        if ! { mkdir -p "$trash" && mv "${bp_root}/${dir}" "$dest"; }; then
+            init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
+            return 1
+        fi
+    fi
+    if ! bp_py delete "$dir"; then
+        init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
+        if [[ -n "$dest" ]]; then
+            if mv "$dest" "${bp_root}/${dir}"; then
+                init_files_warn "its folder was put back; nothing was changed"
+            else
+                init_files_warn "its folder is still in the Trash: ${dest}"
+            fi
+        fi
+        return 1
     fi
 }
 
@@ -670,6 +753,7 @@ bp_cmd_delete()
         shift
     done
     [[ ${#args[@]} -eq 1 ]] || init_files_die "usage: browser_profile delete PROFILE [--yes]"
+    bp_lock
     dir="$(bp_resolve "${args[0]}")"
     [[ "$dir" != Default ]] ||
         init_files_die "refusing to delete Default, the browser's fallback profile; remove it in the browser's own profile settings if you really want it gone"
@@ -684,13 +768,19 @@ bp_cmd_delete()
     bp_field folder "${bp_root}/${dir} (moves to the Trash)"
     bp_fd=1
     bp_confirm_no "Delete it?" || init_files_die "not deleted"
-    bp_with_browser_closed "" bp_do_delete "$dir" || {
-        bp_fd=2
-        bp_warn "Could not delete ${dir}: ${bp_app} is still running"
-        bp_step "Close it (Cmd-Q), then run"
-        bp_cmd "browser_profile --${bp_browser} delete ${dir}"
-        exit 6
-    }
+    local rc=0
+    bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
+    case "$rc" in
+        0) ;;
+        1)
+            bp_fd=2
+            bp_warn "Could not delete ${dir}: ${bp_app} is still running"
+            bp_step "Close it (Cmd-Q), then run"
+            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "$dir")"
+            exit 6
+            ;;
+        *) init_files_die "${dir} was not deleted (see above); ${bp_app} was reopened if it had been running" ;;
+    esac
     bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
 }
 
