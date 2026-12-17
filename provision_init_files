@@ -2368,8 +2368,11 @@ install_ssh_config_snippet()
 # repo that lists the LAN machines), so cssh / cmsh / cesh tab-complete those names. Nothing about that repo is
 # hardcoded here. The source is "<clone-dir>:<path-in-repo>", from INIT_FILES_SSH_SNIPPET_SRC or the one-line file
 # ~/.config/init-files/ssh-snippet-src.<hostname>.
-# The file is read from the clone's origin/main (merged state only: a dirty or unmerged working tree never reaches
-# ~/.ssh) and installed as ~/.ssh/config.d/init-files-lan-hosts.conf. It sorts after init-files-hosts.conf, and ssh keeps
+# The file is read from the clone's refs/remotes/origin/main (spelled out: a local branch or tag named origin/main would win
+# over the short name; merged state only: a dirty or unmerged working tree never reaches
+# ~/.ssh) and installed as ~/.ssh/config.d/init-files-lan-hosts.<hostname>.conf. The name carries the host key like the
+# source preference does: a home shared over NFS keeps one file per host, so a host without a source removes only its
+# own copy and never another host's. It sorts after init-files-hosts.conf, and ssh keeps
 # the first value it finds for each directive, so for a host both files define the overlay's values win for the
 # directives the overlay sets, and this snippet fills in the rest (Port, User, ...).
 # The whole file is refused (ssh_snippet_problem) unless it is a list of host blocks: only an allowlist of plain
@@ -2380,21 +2383,29 @@ install_ssh_config_snippet()
 # destination; with no ssh to check with the file is refused. When no snippet is installed this run (nothing configured, refused, or
 # unreadable source), a copy this function installed earlier is removed, so stale host blocks do not stay active.
 ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
-ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.conf"
+ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.${init_files_host}.conf"
 ssh_snippet_allowed_directives='host hostname user port identityfile identitiesonly pubkeyacceptedalgorithms serveraliveinterval serveralivecountmax'
 
 # Print why the file is not acceptable (empty when it is). Handles "Directive value", "Directive=value" and
 # "Directive = value"; comments and blank lines are ignored.
 ssh_snippet_problem()
 {
-    local line key rest pat seen_host=0
+    local line key rest after pat seen_host=0
     local -a pats
+
+    # bash drops NUL bytes when reading, but OpenSSH treats one as the end of a line, so a file with a NUL could pass
+    # every check below and still configure something else.
+    if [[ "$(LC_ALL=C tr -d '\000' < "$1" | wc -c)" -ne "$(wc -c < "$1")" ]]; then
+        printf 'the file contains NUL bytes\n'
+        return 0
+    fi
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -z "$line" || "$line" == '#'* ]] && continue
         key="${line%%[[:space:]=]*}"
         rest="${line#"$key"}"
+        after="${rest#"${rest%%[![:space:]]*}"}"
         rest="${rest#"${rest%%[![:space:]=]*}"}"
         key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
         case " ${ssh_snippet_allowed_directives} " in
@@ -2405,6 +2416,11 @@ ssh_snippet_problem()
                 ;;
         esac
         if [[ "$key" == host ]]; then
+            # cssh / cmsh / cesh completion (_init_ssh_hosts) reads whitespace-separated Host headers only.
+            if [[ "$after" == =* ]]; then
+                printf "write the Host line with whitespace, not '=' (tab completion would miss or mangle it)\n"
+                return 0
+            fi
             seen_host=1
             read -r -a pats <<< "$rest"
             if ((${#pats[@]} == 0)); then
@@ -2444,6 +2460,24 @@ ssh_snippet_recorded_tool()
     command -v "$1" 2> /dev/null || true
 }
 
+# The Host patterns of a snippet that already passed ssh_snippet_problem, one per line.
+ssh_snippet_host_patterns()
+{
+    local line key rest pat
+    local -a pats
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        key="${line%%[[:space:]=]*}"
+        [[ "$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')" == host ]] || continue
+        rest="${line#"$key"}"
+        read -r -a pats <<< "${rest#"${rest%%[![:space:]=]*}"}"
+        for pat in "${pats[@]}"; do
+            printf '%s\n' "$pat"
+        done
+    done < "$1"
+}
+
 # Every ssh that will read the snippet, one path per line, without duplicates: the one record_tool chose (what
 # cssh / cmsh / cesh run), the first on PATH (what git and plain ssh run) and the system one. Different OpenSSH versions
 # accept different values, so the file must pass them all.
@@ -2476,7 +2510,8 @@ remove_stale_lan_snippet()
 
 install_git_ssh_snippet()
 {
-    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin probe
+    local -a probes
 
     if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
         IFS= read -r spec < "$ssh_snippet_src_file" || true
@@ -2489,8 +2524,9 @@ install_git_ssh_snippet()
     clone_dir="${spec%%:*}"
     repo_path="${spec#*:}"
     clone_dir="${clone_dir/#\~/$HOME}"
-    if [[ "$spec" != *:* || -z "$clone_dir" || -z "$repo_path" || "$repo_path" == /* || "$repo_path" == *..* ]]; then
-        init_files_warn "ssh snippet source '${spec}' must be <clone-dir>:<relative-path-in-repo>"
+    # An absolute clone directory: a relative one would resolve against whatever directory provision runs from.
+    if [[ "$spec" != *:* || "$clone_dir" != /* || -z "$repo_path" || "$repo_path" == /* || "$repo_path" == *..* ]]; then
+        init_files_warn "ssh snippet source '${spec}' must be <absolute-clone-dir>:<relative-path-in-repo>"
         remove_stale_lan_snippet "its source is invalid"
         return
     fi
@@ -2511,7 +2547,7 @@ install_git_ssh_snippet()
     # Same directory as the destination, so the final mv is an atomic rename (a dot name, no .conf: ssh never includes it).
     mkdir -p "$ssh_config_d" || return 1
     tmp=$(mktemp "${ssh_config_d}/.init-files-lan-hosts.XXXXXX") || return 1
-    if ! "$git_bin" -C "$clone_dir" show "origin/main:${repo_path}" > "$tmp" 2> /dev/null; then
+    if ! "$git_bin" -C "$clone_dir" show "refs/remotes/origin/main:${repo_path}" > "$tmp" 2> /dev/null; then
         rm -f "$tmp"
         init_files_warn "ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
         remove_stale_lan_snippet "its source is missing on origin/main"
@@ -2526,14 +2562,21 @@ install_git_ssh_snippet()
     problem="$(ssh_snippet_problem "$tmp")"
     if [[ -z "$problem" ]]; then
         ssh_count=0
+        # An unmatched name still makes ssh parse every line, so a bad value aborts there. A value that is only expanded
+        # for the host that matches (HostName %Q, say) fails only for that host, so each declared name is probed too.
+        probes=(init-files-snippet-probe.invalid)
+        while IFS= read -r probe; do
+            [[ -n "$probe" ]] && probes+=("$probe")
+        done < <(ssh_snippet_host_patterns "$tmp")
         while IFS= read -r ssh_path; do
             [[ -n "$ssh_path" ]] || continue
             ssh_count=$((ssh_count + 1))
-            # A destination no block matches still makes ssh parse every line, so a bad value aborts here too.
-            if ! ssh_err="$("$ssh_path" -G -F "$tmp" init-files-snippet-probe.invalid 2>&1 > /dev/null)"; then
-                problem="${ssh_path} rejects it: ${ssh_err%%$'\n'*}"
-                break
-            fi
+            for probe in "${probes[@]}"; do
+                if ! ssh_err="$("$ssh_path" -G -F "$tmp" "$probe" 2>&1 > /dev/null)"; then
+                    problem="${ssh_path} rejects it for ${probe}: ${ssh_err%%$'\n'*}"
+                    break 2
+                fi
+            done
         done < <(ssh_snippet_ssh_binaries)
         if [[ -z "$problem" && $ssh_count -eq 0 ]]; then
             problem="no ssh was found to check it with"
