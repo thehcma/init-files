@@ -11722,7 +11722,9 @@ function _init_files_ssh_master_complete()
     # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
     if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
     if (( skip == 1 )) && [[ "$prev" == -S || "$prev" == --socket || "$prev" == -i || "$prev" == --identity ]]; then
-        # The word under the cursor is an option's value: files.
+        # The word under the cursor is an option's value: files (filename quoting where compopt
+        # exists; Bash 3.2 has none, and then names are offered as typed).
+        compopt -o filenames 2>/dev/null || true
         # shellcheck disable=SC2207
         COMPREPLY=($(compgen -f -- "$cur"))
         return 0
@@ -14500,7 +14502,7 @@ if [[ $- == *i* ]]; then
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent
     fi
-    complete -o default -F _init_files_ssh_master_complete ssh_master
+    complete -F _init_files_ssh_master_complete ssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi
