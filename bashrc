@@ -3540,6 +3540,27 @@ function _init_ssh_folded_names()
     _init_ssh_tagged | awk '$1 == "D" { drop[$2] = 1 } $1 == "N" { prot[$2] = 1 } END { for (h in drop) if (!(h in prot)) print h }' | LC_ALL=C sort -u
 }
 
+# True when the word being completed is the destination: not an option or an option's value (ssh's
+# options that take a value are skipped over), no destination typed before it, and not an fzf "**" trigger.
+function _init_ssh_completing_destination()
+{
+    local cur="${COMP_WORDS[COMP_CWORD]:-}" prev="" w i
+    [[ "$cur" == -* || "$cur" == *'**' ]] && return 1
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        w="${COMP_WORDS[i]}"
+        if [[ -n "$prev" ]]; then
+            prev=""
+            continue
+        fi
+        case "$w" in
+            -[bcDEeFIiJLlmOopQRSWw]) prev="$w" ;;
+            -*) ;;
+            *) return 1 ;;
+        esac
+    done
+    [[ -z "$prev" ]]
+}
+
 # cssh/cesh/cmsh reuse the completer of ssh/mosh. This runs it (its name is kept in _init_ssh_orig_fn_<cmd>)
 # and drops the folded long spellings, with or without a user@ prefix, from its candidates.
 function _init_ssh_folded_complete()
@@ -3551,6 +3572,9 @@ function _init_ssh_folded_complete()
     [[ -n "$orig" ]] || return 0
     "$orig" "$@"
     ((${#COMPREPLY[@]})) || return 0
+    # Only the destination word is folded: not an option's value (a file after -i / -F / -E), not a remote
+    # command after the destination, and not what fzf's "**" picker already returned for the user.
+    _init_ssh_completing_destination || return 0
     folded="$(_init_ssh_folded_names 2> /dev/null)"
     [[ -n "$folded" ]] || return 0
     for name in "${COMPREPLY[@]}"; do
