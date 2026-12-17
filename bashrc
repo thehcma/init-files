@@ -3546,8 +3546,10 @@ function _init_ssh_folded_names()
 # which would turn "user@we" or "-o User=x" into several words.
 function _init_ssh_completing_destination()
 {
-    local line="${COMP_LINE:0:COMP_POINT}" cur="" prev="" w i noglob=0
+    local line="${COMP_LINE:0:COMP_POINT}" cur="" prev="" w i j noglob=0 opt
     local -a words=()
+    # Only the current simple command: what follows the last ; | & ( on the line before the cursor.
+    line="${line##*[;|&(]}"
     [[ $- == *f* ]] && noglob=1
     set -f
     # shellcheck disable=SC2206
@@ -3565,8 +3567,20 @@ function _init_ssh_completing_destination()
             continue
         fi
         case "$w" in
-            -[bBcDEeFIiJLlmOopQRSWw]) prev="$w" ;;
-            -*) ;;
+            -?*)
+                # Bundled short options (-vi file): the first option that takes a value uses the rest of the
+                # word as that value, or the next word when it is the last letter.
+                for ((j = 1; j < ${#w}; j++)); do
+                    opt="${w:j:1}"
+                    case "$opt" in
+                        [bBcDEeFIiJLlmOopQRSWw])
+                            ((j == ${#w} - 1)) && prev="$w"
+                            break
+                            ;;
+                    esac
+                done
+                ;;
+            -) return 1 ;;
             *) return 1 ;;
         esac
     done

@@ -100,6 +100,9 @@ fold_case()
     local -a words=()
     COMP_LINE="$line"
     COMP_POINT=${#COMP_LINE}
+    # COMP_WORDS describes only the command being completed, not what precedes a ; | & on the line.
+    line="${line##*[;|&]}"
+    line="${line# }"
     for ((i = 0; i < ${#line}; i++)); do
         c="${line:i:1}"
         case "$c" in
@@ -135,6 +138,11 @@ assert_eq 'user@ destination is folded' "$(fold_case cssh 'alice@')" 'web db'
 assert_eq 'after -o Key=value the destination is folded' "$(fold_case cssh -o User=x '')" 'web db'
 assert_eq 'after -L 8080:h:80 the destination is folded' "$(fold_case cssh -L 8080:h:80 '')" 'web db'
 assert_eq 'after -B en0 the destination is folded' "$(fold_case cssh -B en0 '')" 'web db'
+assert_eq 'the value of a bundled -vi keeps every candidate' "$(fold_case cssh -vi web.e)" 'web web.example.org db'
+assert_eq 'a bundled -vp 22 is skipped, the destination folds' "$(fold_case cssh -vp 22 '')" 'web db'
+assert_eq 'an inline value -p22 does not eat the next word' "$(fold_case cssh -p22 '')" 'web db'
+assert_eq 'only the command after && counts' "$(fold_case true '&&' cssh '')" 'web db'
+assert_eq 'a destination of an earlier command does not count' "$(fold_case ssh host ';' cssh '')" 'web db'
 assert_eq 'an fzf ** trigger is left alone' "$(fold_case cssh 'web**')" 'web web.example.org db'
 
 test_summary
