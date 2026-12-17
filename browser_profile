@@ -472,9 +472,21 @@ elif mode == 'owns':
                 value = a[len(b'--user-data-dir='):].decode('utf-8', 'surrogateescape')
         if value is None:
             sys.exit(0)
+        # A relative value is relative to the browser's own working directory, which is not
+        # known here: count it as this instance rather than guess.
+        if not os.path.isabs(value):
+            sys.exit(0)
         mine = os.path.realpath(root)
         theirs = os.path.realpath(value)
-        sys.exit(0 if mine == theirs else 1)
+        if mine == theirs:
+            sys.exit(0)
+        try:
+            # Same directory under another spelling (a case-insensitive volume, a hard-linked path).
+            sys.exit(0 if os.path.samefile(mine, theirs) else 1)
+        except OSError:
+            # An existing data directory we cannot compare: fail closed. One that does not exist
+            # is not a running instance's directory.
+            sys.exit(0 if os.path.exists(theirs) else 1)
     except SystemExit:
         raise
     except Exception:

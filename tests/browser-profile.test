@@ -1152,6 +1152,11 @@ assert_eq 'root + space + Proxy is another instance (argument boundary kept)' "$
 assert_eq 'another directory is another instance' "$(owns "$R" "--user-data-dir=${work}/elsewhere" --proxy-server=x)" no
 assert_eq 'URL text that holds the flag is not the flag' "$(owns "$R" 'https://example.test/?--user-data-dir=/elsewhere')" yes
 assert_eq 'the space form is not a Chromium switch value: the default root' "$(owns "$R" --user-data-dir "${work}/elsewhere")" yes
+assert_eq 'a relative directory is not guessed at: this instance' "$(owns "$R" '--user-data-dir=elsewhere')" yes
+swapped="$(printf '%s' "$R" | tr 'a-zA-Z' 'A-Za-z')"
+if [[ -d "$swapped" ]]; then
+    assert_eq 'the same directory spelled with other letter case is this instance' "$(owns "$R" "--user-data-dir=$swapped")" yes
+fi
 rm -f "${work}/argv-5151"
 assert_eq 'arguments that cannot be read fail closed: this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 && echo yes || echo no)" yes
 
