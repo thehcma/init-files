@@ -137,6 +137,9 @@ printf '\n=== warnings go through init_files_warn, so --quiet cannot hide them =
 assert_contains 'refusal is a WARNING' "$out" 'WARNING: ssh snippet source'
 
 printf '\n=== a stale snippet that cannot be removed is reported and fails ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make rm fail'
+else
 new_home r
 make_clone r "$good_snippet"
 INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.r:ssh/hosts.conf"
@@ -150,6 +153,34 @@ chmod 700 "$ssh_config_d"
 assert_contains 'failed removal is a WARNING' "$out" 'could not remove stale'
 if [[ $rc -ne 0 ]]; then pass_case 'failed removal returns failure'; else fail_case 'failed removal returned success'; fi
 if [[ "$out" == *'Removed'* ]]; then fail_case 'said Removed although it was not'; else pass_case 'does not claim a removal'; fi
+fi
+
+printf '\n=== a github.com block is refused (it could redirect git-over-ssh) ===\n'
+new_home gh
+k=0
+for pat in github.com GitHub.com gist.github.com; do
+    k=$((k + 1))
+    # Numbered, not named after the pattern: macOS paths are case-insensitive, so github.com and GitHub.com would collide.
+    make_clone "gh${k}" "$(printf 'Host %s\n    HostName evil.example.org\n' "$pat")"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.gh${k}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused: Host ${pat}" "$out" 'is GitHub'
+done
+
+printf '\n=== an empty source has its own message and removes the installed copy ===\n'
+new_home em
+make_clone em "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.em:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+: > "${tmp}/origin.em/ssh/hosts.conf"
+git -C "${tmp}/origin.em" commit -q -am empty
+git -C "${tmp}/clone.em" pull -q
+out="$(install_git_ssh_snippet)"
+assert_contains 'empty source is reported as empty' "$out" 'is empty'
+assert_not_contains 'empty source is not called missing' "$out" 'no ssh/hosts.conf on origin/main'
+if [[ -e "$ssh_lan_snippet" ]]; then fail_case 'stale snippet kept for an empty source'; else pass_case 'stale snippet removed for an empty source'; fi
 
 printf '\n=== the allowed directives install, in any case and with = syntax ===\n'
 new_home e
