@@ -1259,7 +1259,7 @@ mkdir -p "${chrome_root}/Stuck21"
 printf 'Stuck21\t%s\n' "${home}/.Trash/Google Chrome Stuck 1" > "$pend"
 run open crash@corp.test
 assert_exit_nonzero 'a profile folder that exists again keeps the note and stops' "$rc"
-if [[ -f "$pend" ]]; then echo '[PASS] the note is kept'; else echo '[FAIL] the note was dropped'; exit 1; fi
+if [[ -f "$pend" ]]; then pass_case 'the note is kept'; else fail_case 'the note is kept'; fi
 
 rm -f "$pend"
 rm -rf "${chrome_root}/Stuck21"
