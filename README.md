@@ -461,10 +461,7 @@ Agents: follow the fuller checklist in [AGENTS.md](AGENTS.md) (“Migrate an exi
 
 ## 64-bit chroot on a 32-bit host (`arm64_chroot`)
 
-Some Raspberry Pi hosts run a **64-bit kernel with a 32-bit (armhf) userland** and keep a
-debootstrap'd arm64 root (default `/opt/arm64`, with the account's home bind-mounted into it
-via `/etc/fstab`). `arm64_chroot` enters it as the calling user — it needs `sudo` (you are
-prompted) and is Linux-only.
+Some Raspberry Pi hosts run a **64-bit kernel with a 32-bit (armhf) userland** and keep a debootstrap'd arm64 root (default `/opt/arm64`, with the account's home bind-mounted into it via `/etc/fstab`). `arm64_chroot` enters it as the calling user — it needs `sudo` (you are prompted) and is Linux-only.
 
 | Command | What it does |
 | --- | --- |
@@ -472,27 +469,11 @@ prompted) and is Linux-only.
 | `arm64_claude [args]` | 64-bit Claude Code, with the 32-bit root visible **read-only** at `/host` and a system prompt that explains the layout so it can diagnose the 32-bit side. |
 | `arm64_chroot [--no-host-view] [--hostname NAME] [--root DIR] run CMD…` | One-off command, no shell startup files. `-n/--print` shows the sudo command line without running it. |
 
-How it works: a private mount + UTS namespace (`unshare`) mounts `/proc`, `/sys`, `/dev`
-(with devpts), the host DNS config and `/host` (the host root plus its `/var`, `/boot`, `/etc` and `/usr`
-mounts of any filesystem type, e.g. a tmpfs `/var/log`, all read-only), then `chroot`s and drops to your uid/gid.
-Everything unmounts when the last process exits and `/etc/fstab` is untouched. The chroot gets
-its own hostname (`<host>-arm64`), so init-files' per-host state (`tools.<host>`,
-`no-dev.<host>`, …) stays separate from the 32-bit side and the prompt shows the mode.
-`INIT_FILES_CHROOT=arm64` is set inside; the commands refuse to nest. Only non-secret
-environment (locale, terminal, ssh-session hints, an agent socket under `$HOME`) is forwarded.
+How it works: a private mount + UTS namespace (`unshare`) mounts `/proc`, `/sys`, `/dev` (with devpts), the host DNS config and `/host` (the host root plus its `/var`, `/boot`, `/etc` and `/usr` mounts of any filesystem type, e.g. a tmpfs `/var/log`, all read-only), then `chroot`s and drops to your uid/gid. Everything unmounts when the last process exits and `/etc/fstab` is untouched. The chroot gets its own hostname (`<host>-arm64`), so init-files' per-host state (`tools.<host>`, `no-dev.<host>`, …) stays separate from the 32-bit side and the prompt shows the mode. `INIT_FILES_CHROOT=arm64` is set inside; the commands refuse to nest. Only non-secret environment (locale, terminal, ssh-session hints, an agent socket under `$HOME`) is forwarded.
 
-First use: run `arm64_shell`, then `./provision_init_files --github-https --no-dev` **inside** it
-once, so the arm64 side gets its own tool file. Install missing tools from inside the chroot
-(`sudo apt install …`). Claude Code must be installed in the chroot (`~/.local/bin/claude`).
+First use: run `arm64_shell`, then `./provision_init_files --github-https --no-dev` **inside** it once, so the arm64 side gets its own tool file. Install missing tools from inside the chroot (`sudo apt install …`). Claude Code must be installed in the chroot (`~/.local/bin/claude`).
 
-Shared state: the chroot shares `$HOME` with the host, so `~/.local/{bin,opt}` and `~/.config/init-files`
-are the same on both sides. `uname -m` is `aarch64` on both, so local release installs (`rg`, `fzf`, `bat`,
-`lsd`, `coderabbit`) fetch the same arm64 binaries either way; dynamically linked ones (Claude Code,
-`coderabbit`) only run from inside the chroot. The chroot never claims the host's MAC in the
-`host-mac` registry, and each side keeps the other's per-host state (`<host>` and `<host>-arm64`) out of
-orphan cleanup. `arm64_chroot` records every chroot hostname it uses (including `--hostname`
-overrides) in `~/.config/init-files/chroot-hosts`; both sides' orphan cleanup treat those names as live,
-whether they are registered, retired or never registered.
+Shared state: the chroot shares `$HOME` with the host, so `~/.local/{bin,opt}` and `~/.config/init-files` are the same on both sides. `uname -m` is `aarch64` on both, so local release installs (`rg`, `fzf`, `bat`, `lsd`, `coderabbit`) fetch the same arm64 binaries either way; dynamically linked ones (Claude Code, `coderabbit`) only run from inside the chroot. The chroot never claims the host's MAC in the `host-mac` registry, and each side keeps the other's per-host state (`<host>` and `<host>-arm64`) out of orphan cleanup. `arm64_chroot` records every chroot hostname it uses (including `--hostname` overrides) in `~/.config/init-files/chroot-hosts`; both sides' orphan cleanup treat those names as live, whether they are registered, retired or never registered.
 
 ## SSH control masters (`ssh_master`)
 
@@ -515,8 +496,7 @@ Sockets default to `~/.ssh/cm-<machine>@<HOST>.sock` (the `@` between the two ca
 
 ## Termux (Android phone)
 
-init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a few specializations,
-gated on `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`):
+init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a few specializations, gated on `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`):
 
 | Difference | What init-files does |
 | --- | --- |
@@ -527,15 +507,11 @@ gated on `_init_is_termux` (bashrc) / `is_termux` (`provision_init_files`):
 | One font file | Termux ignores fontconfig and draws with `~/.termux/font.ttf`: `iterm2/install_meslo_nerd_font` installs the Meslo **Mono Regular** face there (a different existing font is kept once as `font.ttf.before-init-files`) and runs `termux-reload-settings`. Provision offers it, and only counts a font the helper marked (`font.ttf.init-files`), never one you chose. |
 | mosh scrolling | `cmsh` adds `--no-init` (when this mosh supports it) on Termux exactly as on the Mac, so the alternate screen is not entered and a wheel/swipe at a prompt scrolls scrollback instead of sending arrow-up. Verified against Termux's mosh 1.4.0; needs `mosh-server` on the remote end. |
 
-Bootstrap by hand first: `pkg install git curl`. Then follow the normal install; `pkg install fzf bat lsd ripgrep`
-is what provision offers for the optional tools.
+Bootstrap by hand first: `pkg install git curl`. Then follow the normal install; `pkg install fzf bat lsd ripgrep` is what provision offers for the optional tools.
 
 ### Phone tunnel (`phone_tunnel`, `ssh_phone_via_tunnel`)
 
-Built on the same library as [`ssh_master`](#ssh-control-masters-ssh_master). The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel`
-opens one SSH master connection with your key (`ControlMaster` + `ControlPersist`, default 8h), and
-`ssh_phone_via_tunnel` rides it — so you, or an agent, get shells and commands with no further
-authentication. Both are scripts in the clone with bashrc wrappers of the same name.
+Built on the same library as [`ssh_master`](#ssh-control-masters-ssh_master). The phone's `sshd` is **public-key only** (`sshd_config.d/10-key-only.conf`: no passwords). `phone_tunnel` opens one SSH master connection with your key (`ControlMaster` + `ControlPersist`, default 8h), and `ssh_phone_via_tunnel` rides it — so you, or an agent, get shells and commands with no further authentication. Both are scripts in the clone with bashrc wrappers of the same name.
 
 ```bash
 phone_tunnel --like other-host       # key = whatever your ssh config gives host "other-host"; remembered afterwards
@@ -547,34 +523,15 @@ ssh_phone_via_tunnel              # interactive shell on the phone over the tunn
 ssh_phone_via_tunnel uname -a     # or one command (exit status passes through; -t forces a tty)
 ```
 
-The key must already be in `ssh-agent` (`ssh-add KEY`): the tool never asks for a passphrase and always runs
-`BatchMode`, so it also works for an agent with no terminal. If it is missing you get the exact `ssh-add` command.
-Key paths are never hardcoded in the repo; `--like HOST` / `--identity` choose it and it is remembered.
-`ssh_phone_via_tunnel` **fails closed**: with the tunnel down it exits 3 and says so — it never quietly opens a
-fresh direct connection. Authorize the key on the phone by appending its *public* half to Termux's
-`~/.ssh/authorized_keys`; the private key never leaves this machine.
+The key must already be in `ssh-agent` (`ssh-add KEY`): the tool never asks for a passphrase and always runs `BatchMode`, so it also works for an agent with no terminal. If it is missing you get the exact `ssh-add` command. Key paths are never hardcoded in the repo; `--like HOST` / `--identity` choose it and it is remembered. `ssh_phone_via_tunnel` **fails closed**: with the tunnel down it exits 3 and says so — it never quietly opens a fresh direct connection. Authorize the key on the phone by appending its *public* half to Termux's `~/.ssh/authorized_keys`; the private key never leaves this machine.
 
-Discovery: the last working host is offered first; otherwise the /24 around this machine is probed for port
-8022 (Termux `sshd`), each hit must send an `SSH-` banner, and its MAC is read from the ARP table
-(some interfaces report a placeholder MAC, so the sshd host-key fingerprint, and whether it is already in
-`known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match.
-The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered per machine in `~/.config/init-files/phone-tunnel.<host>`
-(the control socket defaults to `~/.ssh/cm-termux-<host>`, since a socket only works on the machine that made it and homes may be NFS-shared).
-`<host>` is the same scope key as the prompt (macOS ComputerName, not the Bonjour name). A state file left under this machine's previous hostname or Bonjour name is renamed the next time `phone_tunnel` or `ssh_phone_via_tunnel` runs; the socket path recorded in it is kept, so a master that is already up can still be closed. A file that only matches another machine's underscored ComputerName is left alone.
-The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done.
-On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
+Discovery: the last working host is offered first; otherwise the /24 around this machine is probed for port 8022 (Termux `sshd`), each hit must send an `SSH-` banner, and its MAC is read from the ARP table (some interfaces report a placeholder MAC, so the sshd host-key fingerprint, and whether it is already in `known_hosts`, is shown too). It always asks before connecting — `--yes` only accepts an unambiguous match. The Termux user (`whoami`, e.g. `u0_a123`), host, port, key and socket are remembered per machine in `~/.config/init-files/phone-tunnel.<host>` (the control socket defaults to `~/.ssh/cm-termux-<host>`, since a socket only works on the machine that made it and homes may be NFS-shared). `<host>` is the same scope key as the prompt (macOS ComputerName, not the Bonjour name). A state file left under this machine's previous hostname or Bonjour name is renamed the next time `phone_tunnel` or `ssh_phone_via_tunnel` runs; the socket path recorded in it is kept, so a master that is already up can still be closed. A file that only matches another machine's underscored ComputerName is left alone. The socket is mode `0600`; anyone who can use it has a shell on the phone, so `phone_tunnel stop` when done. On macOS the terminal needs Local Network access for the scan. Tests: `tests/phone-tunnel.test`, `tests/termux.test`.
 
 ### Reaching your LAN machines from the phone (`cmsh`, `ssh`, `mosh`)
 
-The phone has no access to the private overlay repo by default, so on its own `cmsh HOST` stops with
-`cache_ssh: no usable SSH key found` (the key list comes from overlay `config.github` and the host's own `ssh` config entry).
-Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay
-(notes, bookmarks, Claude guidelines) needs to leave the workstation:
+The phone has no access to the private overlay repo by default, so on its own `cmsh HOST` stops with `cache_ssh: no usable SSH key found` (the key list comes from overlay `config.github` and the host's own `ssh` config entry). Seed the overlay's **`.ssh/` directory only** — a non-git overlay with `.ssh/` is accepted, and nothing else from the overlay (notes, bookmarks, Claude guidelines) needs to leave the workstation:
 
-Seeding **replaces** the phone's overlay `.ssh/` wholesale, so the phone mirrors the workstation: edits made there are discarded, and
-no stale file survives to shadow a transferred one (provisioning prefers `config.hosts` over the legacy `config.house`, and
-`authorized_keys.shared` over `authorized_keys.house`). Keep phone-only settings in `~/.ssh/config.d/*.conf` (see below), which the
-seed never touches.
+Seeding **replaces** the phone's overlay `.ssh/` wholesale, so the phone mirrors the workstation: edits made there are discarded, and no stale file survives to shadow a transferred one (provisioning prefers `config.hosts` over the legacy `config.house`, and `authorized_keys.shared` over `authorized_keys.house`). Keep phone-only settings in `~/.ssh/config.d/*.conf` (see below), which the seed never touches.
 
 ```bash
 # on the workstation, with the tunnel up (phone_tunnel). The overlay directory is
@@ -597,35 +554,17 @@ ssh_phone_via_tunnel 'umask 077; mkdir -p ~/.ssh && t="$(mktemp ~/.ssh/.KEYFILE.
 
 **Review the authorized keys before provisioning.** Two files matter, and the second is the one that actually grants access:
 
-- The file provisioning merges: `.ssh/authorized_keys.shared`, or the legacy `.ssh/authorized_keys.house` when there is no `.shared`.
-  The transfer above has already put a copy of it on the phone. Inspect that phone-side copy
-  (`ssh_phone_via_tunnel 'ssh-keygen -lf "$HOME/.local/share/config/.ssh/authorized_keys.shared"'`, adjusting directory and file name)
-  and delete any line the phone should not accept from **that copy** before running `provision_init_files`. Do not edit the
-  workstation's overlay file for this: your other hosts use it.
-- The phone's own `~/.ssh/authorized_keys`. Provisioning only **appends** to it, so removing a key from the overlay copy does not
-  revoke one an earlier run already merged. Inspect it too (`ssh_phone_via_tunnel 'ssh-keygen -lf ~/.ssh/authorized_keys'`) and delete
-  unwanted lines there. Every key left in it can log in to the phone (its `sshd` is key-only, but that is still access).
+- The file provisioning merges: `.ssh/authorized_keys.shared`, or the legacy `.ssh/authorized_keys.house` when there is no `.shared`. The transfer above has already put a copy of it on the phone. Inspect that phone-side copy (`ssh_phone_via_tunnel 'ssh-keygen -lf "$HOME/.local/share/config/.ssh/authorized_keys.shared"'`, adjusting directory and file name) and delete any line the phone should not accept from **that copy** before running `provision_init_files`. Do not edit the workstation's overlay file for this: your other hosts use it.
+- The phone's own `~/.ssh/authorized_keys`. Provisioning only **appends** to it, so removing a key from the overlay copy does not revoke one an earlier run already merged. Inspect it too (`ssh_phone_via_tunnel 'ssh-keygen -lf ~/.ssh/authorized_keys'`) and delete unwanted lines there. Every key left in it can log in to the phone (its `sshd` is key-only, but that is still access).
 
-After that `cmsh HOST` finds the key (via the host's own `IdentityFile`, else overlay `config.github`), prompts once for its
-passphrase (`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts the overlay defines name the key and set
-`IdentitiesOnly yes`, which limits ssh to the identity files the **effective** configuration for that host lists (the `IdentityFile`
-entries of every matching `Host` block, `Host *` included) instead of every key in the agent. A key that only `config.github` names
-(for `github.com`) is therefore not offered to a LAN host. A host you add locally needs its own `IdentityFile` line (and
-`IdentitiesOnly yes`) naming the key, not just a `User`.
+After that `cmsh HOST` finds the key (via the host's own `IdentityFile`, else overlay `config.github`), prompts once for its passphrase (`cache_ssh`) and the same agent entry serves every host that shares the key. Hosts the overlay defines name the key and set `IdentitiesOnly yes`, which limits ssh to the identity files the **effective** configuration for that host lists (the `IdentityFile` entries of every matching `Host` block, `Host *` included) instead of every key in the agent. A key that only `config.github` names (for `github.com`) is therefore not offered to a LAN host. A host you add locally needs its own `IdentityFile` line (and `IdentitiesOnly yes`) naming the key, not just a `User`.
 
 ssh uses the **first** value it finds and reads `config.d/*.conf` in sorted order, so file names matter:
 
-- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf`, with its `User`, its
-  `IdentityFile` and `IdentitiesOnly yes`.
-- A host the overlay already defines, where this phone needs a different `User` (or another first-wins option), must be
-  overridden in a file that sorts **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example
-  `00-phone.conf`); a later file such as `local.conf` is read after them and its values are ignored.
-- `IdentityFile` is the exception: entries **accumulate** across blocks instead of replacing each other. A key named in an earlier
-  file is tried first, but the managed key is still offered (and `cmsh` is satisfied by it if it is loaded). To stop the phone using
-  the managed key, do not install or load it there; a config entry cannot remove it.
-- A default login name for hosts that name no `User` anywhere is **not** created by provisioning (it only adds the
-  `AddKeysToAgent` default; without one ssh uses the Termux account name). Add it yourself to the phone's `~/.ssh/config`
-  **after** the `Include` line, so it only fills in what no snippet set:
+- A host that is **not** in the overlay's `config.hosts` can go in any local `~/.ssh/config.d/*.conf`, with its `User`, its `IdentityFile` and `IdentitiesOnly yes`.
+- A host the overlay already defines, where this phone needs a different `User` (or another first-wins option), must be overridden in a file that sorts **before** the managed `init-files-hosts.conf` / `init-files-github.conf` (for example `00-phone.conf`); a later file such as `local.conf` is read after them and its values are ignored.
+- `IdentityFile` is the exception: entries **accumulate** across blocks instead of replacing each other. A key named in an earlier file is tried first, but the managed key is still offered (and `cmsh` is satisfied by it if it is loaded). To stop the phone using the managed key, do not install or load it there; a config entry cannot remove it.
+- A default login name for hosts that name no `User` anywhere is **not** created by provisioning (it only adds the `AddKeysToAgent` default; without one ssh uses the Termux account name). Add it yourself to the phone's `~/.ssh/config` **after** the `Include` line, so it only fills in what no snippet set:
 
   ```
   Host *

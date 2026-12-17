@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Tests for pipx uv recovery: interpreter health + uninstall/install path.
+# The stubs and overrides below are called indirectly (by the functions under test), so shellcheck sees them as unreachable.
+# shellcheck disable=SC2317
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
