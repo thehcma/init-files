@@ -11727,6 +11727,15 @@ function _init_files_ssh_master_complete()
         COMPREPLY=($(compgen -f -- "$cur"))
         return 0
     fi
+    if (( skip == 1 )); then
+        # The word under the cursor is the value of -p / -t (a number / a duration: nothing to
+        # offer) or --like (a host, offered below).
+        case "$prev" in
+            --like) ;;
+            *) return 0 ;;
+        esac
+        action="${action:-start}"; n=1
+    fi
     if [[ "$cur" == -* ]]; then
         # shellcheck disable=SC2207
         COMPREPLY=($(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur"))

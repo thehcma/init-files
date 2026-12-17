@@ -715,6 +715,9 @@ assert_eq 'and a -i after it is not ours either' "$(complete_ssh ssh_master run 
 # into the action (so the host list would not be offered).
 mkdir -p "${work}/g"; touch "${work}/g/a.sock" "${work}/g/b.sock"
 assert_eq 'a glob in an option value is not expanded (the host is still completed)' "$(cd "$work" && complete_ssh ssh_master -S 'g/*.sock' start '')" 'alpha beta'
+assert_eq 'after -p nothing is offered (a port)' "$(complete_ssh ssh_master -p '')" ''
+assert_eq 'after -t nothing is offered (a duration)' "$(complete_ssh ssh_master start -t '')" ''
+assert_eq 'after --like the hosts are offered, not the actions' "$(complete_ssh ssh_master start x --like '')" 'alpha beta'
 assert_eq 'options still complete before the host' "$(complete_ssh ssh_master run --b)" '--batch'
 run_tool stop beta
 
