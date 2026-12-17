@@ -11702,8 +11702,13 @@ function _init_files_ssh_master_complete()
     local line="${COMP_LINE:0:COMP_POINT}" cur prev="" word action="" skip=0 prefix="" names="" masters="" n=0
     local -a words
     cur="${line##*[[:space:]]}"
+    # No pathname expansion: a * or ? typed in a remote command must stay text.
+    local noglob=0
+    [[ $- == *f* ]] && noglob=1
+    set -f
     # shellcheck disable=SC2206  # intentional word split of the typed line
     words=(${line% *})
+    (( noglob == 1 )) || set +f
     for word in "${words[@]:1}"; do
         if (( skip == 1 )); then skip=0; prev="$word"; continue; fi
         case "$word" in
@@ -11714,6 +11719,8 @@ function _init_files_ssh_master_complete()
         prev="$word"
     done
     COMPREPLY=()
+    # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
+    if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
     if (( skip == 1 )) && [[ "$prev" == -S || "$prev" == --socket || "$prev" == -i || "$prev" == --identity ]]; then
         # The word under the cursor is an option's value: files.
         # shellcheck disable=SC2207
