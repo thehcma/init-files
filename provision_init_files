@@ -2659,7 +2659,8 @@ ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || t
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
 install_shared_authorized_keys
 install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
-install_git_ssh_snippet
+# Optional: a failure here is reported (the function already warned) but must not stop the rest of provisioning (set -e).
+install_git_ssh_snippet || init_files_warn "the optional ssh host snippet step failed; continuing"
 # Drop legacy snippet so Host blocks are not duplicated after rename.
 if [[ -f "$ssh_hosts_snippet" && -f "$ssh_hosts_snippet_legacy" ]]; then
     rm -f "$ssh_hosts_snippet_legacy" || true
