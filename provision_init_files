@@ -2375,8 +2375,9 @@ install_ssh_config_snippet()
 # The whole file is refused (ssh_snippet_problem) unless it is a list of host blocks: only an allowlist of plain
 # connection directives (ssh can run code from many others: ProxyCommand, Match exec, PKCS11Provider, ...), a Host line
 # before any other directive, and Host patterns that are plain names, never github.com (a wildcard, an early directive
-# or a github.com block would change every connection or redirect git-over-ssh). `ssh -G` must also accept it, because a
-# bad value such as "Port banana" makes ssh abort for every destination. When no snippet is installed this run (nothing configured, refused, or
+# or a github.com block would change every connection or redirect git-over-ssh). `ssh -G` of every ssh that will read it
+# (ssh_snippet_ssh_binaries) must also accept it, because a bad value such as "Port banana" makes ssh abort for every
+# destination; with no ssh to check with the file is refused. When no snippet is installed this run (nothing configured, refused, or
 # unreadable source), a copy this function installed earlier is removed, so stale host blocks do not stay active.
 ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
 ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.conf"
@@ -2429,6 +2430,25 @@ ssh_snippet_problem()
     done < "$1"
 }
 
+# Every ssh that will read the snippet, one path per line, without duplicates: the one record_tool chose (what
+# cssh / cmsh / cesh run), the first on PATH (what git and plain ssh run) and the system one. Different OpenSSH versions
+# accept different values, so the file must pass them all.
+ssh_snippet_ssh_binaries()
+{
+    local entry cand seen=$'\n'
+    local -a cands=()
+
+    for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
+        [[ "$entry" == init_tool_ssh=* ]] && cands+=("${entry#init_tool_ssh=}")
+    done
+    cands+=("$(command -v ssh 2> /dev/null || true)" /usr/bin/ssh)
+    for cand in "${cands[@]}"; do
+        [[ -n "$cand" && -x "$cand" && "$seen" != *$'\n'"$cand"$'\n'* ]] || continue
+        seen+="${cand}"$'\n'
+        printf '%s\n' "$cand"
+    done
+}
+
 # Remove a snippet installed earlier. Fails (and says so) when it cannot, because the stale blocks then stay active.
 remove_stale_lan_snippet()
 {
@@ -2442,7 +2462,7 @@ remove_stale_lan_snippet()
 
 install_git_ssh_snippet()
 {
-    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count
 
     if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
         IFS= read -r spec < "$ssh_snippet_src_file" || true
@@ -2489,10 +2509,19 @@ install_git_ssh_snippet()
         return
     fi
     problem="$(ssh_snippet_problem "$tmp")"
-    if [[ -z "$problem" ]] && command -v ssh > /dev/null 2>&1; then
-        # A destination no block matches still makes ssh parse every line, so a bad value aborts here too.
-        if ! ssh_err="$(ssh -G -F "$tmp" init-files-snippet-probe.invalid 2>&1 > /dev/null)"; then
-            problem="ssh rejects it: ${ssh_err%%$'\n'*}"
+    if [[ -z "$problem" ]]; then
+        ssh_count=0
+        while IFS= read -r ssh_path; do
+            [[ -n "$ssh_path" ]] || continue
+            ssh_count=$((ssh_count + 1))
+            # A destination no block matches still makes ssh parse every line, so a bad value aborts here too.
+            if ! ssh_err="$("$ssh_path" -G -F "$tmp" init-files-snippet-probe.invalid 2>&1 > /dev/null)"; then
+                problem="${ssh_path} rejects it: ${ssh_err%%$'\n'*}"
+                break
+            fi
+        done < <(ssh_snippet_ssh_binaries)
+        if [[ -z "$problem" && $ssh_count -eq 0 ]]; then
+            problem="no ssh was found to check it with"
         fi
     fi
     if [[ -n "$problem" ]]; then

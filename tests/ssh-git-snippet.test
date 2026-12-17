@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # provision's install_git_ssh_snippet: installs an ssh host snippet that lives in another git clone, read from
 # that clone's origin/main, into ~/.ssh/config.d/init-files-lan-hosts.conf. Hermetic: throwaway HOME and repos.
+# TOOL_EXPORTS is read by ssh_snippet_ssh_binaries, which is eval'd from provision_init_files, so shellcheck cannot see the use.
+# shellcheck disable=SC2034
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -16,6 +18,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+TOOL_EXPORTS=()
 log() { printf 'LOG %s\n' "$*"; }
 init_files_warn() { printf 'WARNING: %s\n' "$*"; }
 ensure_ssh_config_include() { return 0; }
@@ -24,7 +27,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 
 # new_home sets the variables that provision_init_files assigns just before the function.
 eval "$(sed -n '/^ssh_snippet_allowed_directives=/p' "${root}/provision_init_files")"
-for fn in ssh_snippet_problem remove_stale_lan_snippet install_git_ssh_snippet; do
+for fn in ssh_snippet_problem ssh_snippet_ssh_binaries remove_stale_lan_snippet install_git_ssh_snippet; do
     eval "$(sed -n "/^${fn}()/,/^}/p" "${root}/provision_init_files")"
 done
 
@@ -250,6 +253,26 @@ make_clone at2 $'Host x\n    ProxyCommand id\n'
 INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.at2:ssh/hosts.conf"
 install_git_ssh_snippet > /dev/null
 assert_eq 'a refused run leaves no temp file' "$(ls -A "$ssh_config_d")" ''
+
+printf '\n=== every ssh that will read the file must accept it, and no ssh means refused ===\n'
+new_home ss
+make_clone ss "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.ss:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+mkdir -p "${tmp}/oldssh"
+printf '#!/bin/sh\necho "old ssh: Bad configuration option" >&2\nexit 255\n' > "${tmp}/oldssh/ssh"
+chmod +x "${tmp}/oldssh/ssh"
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/oldssh/ssh")
+out="$(install_git_ssh_snippet)"
+assert_contains 'the recorded ssh rejecting it refuses the file' "$out" "oldssh/ssh rejects it"
+if [[ -e "$ssh_lan_snippet" ]]; then fail_case 'installed although the recorded ssh rejects it'; fi
+TOOL_EXPORTS=()
+out="$(PATH="${tmp}/oldssh:$PATH" install_git_ssh_snippet)"
+assert_contains 'the ssh first on PATH rejecting it refuses the file' "$out" 'rejects it'
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/oldssh/ssh")
+list="$(PATH="${tmp}/oldssh:$PATH" ssh_snippet_ssh_binaries)"
+TOOL_EXPORTS=()
+assert_eq 'the same ssh is listed once' "$(printf '%s\n' "$list" | grep -c "${tmp}/oldssh/ssh")" '1'
 
 printf '\n=== no git on PATH: says so, and leaves an installed snippet alone ===\n'
 new_home h
