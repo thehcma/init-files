@@ -96,7 +96,7 @@ _init_files_migrate_bonjour_scoped_files()
     [[ -n "$tag" && "$tag" != "$init_files_host" ]] && legacy_hosts+=("$tag")
 
     for local_host in "${legacy_hosts[@]}"; do
-        for prefix in no-dev github-https github-ssh fancy-prompt tools; do
+        for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
             src="$tools_dir/${prefix}.${local_host}"
             dest="$tools_dir/${prefix}.${init_files_host}"
             if [[ -e "$src" && ! -e "$dest" ]]; then
@@ -2430,6 +2430,20 @@ ssh_snippet_problem()
     done < "$1"
 }
 
+# The path record_tool chose for a tool (init_tool_<name>), else the first on PATH; empty when neither exists.
+ssh_snippet_recorded_tool()
+{
+    local entry
+
+    for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
+        if [[ "$entry" == "init_tool_${1}="* && -x "${entry#*=}" ]]; then
+            printf '%s\n' "${entry#*=}"
+            return 0
+        fi
+    done
+    command -v "$1" 2> /dev/null || true
+}
+
 # Every ssh that will read the snippet, one path per line, without duplicates: the one record_tool chose (what
 # cssh / cmsh / cesh run), the first on PATH (what git and plain ssh run) and the system one. Different OpenSSH versions
 # accept different values, so the file must pass them all.
@@ -2462,7 +2476,7 @@ remove_stale_lan_snippet()
 
 install_git_ssh_snippet()
 {
-    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin
 
     if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
         IFS= read -r spec < "$ssh_snippet_src_file" || true
@@ -2480,13 +2494,14 @@ install_git_ssh_snippet()
         remove_stale_lan_snippet "its source is invalid"
         return
     fi
-    if ! command -v git > /dev/null 2>&1; then
+    git_bin="$(ssh_snippet_recorded_tool git)"
+    if [[ -z "$git_bin" ]]; then
         init_files_warn "ssh snippet source skipped: git is not installed (${ssh_lan_snippet/#$HOME/~} left as is)"
         return 0
     fi
     # The clone's own root, not a subdirectory of some other repository (a dotfiles repo at $HOME, say).
     clone_real="$(cd -P "$clone_dir" 2> /dev/null && pwd -P)" || clone_real=""
-    clone_top="$(git -C "$clone_dir" rev-parse --show-toplevel 2> /dev/null)" || clone_top=""
+    clone_top="$("$git_bin" -C "$clone_dir" rev-parse --show-toplevel 2> /dev/null)" || clone_top=""
     if [[ -z "$clone_real" || -z "$clone_top" || "$clone_top" != "$clone_real" ]]; then
         init_files_warn "ssh snippet source: ${clone_dir/#$HOME/~} is not the root of a git clone"
         remove_stale_lan_snippet "its source is not a git clone"
@@ -2496,7 +2511,7 @@ install_git_ssh_snippet()
     # Same directory as the destination, so the final mv is an atomic rename (a dot name, no .conf: ssh never includes it).
     mkdir -p "$ssh_config_d" || return 1
     tmp=$(mktemp "${ssh_config_d}/.init-files-lan-hosts.XXXXXX") || return 1
-    if ! git -C "$clone_dir" show "origin/main:${repo_path}" > "$tmp" 2> /dev/null; then
+    if ! "$git_bin" -C "$clone_dir" show "origin/main:${repo_path}" > "$tmp" 2> /dev/null; then
         rm -f "$tmp"
         init_files_warn "ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
         remove_stale_lan_snippet "its source is missing on origin/main"
