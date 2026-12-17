@@ -438,6 +438,48 @@ elif mode == 'delete':
         prof['last_used'] = 'Default' if 'Default' in existing else left[0]
     write_json(ls_path, ls)
 
+elif mode == 'owns':
+    # Is process PID (argv[3]) the instance on this data directory? True argument boundaries come
+    # from the kernel (KERN_PROCARGS2), not from `ps` text. Exit 0: this instance (or the argv
+    # cannot be read, which must fail closed); 1: another data directory.
+    pid = sys.argv[3]
+    try:
+        hook = os.environ.get('BROWSER_PROFILE_ARGV_DIR')
+        if hook:
+            args = open(os.path.join(hook, 'argv-' + pid), 'rb').read().split(b'\0')
+            if args and args[-1] == b'':
+                args.pop()
+        else:
+            import ctypes, ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+            mib = (ctypes.c_int * 3)(1, 49, int(pid))
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+                raise OSError('sysctl')
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                raise OSError('sysctl')
+            raw = buf.raw[:size.value]
+            argc = int.from_bytes(raw[:4], sys.byteorder)
+            rest = raw[4:]
+            rest = rest[rest.index(b'\0'):].lstrip(b'\0')
+            args = rest.split(b'\0')[:argc]
+            if len(args) != argc:
+                raise OSError('argv')
+        value = None
+        for a in args[1:]:
+            if a.startswith(b'--user-data-dir='):
+                value = a[len(b'--user-data-dir='):].decode('utf-8', 'surrogateescape')
+        if value is None:
+            sys.exit(0)
+        mine = os.path.realpath(root)
+        theirs = os.path.realpath(value)
+        sys.exit(0 if mine == theirs else 1)
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(0)
+
 else:
     sys.exit(64)
 PY
@@ -479,43 +521,16 @@ bp_main_pids()
     pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null || true
 }
 
-# True when the command line COMMAND belongs to the instance on this data directory: it names no
-# --user-data-dir (the browser's default root, which is bp_root), or the one it names is bp_root.
-# The switch counts only at an argument boundary, so URL text such as ?--user-data-dir=/x does not;
-# its value runs to the next " --" (the root holds a space, so it cannot stop at the first one),
-# and is compared whole: <root>-proxy is another directory, <root>/ and <root> followed by
-# positional arguments (a URL) are this one. `ps` joins the arguments with spaces, so an argument
-# that itself holds " --" inside a data directory path cannot be told apart; that is not a path a
-# browser is started with.
-bp_cmd_is_this_root()
-{
-    local value tail
-    if [[ ! "$1" =~ (^|[[:space:]])--user-data-dir=(.*)$ ]]; then
-        return 0
-    fi
-    value="${BASH_REMATCH[2]}"
-    value="${value%% --*}"
-    tail="${value#"$bp_root"}"
-    if [[ "$tail" == "$value" ]]; then
-        # Not the same text: still this directory when it resolves to the same place (a symlink).
-        local a b
-        a="$(cd -P -- "$value" 2>/dev/null && pwd -P)" || return 1
-        b="$(cd -P -- "$bp_root" 2>/dev/null && pwd -P)" || return 1
-        [[ -n "$a" && "$a" == "$b" ]]
-        return
-    fi
-    [[ -z "$tail" || "$tail" == / || "$tail" == " "* || "$tail" == "/ "* ]]
-}
-
 # Pids of the browser's main process for THIS data directory, one per line. A browser started with
 # its own --user-data-dir (a proxy profile, say) is another instance that must neither hold this
-# tool up nor be terminated by it.
+# tool up nor be terminated by it. The arguments come from the kernel with their real boundaries
+# and the directory is compared by its resolved path; a process whose arguments cannot be read
+# counts as this instance (fail closed: it is waited for and signalled rather than edited under).
 bp_pids()
 {
-    local pid cmd
+    local pid
     for pid in $(bp_main_pids); do
-        cmd="$(ps -ww -o command= -p "$pid" 2>/dev/null || true)"
-        if bp_cmd_is_this_root "$cmd"; then
+        if bp_py owns "$pid"; then
             printf '%s\n' "$pid"
         fi
     done

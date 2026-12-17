@@ -98,7 +98,7 @@ printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
 exit 0
 EOF
 # pgrep prints a pid while the "browser" runs; ps says what that process was started with (the
-# main Chrome by default, or whatever a test puts in ps-cmd); the signal program logs and quits it.
+# main Chrome by default, or whatever a test puts in argv-PID); the signal program logs and quits it.
 cat > "${stubs}/pgrep" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${work}/pgrep.log"
@@ -109,15 +109,6 @@ if [[ -e "${work}/running" ]]; then
 fi
 exit 1
 EOF
-# ps -o command= -p PID: the command line of PID, from ps-cmd-PID, else ps-cmd, else the main Chrome.
-cat > "${stubs}/ps" <<EOF
-#!/usr/bin/env bash
-pid=""
-while [[ \$# -gt 0 ]]; do [[ "\$1" == -p ]] && pid="\$2"; shift; done
-if [[ -e "${work}/ps-cmd-\${pid}" ]]; then cat "${work}/ps-cmd-\${pid}"
-elif [[ -e "${work}/ps-cmd" ]]; then cat "${work}/ps-cmd"
-else echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; fi
-EOF
 cat > "${stubs}/killer" <<EOF
 #!/usr/bin/env bash
 printf 'kill|%s\n' "\$*" >> "${work}/open.log"
@@ -125,7 +116,10 @@ printf 'kill|%s\n' "\$*" >> "${work}/open.log"
 exit 0
 EOF
 export BROWSER_PROFILE_KILL="${stubs}/killer"
-chmod +x "${stubs}/ps" "${stubs}/killer"
+chmod +x "${stubs}/killer"
+export BROWSER_PROFILE_ARGV_DIR="${work}"
+# argv PID ARG...: the real argument vector of a stub process (NUL-separated, as the kernel has it).
+argv() { local pid="$1"; shift; printf '%s\0' "$@" > "${work}/argv-${pid}"; }
 chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pgrep"
 
 run()
@@ -1013,18 +1007,18 @@ assert_eq 'an email after the @ is offered without it (readline keeps the @)' "$
 # --- review round 11 ----------------------------------------------------------------------
 # Only the browser started on THIS data directory is looked at and signalled: one launched with its
 # own --user-data-dir (a proxy profile) is another instance.
-printf '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/elsewhere/proxy-profile' > "${work}/ps-cmd"
+argv 4242 '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --user-data-dir=/elsewhere/proxy-profile
 touch "${work}/running"
 : > "${work}/open.log"
 run rename o.connor@corp.test 'Not-Waiting' --yes
 assert_exit_0 'a browser on another data directory does not hold the rename up' "$rc"
 assert_not_contains 'and it is never signalled' "$(cat "${work}/open.log")" 'kill|'
-printf '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=%s' "$chrome_root" > "${work}/ps-cmd"
+argv 4242 '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' "--user-data-dir=${chrome_root}"
 touch "${work}/running" "${work}/stubborn"
 : > "${work}/open.log"
 run rename o.connor@corp.test 'Same-Dir' --yes
 assert_contains 'one on this data directory is signalled by pid' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
-rm -f "${work}/ps-cmd" "${work}/running" "${work}/stubborn"
+rm -f "${work}/argv-4242" "${work}/running" "${work}/stubborn"
 
 # Delete: only folders that exist count, BEFORE the browser is closed.
 pre_home="${work}/pre-home"
@@ -1137,23 +1131,32 @@ assert_eq 'the script ends with the call and the exit in one line' "$(cat "${wor
 
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
-bpfn="$(awk '/^bp_cmd_is_this_root\(\)$/,/^}$/' "$tool")"
-chk() { # command line -> yes / no
-    # shellcheck disable=SC2034  # bp_root is read by the function evaluated below
-    ( bp_root="/R/Chrome Dir"; eval "$bpfn"; if bp_cmd_is_this_root "$1"; then echo yes; else echo no; fi )
+owns() { # root, then argv after the program -> yes / no (pid 5151)
+    local rt="$1"; shift
+    argv 5151 /A/Chrome "$@"
+    if "$bp_python3" -I -c "$py_src" owns "$rt" 5151; then echo yes; else echo no; fi
 }
-assert_eq 'no --user-data-dir: the default root, this instance' "$(chk '/A/Chrome')" yes
-assert_eq 'the exact root' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir')" yes
-assert_eq 'the root with a trailing slash' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir/')" yes
-assert_eq 'the root followed by another switch' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir --no-first-run')" yes
-assert_eq 'the root followed by a URL' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir https://example.test')" yes
-assert_eq 'a sibling that merely starts with the root is another instance' "$(chk '/A/Chrome --user-data-dir=/R/Chrome Dir-proxy')" no
-assert_eq 'another directory is another instance' "$(chk '/A/Chrome --user-data-dir=/elsewhere/proxy --proxy-server=x')" no
-assert_eq 'URL text that holds the flag is not the flag' "$(chk '/A/Chrome https://example.test/?--user-data-dir=/elsewhere')" yes
-assert_eq 'the space form is not a Chromium switch value: the default root' "$(chk '/A/Chrome --user-data-dir /elsewhere/proxy')" yes
+bp_python3="$(command -v python3)"
+py_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+R="${work}/R Chrome Dir"; mkdir -p "$R" "${work}/elsewhere"
+ln -sfn "$R" "${work}/link-to-root"
+assert_eq 'no --user-data-dir: the default root, this instance' "$(owns "$R")" yes
+assert_eq 'the exact root' "$(owns "$R" "--user-data-dir=$R")" yes
+assert_eq 'the root with a trailing slash' "$(owns "$R" "--user-data-dir=$R/")" yes
+assert_eq 'the root spelled with /. is the same directory' "$(owns "$R" "--user-data-dir=$R/.")" yes
+assert_eq 'a symlink to the root is the same directory' "$(owns "$R" "--user-data-dir=${work}/link-to-root")" yes
+assert_eq 'the root followed by another switch' "$(owns "$R" "--user-data-dir=$R" --no-first-run)" yes
+assert_eq 'the root followed by a URL' "$(owns "$R" "--user-data-dir=$R" https://example.test)" yes
+assert_eq 'a sibling that merely starts with the root is another instance' "$(owns "$R" "--user-data-dir=$R-proxy")" no
+assert_eq 'root + space + Proxy is another instance (argument boundary kept)' "$(owns "$R" "--user-data-dir=$R Proxy")" no
+assert_eq 'another directory is another instance' "$(owns "$R" "--user-data-dir=${work}/elsewhere" --proxy-server=x)" no
+assert_eq 'URL text that holds the flag is not the flag' "$(owns "$R" 'https://example.test/?--user-data-dir=/elsewhere')" yes
+assert_eq 'the space form is not a Chromium switch value: the default root' "$(owns "$R" --user-data-dir "${work}/elsewhere")" yes
+rm -f "${work}/argv-5151"
+assert_eq 'arguments that cannot be read fail closed: this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 && echo yes || echo no)" yes
 
 # With another instance running, the graceful quit by app name is left out (it would reach both).
-printf '/A/Google Chrome --user-data-dir=/elsewhere/proxy' > "${work}/ps-cmd-4343"
+argv 4343 '/A/Google Chrome' --user-data-dir=/elsewhere/proxy
 echo 4343 > "${work}/other-pid"
 touch "${work}/running" "${work}/stubborn"
 : > "${work}/open.log"
@@ -1161,15 +1164,15 @@ run rename o.connor@corp.test 'Two-Instances' --yes
 assert_not_contains 'AppleScript is not used while another instance of the app runs' "$(cat "${work}/open.log")" 'osascript'
 assert_contains 'only this data directory pid is signalled' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
 assert_not_contains 'and the other instance is not' "$(cat "${work}/open.log")" 'kill|-TERM 4343'
-rm -f "${work}/ps-cmd-4343" "${work}/other-pid" "${work}/running" "${work}/stubborn"
+rm -f "${work}/argv-4343" "${work}/other-pid" "${work}/running" "${work}/stubborn"
 
 # A browser whose command line only CONTAINS the flag text (a URL) still counts as running.
-printf '/A/Google Chrome https://example.test/?--user-data-dir=/elsewhere' > "${work}/ps-cmd"
+argv 4242 '/A/Google Chrome' 'https://example.test/?--user-data-dir=/elsewhere'
 touch "${work}/running"
 : > "${work}/open.log"
 run rename o.connor@corp.test 'Url-Flag' --yes
 assert_contains 'a URL holding the flag text does not hide a running browser' "$(cat "${work}/open.log")" 'osascript'
-rm -f "${work}/ps-cmd" "${work}/running"
+rm -f "${work}/argv-4242" "${work}/running"
 
 # An interrupted delete is recovered by the next run, before anything else (also `open`).
 add_profile 'Profile 21' 'Crash' 'crash@corp.test'
