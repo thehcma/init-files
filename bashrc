@@ -3453,8 +3453,11 @@ function claude-brk-tech()
     )
 }
 
-# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d; a name followed by its own dotted form on one Host line is listed once, also when known_hosts has the dotted form) and
-# cleartext names from ~/.ssh/known_hosts[2]. Hashed known_hosts lines are skipped.
+# Tagged SSH destinations, one "<tag> <name>" line each, repeats possible: names from the Host lines of
+# ~/.ssh/config (+ config.d) and cleartext names from ~/.ssh/known_hosts[2] (hashed lines are skipped).
+# Tags: K = a candidate; D = a long spelling folded into its short name on the same Host line ("Host web
+# web.example.org"); N = a name on a Host line with a negation, which is never folded. _init_ssh_hosts
+# turns this into the unique list.
 function _init_ssh_tagged()
 {
     local f
