@@ -693,6 +693,7 @@ eval "$(awk '/^function _init_ssh_hosts\(\)/,/^}$/' "${root}/bashrc")"
 init_files_dir="$root"
 export PATH="${stubs}:${PATH}"
 cfg_home="${home}"
+# shellcheck disable=SC2030,SC2031  # HOME is set in a subshell on purpose: the real one is kept
 complete_ssh() # words as typed; the last one is under the cursor
 {
     COMP_LINE="$*"; COMP_POINT=${#COMP_LINE}; COMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
@@ -731,7 +732,9 @@ assert_eq 'an open double quote still matches the host' "$(complete_ssh ssh_mast
 assert_eq 'an open single quote too' "$(complete_ssh ssh_master start "'b")" 'beta'
 # File names with a space stay one candidate each (one per output line, not split on blanks).
 mkdir -p "${work}/fc"; touch "${work}/fc/id key" "${work}/fc/id other"
-sp_out="$(cd "$work" && COMP_LINE='ssh_master -i fc/id ' ; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMP_WORDS=(ssh_master -i fc/id); COMP_CWORD=2; COMPREPLY=(); HOME="$cfg_home" _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}")"
+# complete_ssh joins candidates with blanks, so a spaced name is checked through a delimiter-safe path:
+# shellcheck disable=SC2031  # HOME is set in the subshell on purpose
+sp_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
 assert_eq 'two files with a space give two candidates, not four' "$(printf '%s\n' "$sp_out" | tr '|' '\n' | sed '/^$/d' | sort | tr '\n' '|')" 'fc/id key|fc/id other|'
 # user@host: with @ not a break character (bash's default word breaks include it, so test both).
 saved_wb="${COMP_WORDBREAKS:-}"
@@ -751,12 +754,21 @@ ord="$(complete_ssh ssh_master connect '')"
 assert_contains 'a recorded master is offered' "$ord" 'zulu'
 assert_eq 'and it comes before a config host that sorts earlier' "$(printf '%s\n' "$ord" | tr ' ' '\n' | awk '$1=="zulu"{z=NR} $1=="alpha"{a=NR} END{print (z>0 && a>0 && z<a) ? "yes" : "no"}')" yes
 run_tool stop zulu
-# nosort is requested where the shell supports it, and registration falls back where it does not.
-if grep -q 'complete -o nosort -F _init_files_ssh_master_complete ssh_master' "${root}/bashrc" && grep -q '|| *$' "${root}/bashrc"; then
-    pass_case 'registration asks for nosort and falls back to a plain complete'
-else
-    fail_case 'registration asks for nosort and falls back to a plain complete'
-fi
+# Registration: nosort where the shell accepts it, a plain complete where it does not. Run the
+# registration lines themselves under a shell that accepts the option (this one) and under one that
+# rejects it (a stub complete that fails on -o nosort), and require a completer either way.
+# Exactly the two registration lines (the nosort one and the plain fallback right after it).
+reg="$(grep -A1 'complete -o nosort -F _init_files_ssh_master_complete ssh_master' "${root}/bashrc")"
+assert_contains 'the plain fallback follows the nosort registration' "$reg" 'complete -F _init_files_ssh_master_complete ssh_master'
+reg_ok="$(bash -c 'function _init_files_ssh_master_complete() { :; }; '"$reg"'; complete -p ssh_master' 2>&1)"
+assert_contains 'registration with nosort available leaves ssh_master completing' "$reg_ok" '_init_files_ssh_master_complete ssh_master'
+assert_contains 'and uses nosort there' "$reg_ok" 'nosort'
+reg_old="$(bash -c 'function _init_files_ssh_master_complete() { :; }
+complete() { local a; for a in "$@"; do [[ "$a" == nosort ]] && return 2; done; builtin complete "$@"; }
+'"$reg"'
+builtin complete -p ssh_master' 2>&1)"
+assert_contains 'registration where nosort is rejected still completes ssh_master' "$reg_old" '_init_files_ssh_master_complete ssh_master'
+assert_not_contains 'and without nosort' "$reg_old" 'nosort'
 assert_eq 'options still complete before the host' "$(complete_ssh ssh_master run --b)" '--batch'
 run_tool stop beta
 

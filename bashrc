@@ -11790,7 +11790,7 @@ ${masters}
 ${names}
 EOT
     # Where supported keep the masters-first order readline would otherwise sort away (Bash 3.2
-    # and 4.x have no nosort: there the order is readline's).
+    # has no nosort: there the order is readline's).
     compopt -o nosort 2>/dev/null || true
     return 0
 }
@@ -14523,8 +14523,8 @@ if [[ $- == *i* ]]; then
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent
     fi
-    # nosort (Bash 5.1+) keeps the masters-first order; older Bash rejects the option and gets the
-    # plain registration (its candidates are sorted).
+    # nosort keeps the masters-first order. Newer Bash has it (checked here on 5.3; the changelog
+    # puts it at 4.4); Bash 3.2 rejects the option and gets the plain registration (sorted).
     complete -o nosort -F _init_files_ssh_master_complete ssh_master 2>/dev/null ||
         complete -F _init_files_ssh_master_complete ssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
