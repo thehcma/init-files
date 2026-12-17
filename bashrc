@@ -11701,28 +11701,40 @@ function _init_files_ssh_master_complete()
 {
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
     local line="${COMP_LINE:0:COMP_POINT}" i c q="" cur="" prev="" started=0 quote="" keep="" lastbreak=0
-    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 n=0 w ch out
+    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 n=0 w out qstart=0 nx
     local -a words=()
     # The words typed so far: blanks outside quotes separate them; \x is x; quotes group.
     for ((i = 0; i < ${#line}; i++)); do
         c="${line:i:1}"
         if [[ -n "$q" ]]; then
-            if [[ "$c" == "$q" ]]; then q=""; else cur+="$c"; fi
+            if [[ "$c" == "$q" ]]; then
+                q=""
+            elif [[ "$q" == '"' && "$c" == "$bslash" ]]; then
+                # Inside double quotes a backslash escapes only \ " $ and `; otherwise it stays.
+                nx="${line:i+1:1}"
+                case "$nx" in
+                    '"' | "$bslash" | '$' | '`') cur+="$nx"; i=$((i + 1)) ;;
+                    *) cur+="$c" ;;
+                esac
+            else
+                cur+="$c"
+            fi
         elif [[ "$c" == "$bslash" ]]; then
             i=$((i + 1)); cur+="${line:i:1}"; started=1
         elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
             if (( started == 1 )); then words+=("$cur"); cur=""; started=0; lastbreak=0; fi
         elif [[ "$c" == '"' || "$c" == "'" ]]; then
-            q="$c"; quote="$c"; started=1
+            q="$c"; quote="$c"; started=1; qstart=${#cur}
         else
             cur+="$c"; started=1
             # Where readline will start replacing: after the last unescaped, unquoted break char.
             if [[ "$wb" == *"$c"* ]]; then lastbreak=${#cur}; fi
         fi
     done
-    # Inside an open quote readline replaces the whole word; otherwise only what follows the last
-    # break character, so candidates are cut after that prefix.
-    if [[ -n "$q" ]]; then quote="$q"; keep=""; else quote=""; keep="${cur:0:lastbreak}"; fi
+    # Inside an open quote readline replaces only what follows the opening quote (all of the word
+    # when the quote starts it); otherwise what follows the last break character. Candidates are
+    # cut after the part that stays.
+    if [[ -n "$q" ]]; then quote="$q"; keep="${cur:0:qstart}"; else quote=""; keep="${cur:0:lastbreak}"; fi
     [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
     for ((i = 1; i < ${#words[@]}; i++)); do
         w="${words[i]}"

@@ -716,6 +716,11 @@ assert_eq 'for connect, hosts with a master come first' "$(complete_ssh ssh_mast
 assert_eq 'a command after the host is not completed as a host' "$(complete_ssh ssh_master run beta '')" ''
 assert_eq 'after run HOST a dash is the remote command, not our option' "$(complete_ssh ssh_master run beta -)" ''
 assert_eq 'and a -i after it is not ours either' "$(complete_ssh ssh_master run beta cmd -i '')" ''
+# A backslash-escaped double quote inside double quotes does not close the quote.
+assert_eq 'an escaped quote inside double quotes stays in the word' "$(complete_ssh ssh_master -i '"a\" b"' start '')" 'alpha beta'
+# A quote opened inside a word: readline replaces only what follows it, so the typed user@ stays
+# out of the candidate instead of being doubled.
+assert_eq 'a quote opened after user@ keeps the user out of the candidate' "$(complete_ssh ssh_master start 'bob@"al')" 'alpha'
 # A glob in an option value before the host: expanded to two words it would turn the second file
 # into the action (so the host list would not be offered).
 mkdir -p "${work}/g"; touch "${work}/g/a.sock" "${work}/g/b.sock"
@@ -760,10 +765,16 @@ run_tool stop zulu
 # Exactly the two registration lines (the nosort one and the plain fallback right after it).
 reg="$(grep -A1 'complete -o nosort -F _init_files_ssh_master_complete ssh_master' "${root}/bashrc")"
 assert_contains 'the plain fallback follows the nosort registration' "$reg" 'complete -F _init_files_ssh_master_complete ssh_master'
-reg_ok="$(bash -c 'function _init_files_ssh_master_complete() { :; }; '"$reg"'; complete -p ssh_master' 2>&1)"
-assert_contains 'registration with nosort available leaves ssh_master completing' "$reg_ok" '_init_files_ssh_master_complete ssh_master'
-assert_contains 'and uses nosort there' "$reg_ok" 'nosort'
-reg_old="$(bash -c 'function _init_files_ssh_master_complete() { :; }
+# "$BASH" is the shell running this test, not whatever `bash` the PATH holds.
+reg_ok="$("$BASH" -c 'function _init_files_ssh_master_complete() { :; }; '"$reg"'; complete -p ssh_master' 2>&1)"
+assert_contains 'registration leaves ssh_master completing' "$reg_ok" '_init_files_ssh_master_complete ssh_master'
+if "$BASH" -c 'complete -o nosort -F true zz_probe' > /dev/null 2>&1; then
+    assert_contains 'and uses nosort where this shell accepts it' "$reg_ok" 'nosort'
+else
+    assert_not_contains 'and falls back to the plain form where this shell rejects nosort' "$reg_ok" 'nosort'
+fi
+# shellcheck disable=SC2016  # the single quotes are the script handed to the child shell
+reg_old="$("$BASH" -c 'function _init_files_ssh_master_complete() { :; }
 complete() { local a; for a in "$@"; do [[ "$a" == nosort ]] && return 2; done; builtin complete "$@"; }
 '"$reg"'
 builtin complete -p ssh_master' 2>&1)"
