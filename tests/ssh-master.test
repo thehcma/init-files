@@ -711,8 +711,10 @@ assert_eq 'for connect, hosts with a master come first' "$(complete_ssh ssh_mast
 assert_eq 'a command after the host is not completed as a host' "$(complete_ssh ssh_master run beta '')" ''
 assert_eq 'after run HOST a dash is the remote command, not our option' "$(complete_ssh ssh_master run beta -)" ''
 assert_eq 'and a -i after it is not ours either' "$(complete_ssh ssh_master run beta cmd -i '')" ''
-touch "${work}/glob-a.log" "${work}/glob-b.log"
-assert_eq 'a glob typed in a remote command is not expanded here' "$(cd "$work" && complete_ssh ssh_master run beta ls '*.log' '')" ''
+# A glob in an option value before the host: expanded to two words it would turn the second file
+# into the action (so the host list would not be offered).
+mkdir -p "${work}/g"; touch "${work}/g/a.sock" "${work}/g/b.sock"
+assert_eq 'a glob in an option value is not expanded (the host is still completed)' "$(cd "$work" && complete_ssh ssh_master -S 'g/*.sock' start '')" 'alpha beta'
 assert_eq 'options still complete before the host' "$(complete_ssh ssh_master run --b)" '--batch'
 run_tool stop beta
 
