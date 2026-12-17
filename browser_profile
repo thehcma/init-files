@@ -790,8 +790,10 @@ bp_lock()
 # A delete moves the folder to the Trash and then edits the list. A run that dies between the two
 # (a kill, a power cut) leaves the list naming a profile whose data is in the Trash, and a browser
 # started then would recreate an empty one. The move is therefore written down first
-# (<dir> TAB <trash path>); every later run, `open` included, finishes or undoes it under the lock
-# before doing anything else.
+# (<dir> TAB <trash path>); every later run that takes the lock (`new`, `rename`, `delete`, and
+# `open`) finishes or undoes it before doing anything else. The read-only actions (`list`, the
+# completion modes) do not take the lock and so do not recover: until the next such run they show
+# the profile list as it stands.
 bp_pending=""
 bp_recover_pending()
 {

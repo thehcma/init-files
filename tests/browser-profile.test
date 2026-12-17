@@ -74,6 +74,22 @@ for a in "\$@"; do
         http*) url="\$a" ;;
     esac
 done
+if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin-late" && ! -e "${work}/signin-late-started" ]]; then
+    # The account is recorded one second AFTER the launch returns (a slow browser), by a detached job.
+    touch "${work}/signin-late-started"
+    email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
+    ( sleep 1; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
+import json, os, sys
+root, d, email = sys.argv[1:4]
+p = os.path.join(root, 'Local State')
+s = json.load(open(p))
+s['profile']['info_cache'][d] = {'name': 'Henrique', 'user_name': email, 'is_using_default_name': True}
+json.dump(s, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': 'Henrique'}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PY2
+    ) > /dev/null 2>&1 &
+fi
 if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin" ]]; then
     email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
     [[ -f "${work}/signin-as" ]] && email="\$(cat "${work}/signin-as")"
@@ -552,6 +568,9 @@ assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc
 assert_contains 'and says so' "$out" 'reclaiming'
 rmdir "${lockdir}.reclaim"
 rm -rf "$lockdir"
+# A run that takes the lock and finishes leaves none behind (nothing here removes it by hand).
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_0 'a run with no other holder succeeds' "$rc"
 if [[ -e "$lockdir" ]]; then
     fail_case 'the lock is released when the run ends'
 else
@@ -975,6 +994,30 @@ assert_exit_nonzero 'a fresh lock directory with no pid yet is not reclaimed' "$
 assert_contains 'it is reported as being taken' "$out" 'taking'
 rm -rf "$lockdir"
 
+# The lock directory is replaced between the first look and the reclaim guard: the stat stub gives
+# its inode a different number the second time, as a swap would, and the reclaim must back off.
+mkdir -p "${work}/inostub"
+real_stat="$(command -v stat)"
+cat > "${work}/inostub/stat" <<STUB
+#!/usr/bin/env bash
+case "\$*" in
+    *%i*)
+        c=\$(cat "${work}/ino-count" 2>/dev/null || echo 0); c=\$((c + 1)); echo "\$c" > "${work}/ino-count"
+        echo \$((1000 + c)); exit 0 ;;
+esac
+exec "${real_stat}" "\$@"
+STUB
+chmod +x "${work}/inostub/stat"
+rm -rf "$lockdir" "${lockdir}.reclaim" "${work}/ino-count"
+mkdir -p "$lockdir"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/inostub:${stubs}:${PATH}" "$tool" rename o.connor@corp.test 'Twin 60' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a lock directory swapped after the first look is not reclaimed' "$rc"
+assert_contains 'and the run says another one took it' "$out" 'just now'
+if [[ -d "$lockdir" ]]; then pass_case 'and the lock directory is left in place'; else fail_case 'and the lock directory is left in place'; fi
+rm -rf "$lockdir" "${lockdir}.reclaim" "${work}/ino-count" "${work}/inostub"
+
 # A folder that cannot be put back keeps the browser closed (review round 10).
 add_profile 'Profile 18' 'Stuck' 'stuck@corp.test'
 cat > "${work}/pystub/python3" <<STUB
@@ -1067,9 +1110,14 @@ dedup_out="$(python3 -I -c "$py_src" complete "$dedup_root")"
 assert_contains 'the first folder is offered by its full path' "$dedup_out" "${dedup_root}/Work"
 assert_contains 'and so is the other one' "$dedup_out" "${dedup_root}/work"
 
-# The sign-in is read once more when the wait ends.
+# The sign-in is read once more when the wait ends: an account recorded after the first read but
+# before the deadline check still counts (a --wait of 1 second, the account lands at ~1 second).
 touch "${work}/simulate-signin-late"
-rm -f "${work}/simulate-signin-late"
+rm -f "${work}/signin-late-started"
+run new late-user@corp.test --name "late user" --wait 1 --yes
+assert_exit_0 'a sign-in that lands as the wait ends is still seen' "$rc"
+assert_contains 'and the profile is named' "$out" 'Signed in as late-user@corp.test'
+rm -f "${work}/simulate-signin-late" "${work}/signin-late-started"
 
 # When @ is not a word break, readline replaces the whole word, so the typed prefix is kept.
 saved_wb="$COMP_WORDBREAKS"
