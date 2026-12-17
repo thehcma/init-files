@@ -320,7 +320,9 @@ elif mode == 'complete':
             if name and not re.fullmatch(r'Profile \d+', name):
                 cands.append(name)
             cands.append(d)
-        good = [c for c in cands if offer(c, d)]
+        # A word starting with "-" would be read as an option by chrome / edge / rename / delete:
+        # that profile is offered by its folder path instead.
+        good = [c for c in cands if not c.startswith('-') and offer(c, d)]
         if not good:
             good = [os.path.join(root, d)]
         for c in good:
@@ -372,6 +374,7 @@ elif mode == 'account':
 
 elif mode == 'rename':
     d, name = sys.argv[3], sys.argv[4]
+    expect = sys.argv[5] if len(sys.argv) > 5 else ''
     ls_path = os.path.join(root, 'Local State')
     pref_path = os.path.join(root, d, 'Preferences')
     # Everything is read and validated before anything is written: an unreadable Preferences must
@@ -380,6 +383,10 @@ elif mode == 'rename':
     entry = ls.get('profile', {}).get('info_cache', {}).get(d)
     if entry is None:
         sys.exit(1)
+    # The account the caller saw signed in must still be: the browser can save a signed-out state
+    # when it quits, and the name was meant for that account.
+    if expect and (entry.get('user_name') or '').lower() != expect.lower():
+        sys.exit(8)
     prefs = read_json(pref_path) if os.path.exists(pref_path) else None
     if os.path.exists(pref_path) and not isinstance(prefs, dict):
         sys.exit(1)  # present but not an object (null, a list, ...): refused before anything is written
@@ -691,6 +698,10 @@ bp_quit_browser()
     # Used in arithmetic below: anything but digits falls back to the default; 10# keeps 08 / 010
     # decimal (bash would read them as octal); capped so a typo cannot hang for hours.
     [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=10
+    # Compared as text first: 64-bit bash wraps a huge number to 0 or a negative one.
+    wait_s="${wait_s#"${wait_s%%[!0]*}"}"
+    wait_s="${wait_s:-0}"
+    if ((${#wait_s} > 3)); then wait_s=300; fi
     wait_s=$((10#$wait_s))
     ((wait_s <= 300)) || wait_s=300
     # Bounded: a confirmation dialog in the browser would otherwise hold this call (the Apple event
@@ -1059,12 +1070,17 @@ bp_with_browser_closed()
     return "$rc"
 }
 
+bp_expect_account=""
 bp_do_rename()
 {
     local rc=0
-    bp_py rename "$1" "$2" || rc=$?
+    bp_py rename "$1" "$2" "$bp_expect_account" || rc=$?
     case "$rc" in
         0) ;;
+        8)
+            init_files_warn "${1} is no longer signed in as ${bp_expect_account} (it changed while ${bp_app} was closing); nothing was renamed"
+            return 1
+            ;;
         7)
             # The undo itself failed: the profile list may hold the new name while Preferences does not.
             init_files_warn "the change could not be undone; ${bp_root}/Local State may be inconsistent (the state before is in 'Local State.init-files.bak')"
@@ -1161,7 +1177,12 @@ bp_cmd_new()
                 ;;
             --wait)
                 [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || init_files_die "new: --wait needs a number of seconds"
-                wait_s=$((10#$2))
+                # Leading zeros dropped and the length checked before any arithmetic: a number
+                # past 64 bits would wrap to something small instead of being refused.
+                wait_s="${2#"${2%%[!0]*}"}"
+                wait_s="${wait_s:-0}"
+                if ((${#wait_s} > 5)); then init_files_die "new: --wait is at most 86400 seconds"; fi
+                wait_s=$((10#$wait_s))
                 ((wait_s <= 86400)) || init_files_die "new: --wait is at most 86400 seconds"
                 shift
                 ;;
@@ -1233,7 +1254,10 @@ bp_cmd_new()
     fi
     bp_ok "Signed in as ${signed}"
     bp_step "Naming the profile \"${name}\""
+    # The rename re-reads the account after the browser is closed and refuses if it changed.
+    bp_expect_account="$account"
     bp_rename_or_guide "$dir" "$name"
+    bp_expect_account=""
 }
 
 # Removes PROFILE from the browser's list and moves its folder to the Trash (recoverable; the

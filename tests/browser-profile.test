@@ -1342,6 +1342,40 @@ assert_exit_nonzero 'an emptied profile cache stops recovery' "$rc"
 if [[ -f "$pend27" ]]; then pass_case 'and keeps the note'; else fail_case 'and keeps the note'; fi
 cp "${work}/LS.keep27" "${chrome_root}/Local State"; rm -f "$pend27"; rm -rf "${home}/.Trash/x27"
 
+# --- review round 16 ------------------------------------------------------------------------
+# --wait / the quit wait are checked as text before arithmetic: a number past 64 bits is refused
+# (or capped), never wrapped to something small.
+run new huge@corp.test --no-signin --wait 18446744073709551616
+assert_exit_nonzero 'new --wait past 64 bits is refused' "$rc"
+assert_contains 'with the limit named' "$out" '86400'
+run new zeros@corp.test --no-signin --wait 0000000000000000000008
+assert_exit_0 'leading zeros are still decimal (008 is eight)' "$rc"
+rm -rf "${chrome_root}/zeros@corp.test"
+
+# A profile whose name starts with a dash is offered by its folder path, never as an option.
+add_profile 'Profile 30' '--edge' ''
+dash_out="$(complete_for chrome open '')"
+assert_not_contains 'no completion starts with a dash' "$(printf '%s\n' "$dash_out" | grep '^-' || true)" '-'
+assert_contains 'the dash-named profile is offered by its folder name, escaped' "$dash_out" 'Profile\ 30'
+
+# The rename editor refuses (exit 8) when the account the caller saw signed in is gone by the time
+# the browser has closed (a browser saves a signed-out state on quit), and changes nothing.
+ed_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+add_profile 'Profile 31' 'Signedout' ''
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 31' 'Renamed' 'signedout@corp.test' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'renaming for an account that is no longer signed in exits 8' "$ed_rc" 8
+assert_not_contains 'and changes nothing' "$(cat "${chrome_root}/Local State")" '"name":"Renamed"'
+add_profile 'Profile 31' 'Signedout' 'signedout@corp.test'
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 31' 'Renamed' 'SignedOut@Corp.Test' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'the same account (any letter case) is renamed' "$ed_rc" 0
+assert_contains 'and Local State has the name' "$(cat "${chrome_root}/Local State")" '"name":"Renamed"'
+add_profile 'Profile 32' 'Free' 'free@corp.test'
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 32' 'Free 2' '' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'with no expected account the rename still works' "$ed_rc" 0
+
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
 owns() { # root, then argv after the program -> yes / no (pid 5151)
