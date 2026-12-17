@@ -14261,6 +14261,8 @@ if [[ $- == *i* ]]; then
     fi
     # Every ~6h: warn when gh / coderabbit logins have lapsed (warn-only).
     if declare -F init_files_cli_auth_check > /dev/null 2>&1; then
+        # The function reads an optional --force in $1; this periodic call deliberately passes none.
+        # shellcheck disable=SC2119
         init_files_cli_auth_check || true
     fi
 fi
