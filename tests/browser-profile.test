@@ -1287,6 +1287,7 @@ bpmv="$(awk '/^bp_move_new\(\)$/,/^}$/' "$tool")"
 mkdir -p "${work}/fb/src/inner" "${work}/fb/dst"
 fb_run() { # src dst -> exit status of bp_move_new with movenew unsupported
     # shellcheck disable=SC2329  # bp_py is called by the evaluated bp_move_new
+    # shellcheck disable=SC2317
     ( bp_py() { return 3; }; eval "$bpmv"; bp_move_new "$1" "$2" )
 }
 fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/dst" || fb_rc=$?
