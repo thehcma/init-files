@@ -3479,7 +3479,7 @@ function _init_ssh_hosts()
                         if ($i ~ /[*?]/ || substr($i, 1, 1) == "!") continue
                         names[++n] = $i
                     }
-                    # "Host hcf hcf.example.org": the long spelling of a short name on the same line is
+                    # "Host web web.example.org": the long spelling of a short name on the same line is
                     # the same machine, so offer one candidate. Unrelated aliases on a line all stay.
                     for (i = 1; i <= n; i++) {
                         dup = 0

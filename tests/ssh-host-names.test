@@ -30,8 +30,8 @@ hosts_for()
 }
 
 printf '\n=== short name and its FQDN on one Host line: one candidate ===\n'
-assert_eq 'fqdn folded into the short name' "$(hosts_for a $'Host hcf hcf.house.hcma\n    User hcma\n')" 'hcf '
-assert_eq 'every dotted spelling folds into the short name' "$(hosts_for b $'Host meerkat meerkat.house.hcma meerkat.hcma.info\n')" 'meerkat '
+assert_eq 'fqdn folded into the short name' "$(hosts_for a $'Host web web.example.org\n    User alice\n')" 'web '
+assert_eq 'every dotted spelling folds into the short name' "$(hosts_for b $'Host box box.example.org box.example.net\n')" 'box '
 
 printf '\n=== unrelated aliases, patterns and negations ===\n'
 assert_eq 'unrelated aliases stay' "$(hosts_for c $'Host web db\n')" 'db web '
@@ -44,8 +44,8 @@ printf '\n=== known_hosts does not bring a folded FQDN back ===\n'
 HOME="${tmp}/home.h"
 export HOME
 mkdir -p "${HOME}/.ssh/config.d"
-printf 'Host hcf hcf.house.hcma\n' > "${HOME}/.ssh/config.d/x.conf"
-printf 'hcf.house.hcma ssh-ed25519 AAAA\n[hcf.house.hcma]:2222 ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
-assert_eq 'the FQDN stays folded; an unrelated known host stays' "$(_init_ssh_hosts | tr '\n' ' ')" 'hcf other.example.org '
+printf 'Host web web.example.org\n' > "${HOME}/.ssh/config.d/x.conf"
+printf 'web.example.org ssh-ed25519 AAAA\n[web.example.org]:2222 ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
+assert_eq 'the FQDN stays folded; an unrelated known host stays' "$(_init_ssh_hosts | tr '\n' ' ')" 'other.example.org web '
 
 test_summary
