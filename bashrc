@@ -11692,6 +11692,70 @@ function ssh_master()
     "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master" "$@"
 }
 
+# Completion for ssh_master: the actions first, then (after one that takes a HOST) the destinations,
+# those with a master first for stop / status / run / connect / socket, then the ssh config and
+# known_hosts names. Options after a dash. Bash 3.2-safe; reads COMP_LINE because readline splits
+# USER@HOST at the @.
+function _init_files_ssh_master_complete()
+{
+    local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
+    local line="${COMP_LINE:0:COMP_POINT}" cur prev="" word action="" skip=0 prefix="" names="" masters="" n=0
+    local -a words
+    cur="${line##*[[:space:]]}"
+    # shellcheck disable=SC2206  # intentional word split of the typed line
+    words=(${line% *})
+    for word in "${words[@]:1}"; do
+        if (( skip == 1 )); then skip=0; prev="$word"; continue; fi
+        case "$word" in
+            -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip=1 ;;
+            -*) ;;
+            *) if [[ -z "$action" ]]; then action="$word"; n=1; else n=$((n + 1)); fi ;;
+        esac
+        prev="$word"
+    done
+    COMPREPLY=()
+    if (( skip == 1 )) && [[ "$prev" == -S || "$prev" == --socket || "$prev" == -i || "$prev" == --identity ]]; then
+        # The word under the cursor is an option's value: files.
+        # shellcheck disable=SC2207
+        COMPREPLY=($(compgen -f -- "$cur"))
+        return 0
+    fi
+    if [[ "$cur" == -* ]]; then
+        # shellcheck disable=SC2207
+        COMPREPLY=($(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur"))
+        return 0
+    fi
+    if [[ -z "$action" ]]; then
+        # shellcheck disable=SC2207
+        COMPREPLY=($(compgen -W "start stop status list run connect socket" -- "$cur"))
+        return 0
+    fi
+    case "$action" in
+        start | stop | status | run | connect | socket) ;;
+        *) return 0 ;;
+    esac
+    # Only the first word after the action is a HOST (run's command after it is the remote's).
+    if (( n != 1 )); then return 0; fi
+    if [[ "$cur" == *@* ]]; then prefix="${cur%%@*}@"; fi
+    if [[ "$action" != start ]]; then
+        masters="$("$script" _hosts 2>/dev/null || true)"
+    fi
+    if type _init_ssh_hosts > /dev/null 2>&1; then names="$(_init_ssh_hosts 2>/dev/null || true)"; fi
+    local host seen=$'\n'
+    while IFS= read -r host; do
+        [[ -n "$host" ]] || continue
+        # A destination written USER@HOST is completed after the @ (readline's word starts there).
+        host="${host#"$prefix"}"
+        [[ "$seen" != *$'\n'"${host}"$'\n'* ]] || continue
+        seen+="${host}"$'\n'
+        [[ "$host" == "${cur#"$prefix"}"* ]] && COMPREPLY+=("$host")
+    done <<EOT
+${masters}
+${names}
+EOT
+    return 0
+}
+
 # Run a command / open a shell on the Termux phone over the tunnel phone_tunnel opened; fails
 # closed when the tunnel is down (see ssh_phone_via_tunnel).
 function ssh_phone_via_tunnel()
@@ -14420,6 +14484,7 @@ if [[ $- == *i* ]]; then
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent
     fi
+    complete -o default -F _init_files_ssh_master_complete ssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi

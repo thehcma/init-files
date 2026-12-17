@@ -665,6 +665,52 @@ assert_exit_nonzero 'a held start lock refuses a second start' "$last_status"
 assert_contains 'the refusal names the lock' "$out" "${sock_a}.lock"
 rmdir "${sock_a}.lock"
 
+# --- connect: an interactive shell on the live master -----------------------------------------
+run_tool stop alpha
+run_tool connect alpha; out="$run_out"
+assert_exit_3() { assert_eq "$1" "$2" 3; }
+assert_exit_3 'connect on a down master exits 3' "$last_status"
+assert_contains 'and says how to start it' "$out" 'ssh_master'
+run_tool start alpha
+: > "${work}/ssh.log"
+run_tool connect alpha; out="$run_out"
+assert_exit_0 'connect on a live master succeeds' "$last_status"
+assert_contains 'it rides the master socket' "$(cat "${work}/ssh.log")" "-S ${sock_a}"
+run_tool connect alpha uname; out="$run_out"
+assert_exit_nonzero 'connect takes no command (use run)' "$last_status"
+run_tool stop alpha
+
+# --- tab completion ----------------------------------------------------------------------------
+# Not the interactive file: only the completer function is taken from bashrc.
+eval "$(awk '/^function _init_files_ssh_master_complete\(\)/,/^}$/' "${root}/bashrc")"
+eval "$(awk '/^function _init_ssh_hosts\(\)/,/^}$/' "${root}/bashrc")"
+# shellcheck disable=SC2034  # read by the completer evaluated above
+init_files_dir="$root"
+export PATH="${stubs}:${PATH}"
+cfg_home="${home}"
+complete_ssh() # words as typed; the last one is under the cursor
+{
+    COMP_LINE="$*"; COMP_POINT=${#COMP_LINE}; COMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+    COMPREPLY=()
+    HOME="$cfg_home" _init_files_ssh_master_complete
+    printf '%s\n' "${COMPREPLY[@]:-}" | tr '\n' ' ' | sed 's/ $//'
+}
+cat > "${home}/.ssh/config" <<'CFG'
+Host alpha beta
+    HostName 10.0.0.1
+Host *.wild
+    User x
+CFG
+assert_eq 'the actions after the command name' "$(complete_ssh ssh_master '')" 'start stop status list run connect socket'
+assert_eq 'a prefix narrows the actions' "$(complete_ssh ssh_master st)" 'start stop status'
+assert_eq 'after an action, the ssh config hosts (no wildcards)' "$(complete_ssh ssh_master start '')" 'alpha beta'
+assert_eq 'a prefix narrows the hosts' "$(complete_ssh ssh_master start b)" 'beta'
+assert_eq 'options after a dash' "$(complete_ssh ssh_master --b)" '--batch'
+run_tool start beta
+assert_eq 'for connect, hosts with a master come first' "$(complete_ssh ssh_master connect '')" 'beta alpha'
+assert_eq 'a command after the host is not completed as a host' "$(complete_ssh ssh_master run beta '')" ''
+run_tool stop beta
+
 # --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
 for f in phone_tunnel ssh_phone_via_tunnel lib/phone_tunnel ssh_master; do
     if grep -qE 'lib/ssh_master|ssh_master_(up|attach|start_locked)|/ssh_master"' "${root}/${f}"; then

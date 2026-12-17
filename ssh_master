@@ -34,6 +34,8 @@ this a ControlMaster; the socket it listens on is the ControlPath.)
   run HOST [--] [COMMAND...]
                 run COMMAND (an interactive shell with none) over the master; exits 3 and says
                 so when it is down — never opens a direct connection instead
+  connect HOST  open an interactive shell on the existing master (same as `run HOST` with no
+                command; exits 3 when it is down, never a direct connection)
   socket HOST   print the socket path, for tools that take one:
                   scp -o ControlPath=$(ssh_master socket HOST) -o ControlMaster=no ...
 
@@ -163,11 +165,23 @@ ssh_master_main()
     if (( ${#command[@]} > 0 )) && [[ "$action" != run ]]; then
         init_files_die "unexpected argument: ${command[0]} (see --help)"
     fi
+    # Internal, for tab completion: the destinations that have a master, one per line, no probing.
+    if [[ "$action" == _hosts ]]; then
+        while IFS= read -r sock; do
+            [[ -n "$sock" ]] || continue
+            rec="$(ssh_master_target_get "$sock")"
+            if ssh_master_record_ok "$rec"; then
+                ssh_master_split_record "$rec"
+                printf '%s\n' "$ssh_master_rec_target"
+            fi
+        done < <(ssh_master_known_sockets)
+        return 0
+    fi
 
     [[ -n "$action" ]] || { ssh_master_usage >&2; return 2; }
     case "$action" in
-        start | stop | status | list | run | socket) ;;
-        *) init_files_die "unknown action: ${action} (start, stop, status, list, run, socket; see --help)" ;;
+        start | stop | status | list | run | connect | socket | _hosts) ;;
+        *) init_files_die "unknown action: ${action} (start, stop, status, list, run, connect, socket; see --help)" ;;
     esac
 
     if [[ -n "$host" ]]; then
@@ -303,7 +317,7 @@ ssh_master_main()
             esac
             return 0
             ;;
-        run)
+        run | connect)
             # The hint for a down master carries the socket and port this run used, so it starts the
             # master this command looks for.
             printf -v start_hint 'ssh_master -S %q%s start %s' "$socket" "${port:+ -p ${port}}" "$host"
