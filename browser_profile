@@ -440,13 +440,18 @@ elif mode == 'delete':
 
 elif mode == 'owns':
     # Is process PID (argv[3]) the instance on this data directory? True argument boundaries come
-    # from the kernel (KERN_PROCARGS2), not from `ps` text. Exit 0: this instance (or the argv
-    # cannot be read, which must fail closed); 1: another data directory.
+    # from the kernel (KERN_PROCARGS2), not from `ps` text. Exit 0: this instance; 1: another data
+    # directory; 2: cannot tell (arguments unreadable, a relative value, a directory that exists but
+    # cannot be compared). The caller stops on 2: guessing either way could edit under a running
+    # browser or signal an unrelated one.
     pid = sys.argv[3]
     try:
         hook = os.environ.get('BROWSER_PROFILE_ARGV_DIR')
         if hook:
-            args = open(os.path.join(hook, 'argv-' + pid), 'rb').read().split(b'\0')
+            f = os.path.join(hook, 'argv-' + pid)
+            if not os.path.exists(f):
+                f = os.path.join(hook, 'argv-default')
+            args = open(f, 'rb').read().split(b'\0')
             if args and args[-1] == b'':
                 args.pop()
         else:
@@ -473,9 +478,9 @@ elif mode == 'owns':
         if value is None:
             sys.exit(0)
         # A relative value is relative to the browser's own working directory, which is not
-        # known here: count it as this instance rather than guess.
+        # known here: cannot tell.
         if not os.path.isabs(value):
-            sys.exit(0)
+            sys.exit(2)
         mine = os.path.realpath(root)
         theirs = os.path.realpath(value)
         if mine == theirs:
@@ -484,13 +489,30 @@ elif mode == 'owns':
             # Same directory under another spelling (a case-insensitive volume, a hard-linked path).
             sys.exit(0 if os.path.samefile(mine, theirs) else 1)
         except OSError:
-            # An existing data directory we cannot compare: fail closed. One that does not exist
+            # An existing data directory we cannot compare: cannot tell. One that does not exist
             # is not a running instance's directory.
-            sys.exit(0 if os.path.exists(theirs) else 1)
+            sys.exit(2 if os.path.exists(theirs) else 1)
     except SystemExit:
         raise
     except Exception:
-        sys.exit(0)
+        sys.exit(2)
+
+elif mode == 'movenew':
+    # Rename directory SRC to DST (argv[3], argv[4]) atomically, refusing when DST exists: mv -n
+    # would move SRC *into* an existing directory instead. Exit 0 moved; 1 refused or failed (SRC
+    # untouched); 3 not supported here (another volume, an old filesystem): the caller falls back.
+    import ctypes, ctypes.util, errno
+    src, dst = sys.argv[3], sys.argv[4]
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+        if libc.renamex_np(src.encode('utf-8', 'surrogateescape'), dst.encode('utf-8', 'surrogateescape'), 0x4) == 0:
+            sys.exit(0)
+        err = ctypes.get_errno()
+    except SystemExit:
+        raise
+    except Exception:
+        err = errno.ENOTSUP
+    sys.exit(3 if err in (errno.ENOTSUP, errno.EXDEV, errno.ENOSYS, errno.EINVAL) else 1)
 
 else:
     sys.exit(64)
@@ -546,6 +568,46 @@ bp_pids()
             printf '%s\n' "$pid"
         fi
     done
+}
+
+# Stops (init_files_die) unless every browser main process of this bundle can be attributed to a
+# data directory, and process discovery itself worked: a pgrep that fails (exit 2+) says nothing about
+# whether a browser runs, and a process whose data directory cannot be told is neither safe to edit
+# under nor safe to signal. Called in the main shell, never inside $( ).
+bp_require_known_processes()
+{
+    local out rc=0 pid verdict
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    if ((rc > 1)); then
+        init_files_die "could not look for a running ${bp_app} (pgrep failed, exit ${rc}); nothing was changed"
+    fi
+    for pid in $out; do
+        verdict=0
+        bp_py owns "$pid" >/dev/null 2>&1 || verdict=$?
+        if ((verdict > 1)); then
+            init_files_die "cannot tell which data directory ${bp_app} process ${pid} uses; nothing was changed and nothing was signalled. Quit that instance yourself, then run again"
+        fi
+    done
+}
+
+# The same check without exiting: 1 when discovery failed or a process cannot be attributed.
+bp_require_known_processes_soft()
+{
+    ( bp_require_known_processes ) >/dev/null 2>&1
+}
+
+# Moves directory $1 to the new path $2, never into an existing directory there. 0 moved; else not.
+bp_move_new()
+{
+    local rc=0
+    bp_py movenew "$1" "$2" || rc=$?
+    if ((rc == 3)); then
+        # No atomic refuse-if-exists rename here: check, then mv -n (a window remains).
+        [[ ! -e "$2" ]] || return 1
+        mv -n "$1" "$2" && [[ ! -e "$1" ]]
+        return
+    fi
+    return "$rc"
 }
 
 # True when a main process of this bundle belongs to another data directory.
@@ -832,7 +894,7 @@ bp_recover_pending()
     if [[ -e "${bp_root}/${dir}" ]]; then
         init_files_die "an earlier delete of ${dir} was interrupted; ${bp_root}/${dir} exists again while the original is in the Trash (${dest}). Decide which to keep (move the Trash copy over it, or delete the note ${bp_pending}), then run again"
     fi
-    if mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
+    if bp_move_new "$dest" "${bp_root}/${dir}"; then
         rm -f "$bp_pending"
         init_files_warn "an earlier delete of ${dir} was interrupted; its folder was put back from the Trash"
         return 0
@@ -924,6 +986,7 @@ bp_with_browser_closed()
 {
     local dir="$1" was_running=0
     shift
+    bp_require_known_processes
     if bp_running; then
         was_running=1
         # The browser rewrites its profile list when it exits, so an edit under a running one is lost:
@@ -946,6 +1009,9 @@ bp_with_browser_closed()
     # the edit or recreating a deleted profile. So it is looked at once more right before the edit,
     # and a browser that is back means nothing is changed. (A start after this check is the one
     # case a tool cannot rule out; the lock only covers launches through browser_profile.)
+    if ! bp_require_known_processes_soft; then
+        init_files_die "could not tell whether ${bp_app} is running again; ${bp_app} was closed by this run and not reopened, and nothing was changed"
+    fi
     if bp_running; then
         init_files_warn "${bp_app} was started again (outside browser_profile) before the change was made; nothing was changed"
         return 5
@@ -1095,6 +1161,9 @@ bp_cmd_new()
         init_files_die "${bp_app} already has ${account} signed in on ${existing}; open it with: browser_profile --${bp_browser} ${account}"
 
     dir="$(bp_py nextdir "$account")"
+    # Reserved while the lock is held: the browser creates the folder only after it has started,
+    # and a second run in that gap would pick the same still-absent name.
+    mkdir "${bp_root}/${dir}" 2>/dev/null || init_files_die "could not reserve ${bp_root}/${dir} (it appeared meanwhile); run again"
     bp_step "Creating ${bp_app} profile"
     bp_field account "$account"
     bp_field folder "${bp_root}/${dir}"
@@ -1160,7 +1229,13 @@ bp_do_delete()
             init_files_warn "could not record the delete of ${dir} (${bp_pending}); nothing was changed"
             return 1
         fi
-        if ! { mkdir -p "$trash" && mv -n "${bp_root}/${dir}" "$dest" && [[ ! -e "${bp_root}/${dir}" ]]; }; then
+        if ! { mkdir -p "$trash" && bp_move_new "${bp_root}/${dir}" "$dest"; }; then
+            if [[ -e "$dest" ]]; then
+                # The Trash entry exists: the data may have moved, so the note stays and the
+                # browser stays closed until the folder is back (the next run finishes it).
+                init_files_warn "the move of ${bp_root}/${dir} to the Trash is unclear: ${dest} exists"
+                return 7
+            fi
             [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
             init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
             return 1
@@ -1173,7 +1248,7 @@ bp_do_delete()
     if true; then
         init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
         if [[ -n "$dest" ]]; then
-            if [[ ! -e "${bp_root}/${dir}" ]] && mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
+            if bp_move_new "$dest" "${bp_root}/${dir}"; then
                 [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
                 init_files_warn "its folder was put back; nothing was changed"
             else

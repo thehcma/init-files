@@ -134,6 +134,8 @@ EOF
 export BROWSER_PROFILE_KILL="${stubs}/killer"
 chmod +x "${stubs}/killer"
 export BROWSER_PROFILE_ARGV_DIR="${work}"
+# Any stub process without its own argv file is the browser on its default data directory.
+printf '%s\0' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' > "${work}/argv-default"
 # argv PID ARG...: the real argument vector of a stub process (NUL-separated, as the kernel has it).
 argv() { local pid="$1"; shift; printf '%s\0' "$@" > "${work}/argv-${pid}"; }
 chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pgrep"
@@ -613,6 +615,29 @@ assert_eq 'and nothing is left in the Trash' "$(find "${home}/.Trash" -maxdepth 
 run delete doomed@corp.test --yes
 assert_exit_0 'a later delete works' "$rc"
 
+
+# The list edit fails AND the browser has recreated the source folder after the move: the data is
+# in the Trash, the replacement is empty, so the note stays and the browser is left closed.
+add_profile 'Profile 24' 'Recreated' 'recreated@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then
+    mkdir -p "${chrome_root}/Profile 24"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+pend24="${home}/.local/state/init-files/browser-profile.chrome.pending"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete recreated@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a source recreated after the move fails the delete' "$rc"
+assert_contains 'and says the folder is still in the Trash' "$out" 'still in the Trash'
+if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept'; else fail_case 'and the recovery note is kept'; fi
+assert_eq 'and the Trash copy is there' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 24 *' 2> /dev/null | wc -l | tr -d ' ')" 1
+rm -f "$pend24"; rm -rf "${chrome_root}/Profile 24" "${home}/.Trash/Google Chrome Profile 24 "*
+rm -f "${work}/pystub/python3"
 
 # An earlier test replaced the osascript stub with one that always fails; put the logging one back.
 cat > "${stubs}/osascript" <<EOF
@@ -1177,12 +1202,53 @@ fi
 tail -n 1 "$tool" > "${work}/last-line"
 assert_eq 'the script ends with the call and the exit in one line' "$(cat "${work}/last-line")" '{ bp_main "$@"; exit; }'
 
+# --- review round 14: unknown ownership and discovery errors stop the change --------------------
+rm -f "${work}/argv-default"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Unknown-Owner' --yes
+assert_exit_nonzero 'a browser process whose data directory cannot be told stops the change' "$rc"
+assert_contains 'and says so' "$out" 'cannot tell which data directory'
+assert_not_contains 'nothing is signalled' "$(cat "${work}/open.log")" 'kill|'
+assert_not_contains 'and AppleScript is not used' "$(cat "${work}/open.log")" 'osascript'
+printf '%s\0' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' > "${work}/argv-default"
+rm -f "${work}/running"
+
+# pgrep failing (exit 2) is not "no browser running".
+cp "${stubs}/pgrep" "${work}/pgrep.keep"
+printf '#!/usr/bin/env bash\nexit 2\n' > "${stubs}/pgrep"
+run rename o.connor@corp.test 'Pgrep-Broken' --yes
+assert_exit_nonzero 'a failing pgrep stops the change' "$rc"
+assert_contains 'and says discovery failed' "$out" 'pgrep failed'
+cp "${work}/pgrep.keep" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"
+
+# The folder of a new profile is reserved while the lock is held.
+run new reserve@corp.test --no-signin
+assert_exit_0 'new --no-signin creates the profile' "$rc"
+assert_contains 'the reserved folder exists right after the run' "$(ls "$chrome_root")" 'reserve@corp.test'
+run new reserve@corp.test --no-signin
+assert_not_contains 'a second run for the same account does not choose the same folder' "$(last_open)" '--profile-directory=reserve@corp.test|'
+
+# The rollback / recovery move never nests into a directory that appeared: the atomic rename
+# refuses it and the source is left untouched.
+mv_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+mkdir -p "${work}/mv/src/inner" "${work}/mv/dst"
+mv_rc=0
+python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/dst" >/dev/null 2>&1 || mv_rc=$?
+if [[ "$mv_rc" -ne 0 && ! -e "${work}/mv/dst/src" && -d "${work}/mv/src/inner" ]]; then pass_case 'movenew refuses an existing destination instead of nesting into it'; else fail_case "movenew refuses an existing destination instead of nesting into it (exit ${mv_rc})"; fi
+mv_rc=0
+python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/free" >/dev/null 2>&1 || mv_rc=$?
+if [[ -d "${work}/mv/free/inner" && ! -e "${work}/mv/src" ]]; then pass_case 'and moves to a free destination'; else fail_case "and moves to a free destination (exit ${mv_rc})"; fi
+rm -rf "${work}/mv"
+
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
 owns() { # root, then argv after the program -> yes / no (pid 5151)
     local rt="$1"; shift
     argv 5151 /A/Chrome "$@"
-    if "$bp_python3" -I -c "$py_src" owns "$rt" 5151; then echo yes; else echo no; fi
+    local v=0
+    "$bp_python3" -I -c "$py_src" owns "$rt" 5151 || v=$?
+    case "$v" in 0) echo yes ;; 1) echo no ;; *) echo unknown ;; esac
 }
 bp_python3="$(command -v python3)"
 py_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
@@ -1200,13 +1266,15 @@ assert_eq 'root + space + Proxy is another instance (argument boundary kept)' "$
 assert_eq 'another directory is another instance' "$(owns "$R" "--user-data-dir=${work}/elsewhere" --proxy-server=x)" no
 assert_eq 'URL text that holds the flag is not the flag' "$(owns "$R" 'https://example.test/?--user-data-dir=/elsewhere')" yes
 assert_eq 'the space form is not a Chromium switch value: the default root' "$(owns "$R" --user-data-dir "${work}/elsewhere")" yes
-assert_eq 'a relative directory is not guessed at: this instance' "$(owns "$R" '--user-data-dir=elsewhere')" yes
+assert_eq 'a relative directory is not guessed at: unknown' "$(owns "$R" '--user-data-dir=elsewhere')" unknown
 swapped="$(printf '%s' "$R" | tr 'a-zA-Z' 'A-Za-z')"
 if [[ -d "$swapped" ]]; then
     assert_eq 'the same directory spelled with other letter case is this instance' "$(owns "$R" "--user-data-dir=$swapped")" yes
 fi
 rm -f "${work}/argv-5151"
-assert_eq 'arguments that cannot be read fail closed: this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 && echo yes || echo no)" yes
+mv "${work}/argv-default" "${work}/argv-default.keep"
+assert_eq 'arguments that cannot be read are unknown, not this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 >/dev/null 2>&1; case $? in 0) echo yes;; 1) echo no;; *) echo unknown;; esac)" unknown
+mv "${work}/argv-default.keep" "${work}/argv-default"
 
 # With another instance running, the graceful quit by app name is left out (it would reach both).
 argv 4343 '/A/Google Chrome' --user-data-dir=/elsewhere/proxy
