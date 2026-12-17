@@ -496,7 +496,14 @@ bp_cmd_is_this_root()
     value="${BASH_REMATCH[2]}"
     value="${value%% --*}"
     tail="${value#"$bp_root"}"
-    [[ "$tail" != "$value" ]] || return 1
+    if [[ "$tail" == "$value" ]]; then
+        # Not the same text: still this directory when it resolves to the same place (a symlink).
+        local a b
+        a="$(cd -P -- "$value" 2>/dev/null && pwd -P)" || return 1
+        b="$(cd -P -- "$bp_root" 2>/dev/null && pwd -P)" || return 1
+        [[ -n "$a" && "$a" == "$b" ]]
+        return
+    fi
     [[ -z "$tail" || "$tail" == / || "$tail" == " "* || "$tail" == "/ "* ]]
 }
 
@@ -768,15 +775,27 @@ bp_recover_pending()
         rm -f "$bp_pending"
         return 0
     fi
-    # The list no longer names it: the edit was done, the Trash copy is meant to be there.
-    if [[ -f "${bp_root}/Local State" ]] && ! bp_py list 2>/dev/null | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+    # The list no longer names it: the edit was done, the Trash copy is meant to be there. An
+    # unreadable list proves nothing, so then the note stays and the run stops.
+    if [[ -f "${bp_root}/Local State" ]]; then
+        local listing
+        if ! listing="$(bp_py list 2>/dev/null)"; then
+            init_files_die "an earlier delete of ${dir} was interrupted and the ${bp_app} profile list cannot be read (${bp_root}/Local State); its folder is in the Trash (${dest}). Fix or restore Local State, then run again"
+        fi
+        if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+            rm -f "$bp_pending"
+            return 0
+        fi
+    fi
+    # Not moved yet (the run died right after writing this note): nothing to do.
+    if [[ ! -e "$dest" ]]; then
         rm -f "$bp_pending"
         return 0
     fi
-    # Not moved yet (the run died right after writing this note): nothing to do.
-    if [[ -d "${bp_root}/${dir}" || ! -e "$dest" ]]; then
-        rm -f "$bp_pending"
-        return 0
+    # Both exist: a browser start recreated the folder while the original is in the Trash. Which
+    # one is wanted is the operator's call, so the note stays.
+    if [[ -e "${bp_root}/${dir}" ]]; then
+        init_files_die "an earlier delete of ${dir} was interrupted; ${bp_root}/${dir} exists again while the original is in the Trash (${dest}). Decide which to keep (move the Trash copy over it, or delete the note ${bp_pending}), then run again"
     fi
     if mv -n "$dest" "${bp_root}/${dir}" && [[ -d "${bp_root}/${dir}" && ! -e "$dest" ]]; then
         rm -f "$bp_pending"
@@ -1101,7 +1120,11 @@ bp_do_delete()
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
         # Written before the move, removed when the list edit is done or the move is undone.
-        [[ -z "$bp_pending" ]] || printf '%s\t%s\n' "$dir" "$dest" > "$bp_pending"
+        if [[ -n "$bp_pending" ]] && ! printf '%s\t%s\n' "$dir" "$dest" > "$bp_pending"; then
+            rm -f "$bp_pending"
+            init_files_warn "could not record the delete of ${dir} (${bp_pending}); nothing was changed"
+            return 1
+        fi
         if ! { mkdir -p "$trash" && mv -n "${bp_root}/${dir}" "$dest" && [[ ! -e "${bp_root}/${dir}" ]]; }; then
             [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
             init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"

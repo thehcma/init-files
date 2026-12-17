@@ -1117,7 +1117,7 @@ live_run()
     cat "${live}/browser_profile.new" > "${live}/browser_profile"
     wait "$pid" || true
 }
-head -n -1 "$tool" > "${live}/old-script"
+sed '$d' "$tool" > "${live}/old-script"
 printf 'bp_main "$@"\nexit\n' >> "${live}/old-script"
 old_failures=0
 for shift_by in 3 7 29; do
@@ -1202,7 +1202,9 @@ PYS
 mkdir -p "${chrome_root}/Stuck21"
 printf 'Stuck21\t%s\n' "${home}/.Trash/Google Chrome Stuck 1" > "$pend"
 run open crash@corp.test
-assert_exit_0 'a profile folder that exists again drops the note' "$rc"
+assert_exit_nonzero 'a profile folder that exists again keeps the note and stops' "$rc"
+if [[ -f "$pend" ]]; then echo '[PASS] the note is kept'; else echo '[FAIL] the note was dropped'; exit 1; fi
+
 rm -f "$pend"
 rm -rf "${chrome_root}/Stuck21"
 

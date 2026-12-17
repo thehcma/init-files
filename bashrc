@@ -1854,6 +1854,9 @@ function browser_profile()
 # Reads cur / quote / keep / line of its caller.
 function _init_files_browser_profile_reply()
 {
+    # Escaped one character at a time: pattern substitution treats quotes, backslashes and & in the
+    # replacement differently across Bash 3.2, 4.x compat levels and 5.2+, so it is not used here.
+    local sq="'" bs=$'\\' dq='"' dollar='$' bt='`' ch out i
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         line="${line:${#keep}}"
@@ -1861,15 +1864,24 @@ function _init_files_browser_profile_reply()
             # Inside double quotes the shell still expands \ " $ and `, so a profile named
             # Cost $(cmd) must not reach the line as a command substitution.
             '"')
-                line="${line//\\/\\\\}"
-                line="${line//\"/\\\"}"
-                line="${line//\$/\\\$}"
-                line="${line//\`/\\\`}"
-                COMPREPLY+=("$line")
+                out=""
+                for ((i = 0; i < ${#line}; i++)); do
+                    ch="${line:i:1}"
+                    case "$ch" in
+                        "$bs" | "$dq" | "$dollar" | "$bt") out="${out}${bs}${ch}" ;;
+                        *) out="${out}${ch}" ;;
+                    esac
+                done
+                COMPREPLY+=("$out")
                 ;;
             # Inside single quotes nothing is special except the quote itself: close, escape, reopen.
             "'")
-                COMPREPLY+=("${line//\'/\'\\\'\'}")
+                out=""
+                for ((i = 0; i < ${#line}; i++)); do
+                    ch="${line:i:1}"
+                    if [[ "$ch" == "$sq" ]]; then out="${out}${sq}${bs}${sq}${sq}"; else out="${out}${ch}"; fi
+                done
+                COMPREPLY+=("$out")
                 ;;
             *) COMPREPLY+=("$(printf '%q' "$line")") ;;
         esac
