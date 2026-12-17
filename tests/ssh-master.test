@@ -773,6 +773,19 @@ printf '@cert-authority ca.example ssh-ed25519 AAAA\n@revoked rv.example ssh-ed2
 assert_eq 'the cert-authority marker is not a destination' "$(HOME="$cfg_home" _init_ssh_hosts | grep -c '^@' || true)" '0'
 assert_eq 'the host after the marker is' "$(complete_ssh ssh_master start 'ca.')" 'ca.example'
 assert_eq 'a revoked entry names its host too' "$(complete_ssh ssh_master start 'rv.')" 'rv.example'
+# An Include path with a blank, quoted or escaped, is one path.
+mkdir -p "${home}/.ssh/inc dir"
+printf 'Host spaced_one\n' > "${home}/.ssh/inc dir/work.conf"
+printf 'Include "inc dir/work.conf"\nInclude inc\\ dir/none.conf\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+assert_eq 'a quoted Include path with a space is read whole' "$(complete_ssh ssh_master start 'spaced_')" 'spaced_one'
+# Many hosts: the completer makes one pass, not a quadratic one (5000 names, nothing matching).
+many="${home}/.ssh/many.conf"; : > "$many"
+for ((mi = 0; mi < 5000; mi++)); do printf 'Host bulk%s\n' "$mi"; done > "$many"
+printf 'Include many.conf\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+mi=$SECONDS; complete_ssh ssh_master start 'zzz' > /dev/null; mi=$((SECONDS - mi))
+if ((mi <= 3)); then pass_case "5000 hosts with no match complete in ${mi}s"; else fail_case "5000 hosts with no match complete in ${mi}s (more than 3)"; fi
+assert_eq 'and a prefix still narrows the many hosts' "$(complete_ssh ssh_master start 'bulk499' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')" 'bulk499 bulk4990 bulk4991 bulk4992 bulk4993 bulk4994 bulk4995 bulk4996 bulk4997 bulk4998 bulk4999'
+rm -f "$many"; sed -i.bak '/^Include many.conf$/d' "${home}/.ssh/config"; rm -f "${home}/.ssh/config.bak"
 # A file candidate is cut to what readline replaces: after an opening quote, and after an @.
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/id o'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
@@ -840,8 +853,13 @@ if command -v python3 > /dev/null 2>&1; then
         assert_eq "${pty_label}: a bare host completes" "$(pty_run 'ssh_master start al<TAB>')" 'ARGS:[start][alpha]'
         assert_eq "${pty_label}: a host in an Include d file completes" "$(pty_run 'ssh_master start work<TAB>')" 'ARGS:[start][workbox]'
         assert_eq "${pty_label}: the host after @cert-authority completes" "$(pty_run 'ssh_master start serv<TAB>')" 'ARGS:[start][server.example]'
-        assert_eq "${pty_label}: a file name with a space stays one argument" "$(pty_run 'ssh_master start -i keys/id\ a<TAB>')" 'ARGS:[start][-i][keys/id a]'
-        assert_eq "${pty_label}: a name inside an open quote is not doubled" "$(pty_run 'ssh_master start -i keys/"id_a<TAB>"')" 'ARGS:[start][-i][keys/id_a]'
+        assert_eq "${pty_label}: a file name with a space stays one argument" "$(pty_run 'ssh_master start -i keys/id\ al<TAB>')" 'ARGS:[start][-i][keys/id alpha]'
+        assert_eq "${pty_label}: a name inside an open quote is not doubled" "$(pty_run 'ssh_master start -i keys/"id_b<TAB>')" 'ARGS:[start][-i][keys/id_beta]'
+        assert_eq "${pty_label}: a quote opened inside an action does not double its prefix" "$(pty_run 'ssh_master st"ar<TAB>')" 'ARGS:[start]'
+        if (( BASH_VERSINFO[0] >= 4 )) && [[ "$pty_bash" != /bin/bash ]]; then
+            assert_eq "${pty_label}: a directory inside an open quote keeps its slash (and no space)" "$(pty_run 'ssh_master start -i keys/"id_d<TAB>')" 'ARGS:[start][-i][keys/id_dir/]'
+            assert_eq "${pty_label}: the same directory unquoted" "$(pty_run 'ssh_master start -i keys/id_d<TAB>x')" 'ARGS:[start][-i][keys/id_dir/x]'
+        fi
         assert_eq "${pty_label}: after && the current command completes" "$(pty_run 'true && ssh_master start al<TAB>')" 'ARGS:[start][alpha]'
     done
 else

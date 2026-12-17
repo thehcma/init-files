@@ -3458,26 +3458,40 @@ function claude-brk-tech()
 # $1 = file, $2 = depth, $3 = newline-separated files already printed (kept in _init_ssh_seen).
 function _init_ssh_config_tree()
 {
-    local file="$1" depth="${2:-0}" inc pat g
-    local -a parts=()
+    local file="$1" depth="${2:-0}" pat g oldifs
     [[ -r "$file" && -f "$file" ]] || return 0
     [[ "$_init_ssh_seen" != *$'\n'"${file}"$'\n'* ]] || return 0
     _init_ssh_seen+="${file}"$'\n'
     printf '%s\n' "$file"
     (( depth < 8 )) || return 0
-    while IFS= read -r inc; do
-        read -r -a parts <<<"$inc"
-        for pat in "${parts[@]}"; do
-            pat="${pat//\"/}"
-            case "$pat" in
-                \~/*) pat="${HOME}/${pat#\~/}" ;;
-                /*) ;;
-                *) pat="${HOME}/.ssh/${pat}" ;;
-            esac
-            # shellcheck disable=SC2086
-            for g in $pat; do _init_ssh_config_tree "$g" $((depth + 1)); done
-        done
-    done < <(awk 'tolower($1) == "include" { $1 = ""; print }' "$file" 2>/dev/null)
+    # One path per line: the awk splits an Include line into its words the way ssh does (blanks
+    # separate them; double or single quotes and a backslash keep a blank inside one).
+    while IFS= read -r pat; do
+        case "$pat" in
+            \~/*) pat="${HOME}/${pat#\~/}" ;;
+            /*) ;;
+            *) pat="${HOME}/.ssh/${pat}" ;;
+        esac
+        # Newline-only IFS: the pattern is globbed, but a path with a blank is not split.
+        oldifs="$IFS"; IFS=$'\n'
+        # shellcheck disable=SC2086
+        for g in $pat; do IFS="$oldifs"; _init_ssh_config_tree "$g" $((depth + 1)); IFS=$'\n'; done
+        IFS="$oldifs"
+    done < <(awk '
+        tolower($1) == "include" {
+            line = $0; sub(/^[ \t]*[^ \t]+[ \t]+/, "", line)
+            tok = ""; q = ""; have = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (q != "") { if (c == q) q = ""; else tok = tok c }
+                else if (c == "\\" && i < length(line)) { i++; tok = tok substr(line, i, 1); have = 1 }
+                else if (c == "\"" || c == "\047") { q = c; have = 1 }
+                else if (c == " " || c == "\t") { if (have) { print tok; tok = ""; have = 0 } }
+                else if (c == "#" && !have) break
+                else { tok = tok c; have = 1 }
+            }
+            if (have) print tok
+        }' "$file" 2>/dev/null)
 }
 
 # Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d, + whatever they Include) and
@@ -11794,14 +11808,19 @@ function _init_files_ssh_master_complete()
                 # Only what readline replaces is returned (not the part before an opening quote or
                 # a break char). Without compopt (Bash 3.2) the filenames option is unavailable, so
                 # an unquoted name is escaped here.
-                local f nofn=0
+                local f nofn=0 piece dirs=0
                 compopt -o filenames 2>/dev/null || nofn=1
                 while IFS= read -r f; do
                     [[ -n "$f" ]] || continue
-                    f="${f:${#keep}}"
-                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v f '%q' "$f"; fi
-                    COMPREPLY+=("$f")
+                    piece="${f:${#keep}}"
+                    # Readline looks for a directory by the text it replaces, which a cut name no
+                    # longer shows: the slash is added here and the space suppressed (needs compopt; a shell
+                    # without it, Bash 3.2, treats a directory like a file).
+                    if (( nofn == 0 )) && [[ -d "$f" && -n "$keep" ]]; then piece+="/"; dirs=1; fi
+                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v piece '%q' "$piece"; fi
+                    COMPREPLY+=("$piece")
                 done < <(compgen -f -- "$cur")
+                if (( dirs == 1 )); then compopt -o nospace 2>/dev/null || true; fi
                 return 0
                 ;;
             --like) action="${action:-start}"; n=1 ;;
@@ -11810,11 +11829,11 @@ function _init_files_ssh_master_complete()
     fi
     local h
     if [[ "$cur" == -* && -z "$quote" ]]; then
-        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("$h"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur")
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur")
         return 0
     fi
     if [[ -z "$action" ]]; then
-        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("$h"); done < <(compgen -W "start stop status list run connect socket" -- "$cur")
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "start stop status list run connect socket" -- "$cur")
         return 0
     fi
     case "$action" in
@@ -11823,32 +11842,30 @@ function _init_files_ssh_master_complete()
     esac
     # Only the first word after the action is a HOST (run's command after it is the remote's).
     if (( n != 1 )); then return 0; fi
-    local masters="" names="" seen=$'\n' host want cand
+    local masters="" names="" host want
     if [[ "$action" != start ]]; then
         masters="$("$script" _hosts 2>/dev/null || true)"
     fi
     if type _init_ssh_hosts > /dev/null 2>&1; then names="$(_init_ssh_hosts 2>/dev/null || true)"; fi
     want="$cur"
+    # One pass over both lists (masters first): a candidate is a name that starts with what was typed
+    # (user@ included), or a bare host after USER@PART with the typed user kept (never added to a
+    # destination that has a user), once per spelling. Passed through the environment because awk -v
+    # would process backslashes.
     while IFS= read -r host; do
-        [[ -n "$host" ]] || continue
-        # The candidate is compared whole against what was typed (user@ included) ...
-        cand=""
-        if [[ "$host" == "$want"* ]]; then
-            cand="$host"
-        elif [[ "$want" == *@* && "$host" != *@* && "$host" == "${want#*@}"* ]]; then
-            # ... and a bare host (never one that has a user already) also completes USER@PART,
-            # keeping the typed user@.
-            cand="${want%%@*}@${host}"
-        fi
-        [[ -n "$cand" ]] || continue
-        # One candidate once, whichever source (and spelling) produced it.
-        [[ "$seen" != *$'\n'"${cand}"$'\n'* ]] || continue
-        seen+="${cand}"$'\n'
-        COMPREPLY+=("${cand:${#keep}}")
-    done <<EOT
-${masters}
-${names}
-EOT
+        [[ -n "$host" ]] && COMPREPLY+=("${host:${#keep}}")
+    done < <(printf '%s\n%s\n' "$masters" "$names" | INIT_FILES_WANT="$want" awk '
+        BEGIN {
+            w = ENVIRON["INIT_FILES_WANT"]; at = index(w, "@")
+            if (at) { user = substr(w, 1, at - 1); tail = substr(w, at + 1) }
+        }
+        $0 == "" { next }
+        {
+            cand = ""
+            if (index($0, w) == 1) cand = $0
+            else if (at && index($0, "@") == 0 && index($0, tail) == 1) cand = user "@" $0
+            if (cand != "" && !(cand in seen)) { seen[cand] = 1; print cand }
+        }')
     # Where supported keep the masters-first order readline would otherwise sort away (Bash 3.2
     # has no nosort: there the order is readline's).
     compopt -o nosort 2>/dev/null || true
