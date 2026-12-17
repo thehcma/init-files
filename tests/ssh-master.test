@@ -697,8 +697,7 @@ complete_ssh() # words as typed; the last one is under the cursor
 {
     COMP_LINE="$*"; COMP_POINT=${#COMP_LINE}; COMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
     COMPREPLY=()
-    HOME="$cfg_home" _init_files_ssh_master_complete
-    printf '%s\n' "${COMPREPLY[@]:-}" | tr '\n' ' ' | sed 's/ $//'
+    ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; _init_files_ssh_master_complete; printf '%s\n' "${COMPREPLY[@]:-}" | tr '\n' ' ' | sed 's/ $//' )
 }
 cat > "${home}/.ssh/config" <<'CFG'
 Host alpha beta
@@ -723,6 +722,41 @@ assert_eq 'a glob in an option value is not expanded (the host is still complete
 assert_eq 'after -p nothing is offered (a port)' "$(complete_ssh ssh_master -p '')" ''
 assert_eq 'after -t nothing is offered (a duration)' "$(complete_ssh ssh_master start -t '')" ''
 assert_eq 'after --like the hosts are offered, not the actions' "$(complete_ssh ssh_master start x --like '')" 'alpha beta'
+# --- review: quoting, spaces, user@, ordering ---------------------------------------------------
+# A completed option value with a space (quoted) is one word, so the action after it is still found.
+assert_eq 'a quoted identity path with a space does not become the action' "$(complete_ssh ssh_master -i "'/tmp/key dir/id'" start '')" 'alpha beta'
+assert_eq 'an escaped space is one word too' "$(complete_ssh ssh_master -i '/tmp/key\ dir/id' start '')" 'alpha beta'
+# The word under the cursor may start with a quote.
+assert_eq 'an open double quote still matches the host' "$(complete_ssh ssh_master start '"a')" 'alpha'
+assert_eq 'an open single quote too' "$(complete_ssh ssh_master start "'b")" 'beta'
+# File names with a space stay one candidate each (one per output line, not split on blanks).
+mkdir -p "${work}/fc"; touch "${work}/fc/id key" "${work}/fc/id other"
+sp_out="$(cd "$work" && COMP_LINE='ssh_master -i fc/id ' ; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMP_WORDS=(ssh_master -i fc/id); COMP_CWORD=2; COMPREPLY=(); HOME="$cfg_home" _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}")"
+assert_eq 'two files with a space give two candidates, not four' "$(printf '%s\n' "$sp_out" | tr '|' '\n' | sed '/^$/d' | sort | tr '\n' '|')" 'fc/id key|fc/id other|'
+# user@host: with @ not a break character (bash's default word breaks include it, so test both).
+saved_wb="${COMP_WORDBREAKS:-}"
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+assert_eq 'without @ as a break the typed user@ is kept' "$(complete_ssh ssh_master start 'bob@al')" 'bob@alpha'
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:@'
+assert_eq 'with @ as a break only the host tail is offered' "$(complete_ssh ssh_master start 'bob@al')" 'alpha'
+COMP_WORDBREAKS="$saved_wb"
+# Order: a recorded master comes before an alphabetically earlier config host.
+printf 'Host zulu\n    HostName 10.0.0.9\n' >> "${home}/.ssh/config"
+run_tool start zulu
+assert_exit_0 'the master for the ordering test is up' "$last_status"
+assert_contains 'and it is recorded' "$(HOME="$cfg_home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'zulu'
+# beta may still be recorded from the earlier test: the masters (any order among them) precede the
+# config-only host alpha, and zulu, which sorts last alphabetically, is among them.
+ord="$(complete_ssh ssh_master connect '')"
+assert_contains 'a recorded master is offered' "$ord" 'zulu'
+assert_eq 'and it comes before a config host that sorts earlier' "$(printf '%s\n' "$ord" | tr ' ' '\n' | awk '$1=="zulu"{z=NR} $1=="alpha"{a=NR} END{print (z>0 && a>0 && z<a) ? "yes" : "no"}')" yes
+run_tool stop zulu
+# nosort is requested where the shell supports it, and registration falls back where it does not.
+if grep -q 'complete -o nosort -F _init_files_ssh_master_complete ssh_master' "${root}/bashrc" && grep -q '|| *$' "${root}/bashrc"; then
+    pass_case 'registration asks for nosort and falls back to a plain complete'
+else
+    fail_case 'registration asks for nosort and falls back to a plain complete'
+fi
 assert_eq 'options still complete before the host' "$(complete_ssh ssh_master run --b)" '--batch'
 run_tool stop beta
 

@@ -11693,59 +11693,71 @@ function ssh_master()
 }
 
 # Completion for ssh_master: the actions first, then (after one that takes a HOST) the destinations,
-# those with a recorded master (not probed) first for stop / status / run / connect / socket, then the ssh config and
-# known_hosts names. Options after a dash. Bash 3.2-safe; reads COMP_LINE because readline splits
-# USER@HOST at the @.
+# those with a recorded master (not probed) first for stop / status / run / connect / socket, then
+# the ssh config and known_hosts names. Options after a dash. Bash 3.2-safe. The typed line is split
+# here, quote- and escape-aware and without evaluating or globbing anything, because readline splits
+# USER@HOST at the @ and does not respect quotes.
 function _init_files_ssh_master_complete()
 {
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
-    local line="${COMP_LINE:0:COMP_POINT}" cur prev="" word action="" skip=0 prefix="" names="" masters="" n=0
-    local -a words
-    cur="${line##*[[:space:]]}"
-    # No pathname expansion: a * or ? typed in a remote command must stay text.
-    local noglob=0
-    [[ $- == *f* ]] && noglob=1
-    set -f
-    # shellcheck disable=SC2206  # intentional word split of the typed line
-    words=(${line% *})
-    (( noglob == 1 )) || set +f
-    for word in "${words[@]:1}"; do
-        if (( skip == 1 )); then skip=0; prev="$word"; continue; fi
-        case "$word" in
+    local line="${COMP_LINE:0:COMP_POINT}" i c q="" cur="" prev="" started=0 quote="" keep="" lastbreak=0
+    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 n=0 w ch out
+    local -a words=()
+    # The words typed so far: blanks outside quotes separate them; \x is x; quotes group.
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [[ -n "$q" ]]; then
+            if [[ "$c" == "$q" ]]; then q=""; else cur+="$c"; fi
+        elif [[ "$c" == "$bslash" ]]; then
+            i=$((i + 1)); cur+="${line:i:1}"; started=1
+        elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
+            if (( started == 1 )); then words+=("$cur"); cur=""; started=0; lastbreak=0; fi
+        elif [[ "$c" == '"' || "$c" == "'" ]]; then
+            q="$c"; quote="$c"; started=1
+        else
+            cur+="$c"; started=1
+            # Where readline will start replacing: after the last unescaped, unquoted break char.
+            if [[ "$wb" == *"$c"* ]]; then lastbreak=${#cur}; fi
+        fi
+    done
+    # Inside an open quote readline replaces the whole word; otherwise only what follows the last
+    # break character, so candidates are cut after that prefix.
+    if [[ -n "$q" ]]; then quote="$q"; keep=""; else quote=""; keep="${cur:0:lastbreak}"; fi
+    [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
+    for ((i = 1; i < ${#words[@]}; i++)); do
+        w="${words[i]}"
+        if (( skip == 1 )); then skip=0; continue; fi
+        case "$w" in
             -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip=1 ;;
             -*) ;;
-            *) if [[ -z "$action" ]]; then action="$word"; n=1; else n=$((n + 1)); fi ;;
+            *) if [[ -z "$action" ]]; then action="$w"; n=1; else n=$((n + 1)); fi ;;
         esac
-        prev="$word"
     done
     COMPREPLY=()
     # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
     if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
-    if (( skip == 1 )) && [[ "$prev" == -S || "$prev" == --socket || "$prev" == -i || "$prev" == --identity ]]; then
-        # The word under the cursor is an option's value: files (filename quoting where compopt
-        # exists; Bash 3.2 has none, and then names are offered as typed).
-        compopt -o filenames 2>/dev/null || true
-        # shellcheck disable=SC2207
-        COMPREPLY=($(compgen -f -- "$cur"))
-        return 0
-    fi
+    local want_hosts=0
     if (( skip == 1 )); then
-        # The word under the cursor is the value of -p / -t (a number / a duration: nothing to
-        # offer) or --like (a host, offered below).
         case "$prev" in
-            --like) ;;
+            -S | --socket | -i | --identity)
+                # The word under the cursor is a file name: one candidate per output line, so a
+                # name with a space stays one candidate.
+                compopt -o filenames 2>/dev/null || true
+                local f
+                while IFS= read -r f; do [[ -n "$f" ]] && COMPREPLY+=("$f"); done < <(compgen -f -- "$cur")
+                return 0
+                ;;
+            --like) want_hosts=1; action="${action:-start}"; n=1 ;;
             *) return 0 ;;
         esac
-        action="${action:-start}"; n=1
     fi
-    if [[ "$cur" == -* ]]; then
-        # shellcheck disable=SC2207
-        COMPREPLY=($(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur"))
+    local h
+    if [[ "$cur" == -* && -z "$quote" ]]; then
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("$h"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur")
         return 0
     fi
     if [[ -z "$action" ]]; then
-        # shellcheck disable=SC2207
-        COMPREPLY=($(compgen -W "start stop status list run connect socket" -- "$cur"))
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("$h"); done < <(compgen -W "start stop status list run connect socket" -- "$cur")
         return 0
     fi
     case "$action" in
@@ -11754,23 +11766,32 @@ function _init_files_ssh_master_complete()
     esac
     # Only the first word after the action is a HOST (run's command after it is the remote's).
     if (( n != 1 )); then return 0; fi
-    if [[ "$cur" == *@* ]]; then prefix="${cur%%@*}@"; fi
+    local masters="" names="" seen=$'\n' host want
     if [[ "$action" != start ]]; then
         masters="$("$script" _hosts 2>/dev/null || true)"
     fi
     if type _init_ssh_hosts > /dev/null 2>&1; then names="$(_init_ssh_hosts 2>/dev/null || true)"; fi
-    local host seen=$'\n'
+    want="$cur"
     while IFS= read -r host; do
         [[ -n "$host" ]] || continue
-        # A destination written USER@HOST is completed after the @ (readline's word starts there).
-        host="${host#"$prefix"}"
         [[ "$seen" != *$'\n'"${host}"$'\n'* ]] || continue
         seen+="${host}"$'\n'
-        [[ "$host" == "${cur#"$prefix"}"* ]] && COMPREPLY+=("$host")
+        # The candidate is compared whole against what was typed (user@ included) ...
+        if [[ "$host" == "$want"* ]]; then
+            COMPREPLY+=("${host:${#keep}}")
+        elif [[ "$want" == *@* && "$host" == "${want#*@}"* ]]; then
+            # ... and a bare host also completes USER@PART, keeping the typed user@ (readline
+            # replaces the whole word unless @ is one of its break characters).
+            out="${want%%@*}@${host}"
+            COMPREPLY+=("${out:${#keep}}")
+        fi
     done <<EOT
 ${masters}
 ${names}
 EOT
+    # Where supported keep the masters-first order readline would otherwise sort away (Bash 3.2
+    # and 4.x have no nosort: there the order is readline's).
+    compopt -o nosort 2>/dev/null || true
     return 0
 }
 
@@ -14502,7 +14523,10 @@ if [[ $- == *i* ]]; then
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent
     fi
-    complete -F _init_files_ssh_master_complete ssh_master
+    # nosort (Bash 5.1+) keeps the masters-first order; older Bash rejects the option and gets the
+    # plain registration (its candidates are sorted).
+    complete -o nosort -F _init_files_ssh_master_complete ssh_master 2>/dev/null ||
+        complete -F _init_files_ssh_master_complete ssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi
