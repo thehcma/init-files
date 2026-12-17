@@ -11808,19 +11808,19 @@ function _init_files_ssh_master_complete()
                 # Only what readline replaces is returned (not the part before an opening quote or
                 # a break char). Without compopt (Bash 3.2) the filenames option is unavailable, so
                 # an unquoted name is escaped here.
-                local f nofn=0 piece dirs=0
+                local f nofn=0 fcand hasdir=0
                 compopt -o filenames 2>/dev/null || nofn=1
                 while IFS= read -r f; do
                     [[ -n "$f" ]] || continue
-                    piece="${f:${#keep}}"
+                    fcand="${f:${#keep}}"
                     # Readline looks for a directory by the text it replaces, which a cut name no
                     # longer shows: the slash is added here and the space suppressed (needs compopt; a shell
                     # without it, Bash 3.2, treats a directory like a file).
-                    if (( nofn == 0 )) && [[ -d "$f" && -n "$keep" ]]; then piece+="/"; dirs=1; fi
-                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v piece '%q' "$piece"; fi
-                    COMPREPLY+=("$piece")
+                    if (( nofn == 0 )) && [[ -d "$f" && -n "$keep" ]]; then fcand+="/"; hasdir=1; fi
+                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v fcand '%q' "$fcand"; fi
+                    COMPREPLY+=("$fcand")
                 done < <(compgen -f -- "$cur")
-                if (( dirs == 1 )); then compopt -o nospace 2>/dev/null || true; fi
+                if (( hasdir == 1 )); then compopt -o nospace 2>/dev/null || true; fi
                 return 0
                 ;;
             --like) action="${action:-start}"; n=1 ;;
