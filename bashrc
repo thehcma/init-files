@@ -11693,7 +11693,7 @@ function ssh_master()
 }
 
 # Completion for ssh_master: the actions first, then (after one that takes a HOST) the destinations,
-# those with a master first for stop / status / run / connect / socket, then the ssh config and
+# those with a recorded master (not probed) first for stop / status / run / connect / socket, then the ssh config and
 # known_hosts names. Options after a dash. Bash 3.2-safe; reads COMP_LINE because readline splits
 # USER@HOST at the @.
 function _init_files_ssh_master_complete()
