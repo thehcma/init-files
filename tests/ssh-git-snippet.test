@@ -34,7 +34,9 @@ good_snippet=$'Host alpha alpha.example.org\n    HostName alpha.example.org\n'
 make_clone()
 {
     local origin="${tmp}/origin.$1" clone="${tmp}/clone.$1"
-    git init -q -b main "$origin"
+    git init -q "$origin"
+    # Not "git init -b main": that needs git 2.28, and Rocky 8.1 (a supported tier) has 2.18.
+    git -C "$origin" symbolic-ref HEAD refs/heads/main
     mkdir -p "${origin}/ssh"
     printf '%s' "$2" > "${origin}/ssh/hosts.conf"
     git -C "$origin" add ssh/hosts.conf
