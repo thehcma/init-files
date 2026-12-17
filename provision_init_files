@@ -103,15 +103,16 @@ _init_files_migrate_bonjour_scoped_files()
                 mv "$src" "$dest" 2>/dev/null || true
                 if [[ -e "$dest" ]]; then
                     log "Migrated ${prefix}.${local_host} -> ${prefix}.${init_files_host}"
-                    # The installed snippet is named after the host key too: retire the old one, or its host blocks
-                    # stay active (the Include glob loads it) after the source is withdrawn. The new key reinstalls.
-                    if [[ "$prefix" == ssh-snippet-src && -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" ]]; then
-                        rm -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" 2>/dev/null || true
-                        log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host})"
-                    fi
                 fi
             fi
         done
+        # The installed snippet is named after the host key too. A legacy key is this machine's own former name, so
+        # retire its copy whether or not a preference moved: the Include glob would keep its host blocks active after
+        # the source is withdrawn. The current key reinstalls its own on this run.
+        if [[ -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" ]]; then
+            rm -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" 2>/dev/null || true
+            log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host})"
+        fi
     done
 }
 
@@ -2381,6 +2382,8 @@ install_ssh_config_snippet()
 # own copy and never another host's. It sorts after init-files-hosts.conf, and ssh keeps
 # the first value it finds for each directive, so for a host both files define the overlay's values win for the
 # directives the overlay sets, and this snippet fills in the rest (Port, User, ...).
+# The allowlist is limited to long-standing directives (no PubkeyAcceptedAlgorithms, which older OpenSSH rejects): on a home
+# shared over NFS every host's copy is included by every host, and only this host's ssh is checked.
 # The whole file is refused (ssh_snippet_problem) unless it is a list of host blocks: only an allowlist of plain
 # connection directives (ssh can run code from many others: ProxyCommand, Match exec, PKCS11Provider, ...), a Host line
 # before any other directive, and Host patterns that are plain names, never github.com (a wildcard, an early directive
@@ -2390,7 +2393,7 @@ install_ssh_config_snippet()
 # unreadable source), a copy this function installed earlier is removed, so stale host blocks do not stay active.
 ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
 ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.${init_files_host}.conf"
-ssh_snippet_allowed_directives='host hostname user port identityfile identitiesonly pubkeyacceptedalgorithms serveraliveinterval serveralivecountmax'
+ssh_snippet_allowed_directives='host hostname user port identityfile identitiesonly serveraliveinterval serveralivecountmax'
 
 # Print why the file is not acceptable (empty when it is). Handles "Directive value", "Directive=value" and
 # "Directive = value"; comments and blank lines are ignored.
@@ -2401,7 +2404,8 @@ ssh_snippet_problem()
 
     # bash drops NUL bytes when reading, but OpenSSH treats one as the end of a line, so a file with a NUL could pass
     # every check below and still configure something else.
-    if [[ "$(LC_ALL=C tr -d '\000' < "$1" | wc -c)" -ne "$(wc -c < "$1")" ]]; then
+    # Compared as streams (not by counting bytes): if tr fails, the streams differ and the file is refused.
+    if ! cmp -s <(LC_ALL=C tr -d '\000' < "$1") "$1"; then
         printf 'the file contains NUL bytes\n'
         return 0
     fi

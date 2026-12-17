@@ -115,6 +115,7 @@ for bad_line in \
     'PKCS11Provider /tmp/evil.so' \
     'SecurityKeyProvider /tmp/evil.so' \
     'ProxyJump somewhere' \
+    'PubkeyAcceptedAlgorithms +ssh-rsa' \
     'SetEnv X=1'; do
     i=$((i + 1))
     make_clone "d${i}" "$(printf 'Host x\n    HostName x.example.org\n    %s\n' "$bad_line")"
@@ -229,6 +230,10 @@ assert_contains 'trailing NUL refused' "$(ssh_snippet_problem "$nulfile")" 'NUL'
 printf 'Host alpha\n    HostName a.example.org\n' > "$nulfile"
 assert_eq 'a clean file has no problem' "$(ssh_snippet_problem "$nulfile")" ''
 
+printf '\n=== the NUL check refuses the file when tr cannot run (it never passes by accident) ===\n'
+printf 'Host alpha\n    HostName a.example.org\n' > "$nulfile"
+assert_contains 'no tr means refused, not accepted' "$(PATH="${tmp}/empty" ssh_snippet_problem "$nulfile")" 'NUL'
+
 printf '\n=== the source directory must be absolute ===\n'
 new_home ab
 INIT_FILES_SSH_SNIPPET_SRC='relative/clone:ssh/hosts.conf'
@@ -294,6 +299,19 @@ for case_name in unset refused missing nonclone badspec; do
     if [[ -e "$ssh_lan_snippet" ]]; then fail_case "stale snippet kept: ${case_name}"; fi
 done
 
+printf '\n=== a rename retires the old key'"'"'s snippet even when no preference file moved ===\n'
+new_home rp
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+_init_files_migrate_bonjour_scoped_files > /dev/null
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old key snippet stays active without a preference'; else pass_case 'old key snippet retired without a preference'; fi
+unset -f hostname
+
 printf '\n=== path and clone problems warn ===\n'
 new_home g
 make_clone g "$good_snippet"
@@ -333,7 +351,7 @@ new_home ss
 make_clone ss "$good_snippet"
 INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.ss:ssh/hosts.conf"
 export INIT_FILES_SSH_SNIPPET_SRC
-mkdir -p "${tmp}/oldssh"
+mkdir -p "${tmp}/oldssh" "${tmp}/empty"
 printf '#!/bin/sh\necho "old ssh: Bad configuration option" >&2\nexit 255\n' > "${tmp}/oldssh/ssh"
 chmod +x "${tmp}/oldssh/ssh"
 TOOL_EXPORTS=("init_tool_ssh=${tmp}/oldssh/ssh")

@@ -217,7 +217,7 @@ init_files_orphan_list()
 
     [[ -n "$cfg_dir" && -d "$cfg_dir" ]] || return 0
 
-    for prefix in no-dev github-https github-ssh fancy-prompt tools; do
+    for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
         for entry in "$cfg_dir"/"${prefix}".*; do
             [[ -e "$entry" ]] || continue
             base="${entry##*/}"
