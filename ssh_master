@@ -178,9 +178,19 @@ ssh_master_main()
         return 0
     fi
 
+    # Internal, for tab completion: of the names on stdin (one per line), the ones this tool accepts
+    # as a destination. The completer inserts them into a command line, so a Host name from a config
+    # file with shell syntax in it ($(...), quotes, spaces) must never get that far.
+    if [[ "$action" == _valid ]]; then
+        while IFS= read -r sock; do
+            if ssh_master_valid_target "$sock"; then printf '%s\n' "$sock"; fi
+        done
+        return 0
+    fi
+
     [[ -n "$action" ]] || { ssh_master_usage >&2; return 2; }
     case "$action" in
-        start | stop | status | list | run | connect | socket | _hosts) ;;
+        start | stop | status | list | run | connect | socket | _hosts | _valid) ;;
         *) init_files_die "unknown action: ${action} (start, stop, status, list, run, connect, socket; see --help)" ;;
     esac
 

@@ -781,6 +781,14 @@ mkdir -p "${home}/.ssh/eq"; printf 'Host eq_one\n' > "${home}/.ssh/eq/w.conf"
 printf 'Include=eq/w.conf\nInclude = eq/w.conf\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
 assert_eq 'Include=path (with the equals sign) is followed' "$(complete_ssh ssh_master start 'eq_')" 'eq_one'
 assert_eq 'a quoted Include path with a space is read whole' "$(complete_ssh ssh_master start 'spaced_')" 'spaced_one'
+# A Host name with shell syntax in it is never offered (it would run on Enter); --like takes no USER@.
+# shellcheck disable=SC2016  # the config text and expected names are literal
+printf 'Host evil$(printf${IFS}INJECTED) ev"il ev;il evgood\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+assert_eq 'only a host this tool accepts is offered, not one with shell syntax' "$(complete_ssh ssh_master start 'ev')" 'evgood'
+assert_eq 'a destination with a user is not offered after --like' "$(complete_ssh ssh_master start --like 'bob@al')" ''
+assert_eq 'a host is after --like' "$(complete_ssh ssh_master start --like 'al')" 'alpha'
+# shellcheck disable=SC2016  # literal text for _valid to judge
+assert_eq '_valid keeps only accepted destinations' "$(printf '%s\n' 'a.b' 'bob@a.b' 'x$(y)' '-o' 'a b' | "$tool" _valid | tr '\n' ' ')" 'a.b bob@a.b '
 # Many hosts: the completer makes one pass, not a quadratic one (5000 names, nothing matching).
 many="${home}/.ssh/many.conf"; : > "$many"
 for ((mi = 0; mi < 5000; mi++)); do printf 'Host bulk%s\n' "$mi"; done > "$many"

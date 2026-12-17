@@ -11748,7 +11748,7 @@ function _init_files_ssh_master_complete()
 {
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
     local line="${COMP_LINE:0:COMP_POINT}" i c q="" cur="" prev="" started=0 quote="" keep="" lastbreak=0
-    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 n=0 w out qstart=0 nx
+    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 like=0 n=0 w out qstart=0 nx
     local -a words=()
     # The words typed so far: blanks outside quotes separate them; \x is x; quotes group.
     for ((i = 0; i < ${#line}; i++)); do
@@ -11836,7 +11836,7 @@ function _init_files_ssh_master_complete()
                 if (( hasdir == 1 )); then compopt -o nospace 2>/dev/null || true; fi
                 return 0
                 ;;
-            --like) action="${action:-start}"; n=1 ;;
+            --like) action="${action:-start}"; n=1; like=1 ;;
             *) return 0 ;;
         esac
     fi
@@ -11864,9 +11864,13 @@ function _init_files_ssh_master_complete()
     # One pass over both lists (masters first): a candidate is a name that starts with what was typed
     # (user@ included), or a bare host after USER@PART with the typed user kept (never added to a
     # destination that has a user), once per spelling. Passed through the environment because awk -v
-    # would process backslashes.
+    # would process backslashes. Only what ssh_master itself accepts as a destination is offered
+    # (ssh_master _valid): a Host name in a config file is arbitrary text, and what is inserted here
+    # becomes shell syntax on the command line. --like takes a host only, never USER@HOST.
     while IFS= read -r host; do
-        [[ -n "$host" ]] && COMPREPLY+=("${host:${#keep}}")
+        [[ -n "$host" ]] || continue
+        if (( like == 1 )) && [[ "$host" == *@* ]]; then continue; fi
+        COMPREPLY+=("${host:${#keep}}")
     done < <(printf '%s\n%s\n' "$masters" "$names" | INIT_FILES_WANT="$want" awk '
         BEGIN {
             w = ENVIRON["INIT_FILES_WANT"]; at = index(w, "@")
@@ -11878,7 +11882,7 @@ function _init_files_ssh_master_complete()
             if (index($0, w) == 1) cand = $0
             else if (at && index($0, "@") == 0 && index($0, tail) == 1) cand = user "@" $0
             if (cand != "" && !(cand in seen)) { seen[cand] = 1; print cand }
-        }')
+        }' | "$script" _valid 2>/dev/null)
     # Where supported keep the masters-first order readline would otherwise sort away (Bash 3.2
     # has no nosort: there the order is readline's).
     compopt -o nosort 2>/dev/null || true
