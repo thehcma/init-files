@@ -226,7 +226,28 @@ out="$(install_git_ssh_snippet)"
 assert_contains 'missing file on origin/main warned' "$out" 'no ssh/missing.conf on origin/main'
 INIT_FILES_SSH_SNIPPET_SRC="${tmp}/not-a-clone:ssh/hosts.conf"
 out="$(install_git_ssh_snippet)"
-assert_contains 'non-clone warned' "$out" 'is not a git clone'
+assert_contains 'non-clone warned' "$out" 'is not the root of a git clone'
+
+printf '\n=== a subdirectory of another repository is not a clone ===\n'
+new_home sub
+make_clone sub "$good_snippet"
+mkdir -p "${tmp}/clone.sub/inner"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.sub/inner:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+out="$(install_git_ssh_snippet)"
+assert_contains 'subdirectory of a repo refused' "$out" 'is not the root of a git clone'
+
+printf '\n=== the temp file is created beside the destination and nothing is left behind ===\n'
+new_home at
+make_clone at "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.at:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+assert_eq 'only the snippet is in config.d' "$(ls -A "$ssh_config_d")" 'init-files-lan-hosts.conf'
+make_clone at2 $'Host x\n    ProxyCommand id\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.at2:ssh/hosts.conf"
+install_git_ssh_snippet > /dev/null
+assert_eq 'a refused run leaves no temp file' "$(ls -A "$ssh_config_d")" ''
 
 printf '\n=== no git on PATH: says so, and leaves an installed snippet alone ===\n'
 new_home h
