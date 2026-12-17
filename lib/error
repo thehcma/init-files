@@ -6,6 +6,28 @@
 # Scripts: init_files_die / init_files_warn / init_files_log.
 # Sourced bashrc and lib predicates: return (never call init_files_die).
 
+# True when file descriptor FD (1 or 2, default 2) should get ANSI colour. NO_COLOR set: never.
+# CLICOLOR_FORCE=1: always (tests, or a pager that renders it), even when TERM is dumb, as CI
+# runners set it. Otherwise: a terminal whose TERM is not dumb.
+init_files_use_color()
+{
+    [[ -z "${NO_COLOR:-}" ]] || return 1
+    [[ "${CLICOLOR_FORCE:-0}" != 0 ]] && return 0
+    [[ "${TERM:-}" != dumb ]] || return 1
+    [[ -t "${1:-2}" ]]
+}
+
+# Prints TEXT, wrapped in the SGR CODE (e.g. '1;31') when init_files_use_color FD says so.
+# Usage: init_files_paint FD CODE TEXT
+init_files_paint()
+{
+    if init_files_use_color "$1"; then
+        printf '\033[%sm%s\033[0m' "$2" "$3"
+    else
+        printf '%s' "$3"
+    fi
+}
+
 # Fatal: print ERROR to stderr and exit.
 # Usage: init_files_die "message"
 #        init_files_die 2 "message"   # custom status
@@ -17,14 +39,14 @@ init_files_die()
         status="$1"
         shift
     fi
-    printf 'ERROR: %s\n' "$*" >&2
+    printf '%s %s\n' "$(init_files_paint 2 '1;31' 'ERROR:')" "$*" >&2
     exit "$status"
 }
 
 # Non-fatal warning to stderr.
 init_files_warn()
 {
-    printf 'WARNING: %s\n' "$*" >&2
+    printf '%s %s\n' "$(init_files_paint 2 '1;33' 'WARNING:')" "$*" >&2
 }
 
 # Info line to stdout unless init_files_log_quiet=1.

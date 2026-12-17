@@ -1,0 +1,1615 @@
+#!/usr/bin/env bash
+# browser_profile + its bashrc wrappers / completion: profile listing, resolving a profile by
+# email / name / directory, open, new, rename, the macOS-only gate, and tab completion.
+# Hermetic: HOME is a temp dir holding fake Chrome / Edge "Local State" files; open, osascript and
+# pgrep are PATH stubs, so no browser is started and no real profile is touched.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+tool="${root}/browser_profile"
+bashrc="${root}/bashrc"
+
+# Nothing inherited may decide colour or where state lives: both are set per test below.
+unset NO_COLOR CLICOLOR_FORCE XDG_STATE_HOME
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+home="${work}/home"
+stubs="${work}/stubs"
+chrome_root="${home}/Library/Application Support/Google/Chrome"
+edge_root="${home}/Library/Application Support/Microsoft Edge"
+mkdir -p "$chrome_root" "$edge_root" "$stubs"
+
+# --- fixtures --------------------------------------------------------------------------------
+write_state()
+{
+    # $1 = data root; remaining args: dir|name|email (email may be empty)
+    local state_root="$1"
+    shift
+    python3 -I - "$state_root" "$@" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+cache = {}
+for spec in sys.argv[2:]:
+    d, name, email = spec.split('|')
+    cache[d] = {'name': name, 'user_name': email, 'is_using_default_name': True}
+    os.makedirs(os.path.join(root, d), exist_ok=True)
+    with open(os.path.join(root, d, 'Preferences'), 'w') as f:
+        json.dump({'profile': {'name': name}}, f)
+with open(os.path.join(root, 'Local State'), 'w') as f:
+    json.dump({'profile': {'info_cache': cache}, 'other': {'keep': [1, 2]}}, f)
+PY
+}
+
+write_state "$chrome_root" \
+    'Default|Henrique|me@gmail.test' \
+    'Profile 1|Work Main|Me.Work@corp.test' \
+    'Profile 3|work2|admin@corp.test' \
+    'Profile 5|Profile 1|' \
+    'Profile 6|Side Project|'
+# A folder the browser knows nothing about (a removed profile's leftover), named like a future one.
+mkdir -p "${chrome_root}/collide@corp.test"
+write_state "$edge_root" 'Default|Edge Home|me.work@corp.test'
+
+# --- stubs -----------------------------------------------------------------------------------
+# open: logs its arguments one per line between "--" markers; a sign-in launch of a new profile
+# plays the browser: it records the profile signed in as the email in the URL and starts "running".
+cat > "${stubs}/open" <<EOF
+#!/usr/bin/env bash
+{ printf 'open'; for a in "\$@"; do printf '|%s' "\$a"; done; printf '\n'; } >> "${work}/open.log"
+touch "${work}/running"
+dir=""; url=""
+for a in "\$@"; do
+    case "\$a" in
+        --profile-directory=*) dir="\${a#--profile-directory=}" ;;
+        http*) url="\$a" ;;
+    esac
+done
+if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin-late" && ! -e "${work}/signin-late-started" ]]; then
+    # The account is recorded one second AFTER the launch returns (a slow browser), by a detached job.
+    touch "${work}/signin-late-started"
+    email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
+    ( sleep 1; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
+import json, os, sys
+root, d, email = sys.argv[1:4]
+p = os.path.join(root, 'Local State')
+s = json.load(open(p))
+s['profile']['info_cache'][d] = {'name': 'Henrique', 'user_name': email, 'is_using_default_name': True}
+json.dump(s, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': 'Henrique'}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PY2
+    ) > /dev/null 2>&1 &
+fi
+if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin" ]]; then
+    email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
+    [[ -f "${work}/signin-as" ]] && email="\$(cat "${work}/signin-as")"
+    python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY'
+import json, os, sys
+root, d, email = sys.argv[1:4]
+p = os.path.join(root, 'Local State')
+s = json.load(open(p))
+s['profile']['info_cache'][d] = {'name': 'Henrique', 'user_name': email, 'is_using_default_name': True}
+json.dump(s, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': 'Henrique'}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PY
+fi
+exit 0
+EOF
+# osascript: quits the "browser" unless the test made it stubborn (SIGTERM is the killer stub below).
+cat > "${stubs}/osascript" <<EOF
+#!/usr/bin/env bash
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+# pgrep prints a pid while the "browser" runs; ps says what that process was started with (the
+# main Chrome by default, or whatever a test puts in argv-PID); the signal program logs and quits it.
+cat > "${stubs}/pgrep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${work}/pgrep.log"
+if [[ -e "${work}/running" ]]; then
+    echo 4242
+    [[ -e "${work}/other-pid" ]] && cat "${work}/other-pid"
+    exit 0
+fi
+exit 1
+EOF
+cat > "${stubs}/killer" <<EOF
+#!/usr/bin/env bash
+printf 'kill|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+export BROWSER_PROFILE_KILL="${stubs}/killer"
+chmod +x "${stubs}/killer"
+export BROWSER_PROFILE_ARGV_DIR="${work}"
+# Any stub process without its own argv file is the browser on its default data directory.
+printf '%s\0' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' > "${work}/argv-default"
+# argv PID ARG...: the real argument vector of a stub process (NUL-separated, as the kernel has it).
+argv() { local pid="$1"; shift; printf '%s\0' "$@" > "${work}/argv-${pid}"; }
+chmod +x "${stubs}/open" "${stubs}/osascript" "${stubs}/pgrep"
+
+run()
+{
+    rc=0
+    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?
+}
+
+last_open()
+{
+    grep '^open|' "${work}/open.log" | tail -1
+}
+
+# --- gate ------------------------------------------------------------------------------------
+rc=0
+out="$(OSTYPE=linux-gnu HOME="$home" PATH="${stubs}:${PATH}" "$tool" list 2>&1)" || rc=$?
+assert_exit_nonzero 'fails closed off macOS' "$rc"
+assert_contains 'off-macOS message names the limit' "$out" 'macOS only'
+
+# --- list ------------------------------------------------------------------------------------
+run list
+assert_exit_0 'list succeeds' "$rc"
+assert_eq 'list columns are ACCOUNT, NAME, PATH' "$(head -1 <<< "$out" | tr -s ' ')" 'ACCOUNT NAME PATH'
+assert_eq 'a row reads account, name, absolute path' "$(grep '^Me.Work' <<< "$out" | tr -s ' ')" \
+    "Me.Work@corp.test Work Main ${chrome_root}/Profile 1"
+assert_not_contains 'folders that exist are not marked' "$out" '(missing)'
+mv "${chrome_root}/Profile 5" "${work}/Profile 5.away"
+run list
+assert_contains 'a listed profile whose folder is gone is marked' "$out" "${chrome_root}/Profile 5 (missing)"
+mv "${work}/Profile 5.away" "${chrome_root}/Profile 5"
+assert_contains 'list shows the account' "$out" 'Me.Work@corp.test'
+assert_contains 'list marks a profile without an account' "$out" '-'
+run --edge list
+assert_contains 'list --edge reads Edge' "$out" 'me.work@corp.test'
+assert_not_contains 'list --edge does not show Chrome profiles' "$out" 'Side Project'
+run list --accounts
+assert_eq 'list --accounts is the emails, in profile order' "$out" $'me@gmail.test\nMe.Work@corp.test\nadmin@corp.test'
+run list --complete
+assert_contains 'completion candidates carry a named profile with no account' "$out" 'Side Project'
+# Profile 5 is *named* "Profile 1", the directory of another profile: offering that name would
+# make Tab suggest a word that opens the wrong one, so only its directory is a candidate.
+assert_eq 'a default "Profile N" name is not offered as a name' "$(grep -cx 'Profile 1' <<< "$out" || true)" 0
+assert_contains 'its directory is offered instead' "$out" 'Profile 5'
+
+# --- resolve / open -------------------------------------------------------------------------
+: > "${work}/open.log"
+run "${chrome_root}/Profile 3"
+assert_eq 'a full folder path, as list prints it, names the profile' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run Me.Work@corp.test https://example.test --incognito
+assert_exit_0 'open by exact email succeeds' "$rc"
+assert_eq 'open launches the profile directory and passes the rest through' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1|https://example.test|--incognito'
+run me.work@
+assert_eq 'email match is case-insensitive and by prefix' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1'
+run admin
+assert_eq 'part of an email is enough' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run "Side Project"
+assert_eq 'a profile without an account opens by name' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+run "Profile 1"
+assert_eq 'an exact directory beats a name that happens to look like it' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 1'
+run "Profile 5"
+assert_eq 'the profile named like another directory is reached by its own directory' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 5'
+run me
+assert_eq 'ambiguous match exits 2' "$rc" 2
+assert_contains 'ambiguous match lists the candidates' "$out" 'Profile 1'
+run nobody@nowhere.test
+assert_eq 'no match exits 1' "$rc" 1
+assert_contains 'no match points at list' "$out" 'list'
+run --edge me.work@corp.test https://example.test
+assert_eq 'edge opens Microsoft Edge' "$(last_open)" \
+    'open|-na|Microsoft Edge|--args|--profile-directory=Default|https://example.test'
+run open Side
+assert_eq 'open as an action is the same as the bare form' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+run
+assert_eq 'no profile opens the browser as-is' "$(last_open)" 'open|-na|Google Chrome'
+
+# --- rename ----------------------------------------------------------------------------------
+rm -f "${work}/running"
+: > "${work}/open.log"
+run rename admin@corp.test "admin @ corp"
+assert_exit_0 'rename with the browser closed succeeds' "$rc"
+run list
+assert_contains 'rename shows in Local State' "$out" 'admin @ corp'
+assert_eq 'rename keeps the profile Preferences in step' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["name"])' "${chrome_root}/Profile 3/Preferences")" 'admin @ corp'
+assert_eq 'rename leaves unrelated Local State alone' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["other"]["keep"])' "${chrome_root}/Local State")" '[1, 2]'
+if [[ -f "${chrome_root}/Local State.init-files.bak" ]]; then
+    pass_case 'rename keeps a backup of Local State'
+else
+    fail_case 'rename keeps a backup of Local State'
+fi
+assert_not_contains 'a closed browser is not launched' "$(cat "${work}/open.log")" 'open|'
+
+touch "${work}/running"
+run rename admin@corp.test "second"
+assert_exit_nonzero 'rename with the browser running needs --yes when not interactive' "$rc"
+assert_contains 'the refusal says what to pass' "$out" '--yes'
+run list
+assert_not_contains 'a refused rename changes nothing' "$out" 'second'
+: > "${work}/open.log"
+run rename admin@corp.test "second" --yes
+assert_exit_0 'rename --yes quits, edits and succeeds' "$rc"
+assert_contains 'the browser was asked to quit' "$(cat "${work}/open.log")" 'osascript|'
+assert_eq 'the browser is reopened on that profile' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 3'
+run list
+assert_contains 'the new name is in Local State' "$out" 'second'
+run rename nobody@nowhere.test x
+assert_exit_nonzero 'rename of an unknown profile fails' "$rc"
+run rename admin@corp.test
+assert_exit_nonzero 'rename needs a name' "$rc"
+
+# --- new -------------------------------------------------------------------------------------
+rm -f "${work}/running"
+: > "${work}/open.log"
+run new not-an-email
+assert_exit_nonzero 'new rejects a non-email' "$rc"
+run new me@gmail.test
+assert_exit_nonzero 'new refuses an account that already has a profile' "$rc"
+assert_contains 'the refusal names where it is' "$out" 'Default'
+
+run new fresh@corp.test --no-signin
+assert_exit_0 'new --no-signin creates and opens' "$rc"
+assert_eq 'the new profile folder is named after the account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=fresh@corp.test'
+assert_contains 'new prints the full folder path' "$out" "${chrome_root}/fresh@corp.test"
+run new Up.Per+Tag@Corp.Test --no-signin
+assert_eq 'the folder name is lower-cased (the filesystem folds case)' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=up.per+tag@corp.test'
+run new collide@corp.test --no-signin
+assert_eq 'a taken folder name gets a numeric suffix' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=collide@corp.test-2'
+run new 'x/../y@corp.test' --no-signin
+assert_eq 'path characters in an email cannot make the folder escape the data directory' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=x_.._y@corp.test'
+
+touch "${work}/simulate-signin"
+: > "${work}/open.log"
+run new fresh+tag@corp.test --name "fresh @ corp" --wait 6 --yes
+assert_exit_0 'new signs in, then names the profile' "$rc"
+assert_contains 'the sign-in page is Google with the email prefilled and encoded' "$(cat "${work}/open.log")" \
+    'https://accounts.google.com/ServiceLogin?Email=fresh%2Btag%40corp.test'
+run list
+assert_contains 'the new profile is listed with its account and chosen name' "$out" 'fresh @ corp'
+assert_contains 'the signed-in profile lives in its email-named folder' "$out" "${chrome_root}/fresh+tag@corp.test"
+assert_contains 'the new profile carries the account' "$out" 'fresh+tag@corp.test'
+
+# --- output: a line per step, fields and commands on their own lines; colour only when asked ---
+run new ui-check@corp.test --name "ui @ corp" --no-signin
+assert_eq 'new reads as steps, labelled fields and a copyable command' "$out" "$(printf '%s\n' \
+    '▸ Creating Google Chrome profile' \
+    '    account   ui-check@corp.test' \
+    "    folder    ${chrome_root}/ui-check@corp.test" \
+    '    name      ui @ corp' \
+    '✓ Opened in Google Chrome, not signed in' \
+    '▸ Next: sign in there, then name the profile' \
+    "    \$ browser_profile --chrome rename -- '${chrome_root}/ui-check@corp.test' 'ui @ corp'")"
+assert_not_contains 'no colour without a terminal' "$out" $'\033['
+colour_out="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-colour@corp.test --no-signin 2>&1)"
+assert_contains 'CLICOLOR_FORCE=1 colours it' "$colour_out" $'\033['
+assert_contains 'the step marker is cyan' "$colour_out" $'\033[1;36m▸'
+assert_contains 'the success mark is green' "$colour_out" $'\033[1;32m✓'
+plain_out="$(NO_COLOR=1 CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-nocolour@corp.test --no-signin 2>&1)"
+assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$plain_out" $'\033['
+list_colour="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" list 2>&1)"
+assert_contains 'the list header is bold' "$(head -1 <<< "$list_colour")" $'\033[1mACCOUNT'
+
+rm -f "${work}/simulate-signin"
+run new late@corp.test --wait 2 --yes
+assert_eq 'new exits 4 when the sign-in never shows up' "$rc" 4
+assert_contains 'the timeout message says how to finish' "$out" 'rename'
+
+# --- bashrc wrappers and completion ---------------------------------------------------------
+extract_fn()
+{
+    awk -v name="$2" '
+        $0 ~ "^(function )?" name "\\(\\)" { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$1"
+}
+for fn in _init_is_darwin browser_profile chrome edge _init_files_browser_profile_reply _init_files_browser_profile_complete; do
+    body="$(extract_fn "$bashrc" "$fn")"
+    if [[ -z "$body" ]]; then
+        fail_case "bashrc defines ${fn}"
+        continue
+    fi
+    pass_case "bashrc defines ${fn}"
+    eval "$body"
+done
+
+export OSTYPE=darwin25 HOME="$home" init_files_dir="$root"
+PATH="${stubs}:${PATH}"
+: > "${work}/open.log"
+# Off macOS the wrappers are not ours: they run whatever the PATH provides.
+mkdir -p "${work}/linuxbin"
+for b in chrome edge; do
+    printf '#!/usr/bin/env bash\necho "PATH %s $*"\n' "$b" > "${work}/linuxbin/${b}"
+    chmod +x "${work}/linuxbin/${b}"
+done
+assert_eq 'chrome off macOS runs the PATH command' \
+    "$(OSTYPE=linux-gnu PATH="${work}/linuxbin:${PATH}" chrome --version)" 'PATH chrome --version'
+assert_eq 'edge off macOS runs the PATH command' \
+    "$(OSTYPE=linux-gnu PATH="${work}/linuxbin:${PATH}" edge x)" 'PATH edge x'
+chrome "Side Project" > /dev/null 2>&1 || true
+assert_eq 'the chrome wrapper presets Chrome' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=Profile 6'
+edge me.work@corp.test > /dev/null 2>&1 || true
+assert_eq 'the edge wrapper presets Edge' "$(last_open)" 'open|-na|Microsoft Edge|--args|--profile-directory=Default'
+
+# Runs the completer as if the line were the words given, the last being the one under the cursor.
+complete_for()
+{
+    # Words as the caller typed them; the last one is under the cursor. COMP_WORDS is what bash
+    # would hand over, i.e. cut at COMP_WORDBREAKS (which includes "@"); the completer must not rely
+    # on it, only on COMP_LINE / COMP_POINT.
+    COMP_LINE="$*"
+    COMP_POINT=${#COMP_LINE}
+    COMP_WORDS=()
+    local w part
+    for w in "$@"; do
+        while [[ "$w" == *@* ]]; do
+            part="${w%%@*}"
+            [[ -n "$part" ]] && COMP_WORDS+=("$part")
+            COMP_WORDS+=("@")
+            w="${w#*@}"
+        done
+        COMP_WORDS+=("$w")
+    done
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+    COMPREPLY=()
+    _init_files_browser_profile_complete
+    printf '%s\n' "${COMPREPLY[@]:-}"
+}
+
+assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
+assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
+assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
+assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
+reply="$(complete_for chrome open '')"
+assert_contains 'open completes account emails' "$reply" 'me@gmail.test'
+assert_contains 'open completes an account-less profile by its escaped name' "$reply" 'Side\ Project'
+assert_eq 'open completes by email prefix ignoring case' "$(complete_for chrome open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'delete completes the profile by email' "$(complete_for chrome delete 'ad')" 'admin@corp.test'
+# Readline cuts words at "@": an email under the cursor arrives as several words. The completer
+# must put it back together and offer only what follows the last "@".
+assert_eq 'an email typed up to the @ completes the rest, trimmed to what readline replaces' \
+    "$(complete_for chrome open 'me@g')" 'gmail.test'
+assert_eq 'the part before a typed @ completes too' \
+    "$(complete_for chrome open 'Me.Work@')" 'corp.test'
+assert_eq 'a complete email with nothing more to add completes to itself (trimmed)' \
+    "$(complete_for chrome open 'admin@corp.test')" 'corp.test'
+assert_eq 'positions are counted on whole emails, not fragments' \
+    "$(complete_for chrome rename me@gmail.test 'ad')" 'admin@corp.test'
+# An escaped space (which this completion itself inserts) stays inside the word.
+assert_eq 'typing on past an escaped space keeps completing the same name' \
+    "$(complete_for chrome open 'Side\ P')" 'Side\ Project'
+assert_eq 'an escaped first argument still counts as one argument' \
+    "$(complete_for chrome rename 'Side\ Project' 'me@g')" 'gmail.test'
+# Inside an open quote readline replaces the whole word, so nothing is trimmed.
+assert_eq 'a quoted email is completed whole, not cut after the @' \
+    "$(complete_for chrome open '"me@g')" 'me@gmail.test'
+# The match ignores case, so the part readline keeps is removed by length, not by text.
+assert_eq 'a differently cased prefix with an @ completes the rest only' \
+    "$(complete_for chrome open 'me.work@c')" 'corp.test'
+assert_eq 'and an upper-cased one, where readline replaces the typed CO with the whole remainder' \
+    "$(complete_for chrome open 'ME.WORK@CO')" 'corp.test'
+reply="$(complete_for edge open '')"
+assert_contains 'edge open completes its account' "$reply" 'me.work@corp.test'
+assert_not_contains 'edge open offers no Chrome account' "$reply" 'me@gmail.test'
+reply="$(complete_for browser_profile --edge open '')"
+assert_contains 'browser_profile --edge open completes Edge accounts' "$reply" 'me.work@corp.test'
+assert_eq 'new completes the other browser accounts' "$(complete_for chrome new '')" 'me.work@corp.test'
+reply="$(complete_for chrome new --)"
+assert_contains 'new completes its options' "$reply" '--no-signin'
+assert_contains 'new completes --name' "$reply" '--name'
+assert_eq 'a value after --name is not completed' "$(complete_for chrome new fresh@corp.test --name '')" ''
+reply="$(complete_for chrome rename 'me')"
+assert_contains 'rename completes the profile by email' "$reply" 'me@gmail.test'
+assert_eq 'rename completes the new name with accounts' "$(complete_for chrome rename admin@corp.test 'ad')" 'admin@corp.test'
+assert_eq 'nothing is completed after the profile (those are browser args)' "$(complete_for chrome open Me.Work@corp.test '')" ''
+assert_eq 'an open quote keeps the name unescaped' "$(complete_for chrome open '"Side')" 'Side Project'
+reply="$(complete_for chrome list --)"
+assert_contains 'list completes --accounts' "$reply" '--accounts'
+
+# --- the browser counts as running by its main process only ------------------------------------
+# (After the completion checks: the delete tests below remove profiles those rely on.)
+touch "${work}/running"
+: > "${work}/pgrep.log"
+run rename admin@corp.test "pg-check" --yes
+assert_contains 'running is judged by the main process (the bundle path, or its relative form)' "$(cat "${work}/pgrep.log")" 'Contents/MacOS/)|(\./))?Google Chrome'
+assert_not_contains 'never by pgrep -x, which also matches the background helpers' "$(cat "${work}/pgrep.log")" '-x'
+rm -f "${work}/running"
+
+# --- a browser that will not quit: fall back to guidance ---------------------------------------
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename admin@corp.test "never-applied" --yes
+assert_eq 'an unclosable browser exits 6 (done but the name)' "$rc" 6
+assert_contains 'it tried AppleScript, then SIGTERM' "$(cat "${work}/open.log")" 'kill|-TERM'
+assert_contains 'SIGTERM goes to that main process by pid' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+assert_contains 'running is looked up for this user and the exact main process' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
+assert_contains 'it opens the browser profile settings on that profile' "$(cat "${work}/open.log")" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
+assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
+assert_contains 'it says how to retry, quoted so it pastes and runs' "$out" \
+    "browser_profile --chrome rename -- '${chrome_root}/Profile 3' never-applied"
+run list
+assert_not_contains 'nothing was changed' "$out" 'never-applied'
+rm -f "${work}/stubborn"
+
+# SIGTERM is enough when AppleScript is refused.
+touch "${work}/running"
+cat > "${stubs}/osascript" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+: > "${work}/open.log"
+run rename admin@corp.test "via-sigterm" --yes
+assert_exit_0 'rename works when only SIGTERM closes the browser' "$rc"
+assert_contains 'SIGTERM was used' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+rm -f "${work}/running"
+
+# --- delete ------------------------------------------------------------------------------------
+run delete Default --yes
+assert_exit_nonzero 'delete refuses the Default profile' "$rc"
+assert_contains 'the refusal says why' "$out" 'Default'
+run delete "Side Project"
+assert_exit_nonzero 'delete asks first (non-interactive without --yes refuses)' "$rc"
+if [[ -d "${chrome_root}/Profile 6" ]]; then
+    pass_case 'a refused delete leaves the folder'
+else
+    fail_case 'a refused delete leaves the folder'
+fi
+run delete "Side Project" --yes
+assert_exit_0 'delete --yes succeeds' "$rc"
+run list
+assert_not_contains 'the deleted profile is gone from the list' "$out" 'Side Project'
+if [[ ! -d "${chrome_root}/Profile 6" ]]; then
+    pass_case 'its folder left the data directory'
+else
+    fail_case 'its folder left the data directory'
+fi
+assert_eq 'the folder is in the Trash, not erased' \
+    "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 6 *' | wc -l | tr -d ' ')" 1
+run delete nobody@nowhere.test --yes
+assert_exit_nonzero 'delete of an unknown profile fails' "$rc"
+touch "${work}/running"
+: > "${work}/open.log"
+run delete admin@corp.test --yes
+assert_exit_0 'delete quits a running browser and reopens it' "$rc"
+assert_eq 'it reopens on the last-used profile, not the deleted one' "$(last_open)" 'open|-na|Google Chrome'
+rm -f "${work}/running"
+
+
+# --- review fixes -------------------------------------------------------------------------------
+add_profile()
+{
+    # $1 = dir, $2 = name, $3 = email (may be empty); registers it in Chrome's Local State + folder
+    python3 -I - "$chrome_root" "$1" "$2" "$3" <<'PYEND'
+import json, os, sys
+root, d, name, email = sys.argv[1:5]
+p = os.path.join(root, 'Local State')
+st = json.load(open(p))
+st['profile']['info_cache'][d] = {'name': name, 'user_name': email, 'is_using_default_name': False}
+json.dump(st, open(p, 'w'))
+os.makedirs(os.path.join(root, d), exist_ok=True)
+json.dump({'profile': {'name': name}}, open(os.path.join(root, d, 'Preferences'), 'w'))
+PYEND
+}
+
+# An explicit folder path means that folder, even when its name is another profile's account.
+add_profile 'Profile 9' 'Owner' 'o_connor@corp.test'
+add_profile 'o_connor@corp.test' 'Twin' 'o.connor@corp.test'
+run "${chrome_root}/o_connor@corp.test"
+assert_eq 'a full path opens that folder, not the profile whose account spells it' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=o_connor@corp.test'
+run o_connor@corp.test
+assert_eq 'the same text as a plain query is still the account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 9'
+run "${chrome_root}/nothing-here"
+assert_exit_nonzero 'a path that is not a profile folder fails' "$rc"
+
+# Leading zeros are decimal (bash would read 08 as an invalid octal number and 010 as 8).
+touch "${work}/simulate-signin"
+run new okwait@corp.test --wait 08 --yes
+assert_exit_0 '--wait 08 is eight seconds, not an arithmetic error' "$rc"
+rm -f "${work}/simulate-signin"
+run new x@corp.test --wait 999999
+assert_exit_nonzero 'an absurd --wait is refused' "$rc"
+
+# One run at a time per browser.
+# The host key the lock records (ComputerName on macOS, else the short hostname; sanitised).
+host_key()
+{
+    local n=""
+    if command -v scutil > /dev/null 2>&1; then n="$(scutil --get ComputerName 2> /dev/null || true)"; fi
+    [[ -n "$n" ]] || n="$(hostname -s 2> /dev/null || hostname)"
+    printf '%s' "${n//[^A-Za-z0-9._-]/_}"
+}
+lockdir="${home}/.local/state/init-files/browser-profile.chrome.lock"
+mkdir -p "$lockdir"
+sleep 30 &
+holder=$!
+printf '%s %s\n' "$(host_key)" "$holder" > "${lockdir}/pid"
+run_xdg() { rc=0; out="$(XDG_STATE_HOME="${work}/other-state" OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${stubs}:${PATH}" "$tool" "$@" 2>&1 < /dev/null)" || rc=$?; }
+run open twin@corp.test
+assert_exit_nonzero 'open waits for the lock too (a held lock blocks it)' "$rc"
+assert_contains 'and names the holder' "$out" "pid ${holder}"
+run_xdg rename 'Twin' 'Twin 2' --yes
+assert_exit_nonzero 'a different XDG_STATE_HOME does not get round the lock (it follows HOME)' "$rc"
+run rename 'Twin' 'Twin 2' --yes
+assert_exit_nonzero 'a live holder blocks a second run' "$rc"
+assert_contains 'the refusal names the holder' "$out" "pid ${holder}"
+run list
+assert_not_contains 'the blocked run changed nothing' "$out" 'Twin 2'
+kill "$holder" 2> /dev/null || true
+wait "$holder" 2> /dev/null || true
+run rename 'Twin' 'Twin 2' --yes
+assert_exit_0 'a leftover lock from a dead run is reclaimed' "$rc"
+# Two callers that read the same dead pid: the second finds the guard taken (or the holder changed) and stops.
+mkdir -p "$lockdir" "${lockdir}.reclaim"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc"
+assert_contains 'and says so' "$out" 'reclaiming'
+rmdir "${lockdir}.reclaim"
+rm -rf "$lockdir"
+# A run that takes the lock and finishes leaves none behind (nothing here removes it by hand).
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_0 'a run with no other holder succeeds' "$rc"
+if [[ -e "$lockdir" ]]; then
+    fail_case 'the lock is released when the run ends'
+else
+    pass_case 'the lock is released when the run ends'
+fi
+
+# The backup is the file as it was before the latest edit, so restoring it undoes exactly that edit.
+run rename 'Twin 3' 'Twin 4' --yes
+assert_exit_0 'the rename the backup follows succeeds' "$rc"
+assert_contains 'the backup holds the state before the last edit' \
+    "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 3"'
+assert_not_contains 'and not the one before' "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 2"'
+assert_contains 'and Local State has the new name' "$(cat "${chrome_root}/Local State")" '"name":"Twin 4"'
+
+# Delete: a filesystem failure changes nothing; a failed list edit puts the folder back.
+add_profile 'Profile 10' 'Doomed' 'doomed@corp.test'
+rm -rf "${home}/.Trash"
+: > "${home}/.Trash"
+run delete doomed@corp.test --yes
+assert_exit_nonzero 'delete fails when the Trash cannot be used' "$rc"
+assert_contains 'it says nothing was changed' "$out" 'nothing was changed'
+run list
+assert_contains 'the profile is still listed' "$out" 'doomed@corp.test'
+if [[ -d "${chrome_root}/Profile 10" ]]; then pass_case 'and its folder is still in place'; else fail_case 'and its folder is still in place'; fi
+rm -f "${home}/.Trash"
+
+mkdir -p "${work}/pystub"
+real_python="$(command -v python3)"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Fails the list edit of a delete; everything else is the real python3.
+[[ "\$4" == delete ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete doomed@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed list edit fails the delete' "$rc"
+assert_contains 'it says the folder was put back' "$out" 'put back'
+if [[ -d "${chrome_root}/Profile 10" ]]; then pass_case 'the folder is back where it was'; else fail_case 'the folder is back where it was'; fi
+assert_eq 'and nothing is left in the Trash' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 10 *' 2> /dev/null | wc -l | tr -d ' ')" 0
+run delete doomed@corp.test --yes
+assert_exit_0 'a later delete works' "$rc"
+
+
+# The list edit fails AND the browser has recreated the source folder after the move: the data is
+# in the Trash, the replacement is empty, so the note stays and the browser is left closed.
+add_profile 'Profile 24' 'Recreated' 'recreated@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then
+    mkdir -p "${chrome_root}/Profile 24"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+pend24="${home}/.local/state/init-files/browser-profile.chrome.pending"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete recreated@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a source recreated after the move fails the delete' "$rc"
+assert_contains 'and says the folder is still in the Trash' "$out" 'still in the Trash'
+if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept'; else fail_case 'and the recovery note is kept'; fi
+assert_eq 'and the Trash copy is there' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 24 *' 2> /dev/null | wc -l | tr -d ' ')" 1
+rm -f "$pend24"; rm -rf "${chrome_root}/Profile 24" "${home}/.Trash/Google Chrome Profile 24 "*
+rm -f "${work}/pystub/python3"
+
+# The move itself is unclear: it fails after the Trash entry exists (a partial move). The note is
+# kept and the browser stays closed, with nothing put back over a possibly half-moved folder.
+add_profile 'Profile 25' 'Unclear' 'unclear@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == movenew ]]; then
+    mkdir -p "\$7"
+    rm -rf "\$6"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unclear@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'an unclear move to the Trash fails the delete' "$rc"
+assert_contains 'and says the move is unclear' "$out" 'is unclear'
+assert_contains 'and the final message names both copies, not a put-back' "$out" 'cut short'
+assert_not_contains 'and does not tell the operator to move the Trash copy over the folder' "$out" 'Move it back from the Trash'
+if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept (unclear move)'; else fail_case 'and the recovery note is kept (unclear move)'; fi
+if [[ ! -e "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder is gone (so the Trash copy is the data)'; else fail_case 'and the original folder is gone (so the Trash copy is the data)'; fi
+rm -f "$pend24" "${work}/pystub/python3"; rm -rf "${chrome_root}/Profile 25" "${home}/.Trash/Google Chrome Profile 25 "*
+
+# An earlier test replaced the osascript stub with one that always fails; put the logging one back.
+cat > "${stubs}/osascript" <<EOF
+#!/usr/bin/env bash
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
+[[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+exit 0
+EOF
+
+file_mode()
+{
+    stat -c %a "$1" 2> /dev/null || stat -f %Lp "$1"
+}
+
+# --- review round 2 -----------------------------------------------------------------------------
+# Only this user's browser counts, in the exact bundle (not Canary / Beta, which are other apps).
+touch "${work}/running"
+: > "${work}/pgrep.log"
+run rename o.connor@corp.test 'Twin 4' --yes
+assert_contains 'pgrep is scoped to this user' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
+assert_contains 'and to the exact Chrome bundle' "$(cat "${work}/pgrep.log")" 'Google Chrome\.app/Contents/MacOS/'
+rm -f "${work}/running"
+pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
+assert_eq 'the main process matches' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=x' | grep -cE "$pattern")" 1
+assert_eq 'Canary does not' "$(printf '%s\n' '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary --x' | grep -cE "$pattern")" 0
+assert_eq 'a nested helper does not' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer' | grep -cE "$pattern")" 0
+
+# The AppleScript quit is bounded, so a confirmation dialog cannot hold the SIGTERM fallback.
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Twin 5' --yes
+assert_contains 'osascript is given a timeout' "$(cat "${work}/open.log")" 'with timeout of'
+rm -f "${work}/running"
+
+# Nobody to ask (no terminal, no --yes): stop and launch nothing, instead of opening settings pages.
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Twin 6'
+assert_exit_nonzero 'a non-interactive rename without --yes stops' "$rc"
+assert_not_contains 'and launches nothing' "$(cat "${work}/open.log")" 'open|'
+assert_not_contains 'in particular no settings page' "$out" 'Customize your Chrome profile'
+run delete o.connor@corp.test
+assert_exit_nonzero 'a non-interactive delete without --yes stops' "$rc"
+assert_not_contains 'and launches nothing either' "$(cat "${work}/open.log")" 'open|'
+rm -f "${work}/running"
+
+# The backup is private even under a permissive umask.
+run rename o.connor@corp.test o.connor@corp.test --yes
+assert_eq 'the Local State backup is mode 600' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+chmod 644 "${chrome_root}/Local State.init-files.bak"
+(umask 022; run rename o.connor@corp.test 'Twin 8' --yes)
+assert_eq 'an older, looser backup is tightened on the next edit' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+
+# Deleting the last-used profile points last_used at a profile that exists.
+write_state "$edge_root" 'Profile 2|Two|two@x.test' 'Profile 4|Four|four@x.test'
+python3 -I - "$edge_root" <<'PYEND'
+import json, sys
+p = sys.argv[1] + '/Local State'
+st = json.load(open(p))
+st['profile']['last_used'] = 'Profile 4'
+st['profile']['profiles_order'] = ['Profile 2', 'Profile 4']
+json.dump(st, open(p, 'w'))
+PYEND
+run --edge delete four@x.test --yes
+assert_exit_0 'delete of the last-used profile works' "$rc"
+assert_eq 'last_used moves to a remaining profile, not to a Default that is not there' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["last_used"])' "${edge_root}/Local State")" 'Profile 2'
+assert_eq 'it is dropped from the profile order' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["profiles_order"])' "${edge_root}/Local State")" "['Profile 2']"
+
+# Signed in as someone else: do not name the profile after the requested account.
+printf '%s\n' 'someone-else@corp.test' > "${work}/signin-as"
+touch "${work}/simulate-signin"
+run new wrong@corp.test --name 'wrong @ corp' --wait 6 --yes
+assert_eq 'a mismatched sign-in exits 5' "$rc" 5
+assert_contains 'it names both accounts' "$out" 'someone-else@corp.test'
+run list
+assert_not_contains 'the profile is not named after the account it is not signed in to' "$out" 'wrong @ corp'
+rm -f "${work}/signin-as" "${work}/simulate-signin"
+
+
+# --- review round 3 -----------------------------------------------------------------------------
+# Exact matches (account, folder, name) come before fuzzy ones: a profile named "Work" is not
+# shadowed by another one signed in as work@example.com.
+add_profile 'Profile 11' 'Work' ''
+add_profile 'Profile 12' 'Elsewhere' 'work@example.com'
+run Work
+assert_eq 'an exact name beats the start of another profile account' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 11'
+run work@example.com
+assert_eq 'the exact account still opens its own profile' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 12'
+run work@ex
+assert_eq 'the start of an account still works when no name matches exactly' "$(last_open)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 12'
+
+# Completion only offers words that select their own profile; otherwise the full folder path.
+run list --complete
+assert_contains 'the unsigned profile is offered by name' "$out" 'Work'
+assert_contains 'the signed-in one by account' "$out" 'work@example.com'
+add_profile 'dup1' 'D1' 'dup@corp.test'
+add_profile 'dup2' 'D2' 'dup@corp.test'
+run list --complete
+assert_contains 'two profiles with one account are offered by full folder path' "$out" "${chrome_root}/dup1"
+assert_contains 'both of them' "$out" "${chrome_root}/dup2"
+assert_eq 'and the ambiguous account is not offered bare' "$(grep -cxF 'dup@corp.test' <<< "$out" || true)" 0
+run "${chrome_root}/dup2"
+assert_eq 'the offered path opens exactly that profile' "$(last_open)" 'open|-na|Google Chrome|--args|--profile-directory=dup2'
+run dup@corp.test
+assert_eq 'the ambiguous account is refused, listing full paths' "$rc" 2
+assert_contains 'the candidates are full, quoted folder paths' "$out" "'${chrome_root}/dup1'"
+
+# Rename keeps Local State and Preferences consistent.
+add_profile 'Profile 13' 'Atom' 'atom@corp.test'
+printf '{not json' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 2'
+assert_exit_nonzero 'an unreadable Preferences fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State was not touched' "$out" 'Atom 2'
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+chmod a-w "${chrome_root}/Profile 13"
+run rename atom@corp.test 'Atom 3'
+chmod u+w "${chrome_root}/Profile 13"
+assert_exit_nonzero 'a failed Preferences write fails the rename' "$rc"
+run list
+assert_not_contains 'and the Local State edit is undone' "$out" 'Atom 3'
+
+# A Preferences whose shape is wrong is refused before Local State is written (review round 5).
+rm -f "${work}/running"
+printf '{"profile":"oops"}' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 5'
+assert_exit_nonzero 'a Preferences with a non-object profile fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State kept the old name' "$out" 'Atom 5'
+printf '{"profile":null}' > "${chrome_root}/Profile 13/Preferences"
+rm -f "${work}/running"
+run rename atom@corp.test 'Atom 6'
+assert_exit_0 'a null profile is repaired and the rename works' "$rc"
+assert_eq 'and the Preferences carry the name' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["name"])' "${chrome_root}/Profile 13/Preferences")" 'Atom 6'
+
+# A browser that will not reopen after a successful edit is reported, not claimed as success.
+cat > "${stubs}/open.real" < "${stubs}/open"
+cat > "${stubs}/open" <<EOF
+#!/usr/bin/env bash
+printf 'open|%s\n' "\$*" >> "${work}/open.log"
+exit 1
+EOF
+chmod +x "${stubs}/open"
+touch "${work}/running"
+run rename atom@corp.test 'Atom 7' --yes
+assert_exit_nonzero 'a failed reopen after a rename is not success' "$rc"
+assert_contains 'it says the edit was applied' "$out" 'is now named "Atom 7"'
+assert_contains 'and that the browser could not be reopened' "$out" 'could not be reopened'
+cat "${stubs}/open.real" > "${stubs}/open"
+chmod +x "${stubs}/open"
+rm -f "${work}/running" "${stubs}/open.real"
+
+# A Preferences file holding JSON null is invalid, not "missing" (review round 7).
+printf 'null' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 8'
+assert_exit_nonzero 'a Preferences containing null fails the rename' "$rc"
+run list
+assert_not_contains 'and Local State kept the old name' "$out" 'Atom 8'
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+
+# The rollback puts the saved bytes back atomically, also over a read-only Local State.
+py_src="$(awk '/^    cat <<.PY.$/ { on = 1; next } /^PY$/ { on = 0 } on' "$tool")"
+rb="${work}/rb"
+mkdir -p "$rb"
+printf 'original' > "${rb}/f"
+chmod 444 "${rb}/f"
+restored="$(python3 -I - "$py_src" "${rb}/f" <<'PYT'
+import sys, re
+src, path = sys.argv[1], sys.argv[2]
+m = re.search(r'def stage_bytes\(path, data\):.*?\n(?=\ndef |\n[a-z])', src, re.S)
+import os, tempfile
+exec(m.group(0))
+os.replace(stage_bytes(path, b'restored'), path)
+print(open(path, 'rb').read().decode(), oct(os.stat(path).st_mode & 0o777))
+PYT
+)"
+assert_eq 'restore replaces the file atomically, keeping its mode' "$restored" 'restored 0o444'
+
+# A Trash entry that already exists is never nested into or restored from (review round 7).
+mkdir -p "${chrome_root}/Profile 14"
+add_profile 'Profile 14' 'Trashy' 'trashy@corp.test'
+stamp_name="Google Chrome Profile 14 $(date +%Y%m%d-%H%M%S)"
+mkdir -p "${home}/.Trash/${stamp_name}"
+printf keep > "${home}/.Trash/${stamp_name}/old"
+run delete trashy@corp.test --yes
+assert_exit_0 'delete works when a same-named Trash entry exists' "$rc"
+assert_eq 'the older Trash entry is untouched' "$(cat "${home}/.Trash/${stamp_name}/old")" keep
+if [[ ! -e "${home}/.Trash/${stamp_name}/Profile 14" ]]; then pass_case 'and the profile was not nested inside it'; else fail_case 'and the profile was not nested inside it'; fi
+
+# A failed rename after a confirmed quit still reopens the browser.
+printf '{not json' > "${chrome_root}/Profile 13/Preferences"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename atom@corp.test 'Atom 4' --yes
+assert_contains 'the browser was reopened on that profile even though the edit failed' \
+    "$(grep -x 'open|-na|Google Chrome|--args|--profile-directory=Profile 13' "${work}/open.log" || true)" \
+    'open|-na|Google Chrome|--args|--profile-directory=Profile 13'
+assert_exit_nonzero 'a failed edit is an error, not a manual-rename detour' "$rc"
+assert_not_contains 'and it does not open the settings guide' "$(cat "${work}/open.log")" 'manageProfile'
+assert_not_contains 'nor print the manual steps' "$out" 'Cmd-Q'
+rm -f "${work}/running"
+
+# The only-profile rule is applied again on the list as it is after shutdown (review round 6): the
+# python side refuses when one profile is left, even if the earlier shell-side check passed.
+only_home="${work}/only-home"
+only_root="${only_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${only_root}/Solo"
+printf '{"profile":{"info_cache":{"Solo":{"name":"Solo","user_name":"solo@corp.test"}}}}' > "${only_root}/Local State"
+py_rc=0
+py_src="$(awk '/^    cat <<.PY.$/ { on = 1; next } /^PY$/ { on = 0 } on' "$tool")"
+python3 -I -c "$py_src" delete "$only_root" Solo 2> /dev/null || py_rc=$?
+assert_eq 'deleting the last profile is refused by the editor itself (exit 3)' "$py_rc" 3
+assert_contains 'and Local State still lists it' "$(cat "${only_root}/Local State")" 'Solo'
+
+# A lock that is still being taken is busy; only a stale one is reclaimed.
+mkdir -p "${lockdir}"
+run rename atom@corp.test 'Atom 5' --yes
+assert_exit_nonzero 'a lock directory without a pid yet is a run that is still starting: busy' "$rc"
+assert_contains 'and it says so' "$out" 'taking'
+touch -t 202001010000 "${lockdir}"
+printf '{"profile":{"name":"Atom"}}' > "${chrome_root}/Profile 13/Preferences"
+run rename atom@corp.test 'Atom 5' --yes
+assert_exit_0 'the same directory left for a while is reclaimed' "$rc"
+if [[ -e "$lockdir" || -e "${lockdir}.stale.$$" ]]; then
+    fail_case 'the lock and its reclaimed leftover are gone'
+else
+    pass_case 'the lock and its reclaimed leftover are gone'
+fi
+
+
+# --- review round 4 -----------------------------------------------------------------------------
+# An older, looser backup is never written to: the new one is built in a private temporary file
+# (descriptor tightened before the first byte) and swapped in whole.
+if grep -q 'os.fchmod(bfd, 0o600)' "${root}/browser_profile"; then
+    pass_case 'the backup descriptor is tightened before anything is written'
+else
+    fail_case 'the backup descriptor is tightened before anything is written'
+fi
+chmod 644 "${chrome_root}/Local State.init-files.bak"
+run rename o.connor@corp.test 'Twin 9' --yes
+assert_eq 'an older, looser backup ends up private' "$(file_mode "${chrome_root}/Local State.init-files.bak")" 600
+
+# A lock written on another host is never judged by a local pid check.
+mkdir -p "$lockdir"
+printf 'some-other-host 99999\n' > "${lockdir}/pid"
+run rename o.connor@corp.test 'Twin 10' --yes
+assert_exit_nonzero 'a lock from another host is refused, not reclaimed' "$rc"
+assert_contains 'the refusal names that host' "$out" 'some-other-host'
+assert_contains 'and says how to clear it' "$out" "remove ${lockdir}"
+if [[ -d "$lockdir" ]]; then pass_case 'the foreign lock is left in place'; else fail_case 'the foreign lock is left in place'; fi
+rm -rf "$lockdir"
+
+# Delete counts only folders that exist (review round 9): a cached entry without a folder is not
+# a profile left behind.
+ghost_home="${work}/ghost-home"
+ghost_root="${ghost_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${ghost_root}/Real" "${ghost_root}/Default-less"
+python3 -I - "$ghost_root" <<'PYG'
+import json, os, sys
+root = sys.argv[1]
+json.dump({'profile': {'last_used': 'Real', 'info_cache': {
+    'Real': {'name': 'Real', 'user_name': 'real@corp.test'},
+    'Ghost': {'name': 'Ghost', 'user_name': 'ghost@corp.test'}}}}, open(root + '/Local State', 'w'))
+PYG
+py_rc=0
+python3 -I -c "$py_src" delete "$ghost_root" Real 2> /dev/null || py_rc=$?
+assert_eq 'the only profile with a folder is not deleted, though another is cached' "$py_rc" 3
+assert_contains 'and Local State still lists it' "$(cat "${ghost_root}/Local State")" 'Real'
+mkdir -p "${ghost_root}/Other"
+python3 -I - "$ghost_root" <<'PYG'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Other'] = {'name': 'Other', 'user_name': 'other@corp.test'}
+d['profile']['last_used'] = 'Real'
+json.dump(d, open(p, 'w'))
+PYG
+python3 -I -c "$py_src" delete "$ghost_root" Real
+assert_eq 'last_used moves to a profile that exists, not to the folderless one' \
+    "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile"]["last_used"])' "${ghost_root}/Local State")" 'Other'
+
+# A word with ":" in it is cut after the ":" too, since readline breaks words there.
+add_profile 'Profile 16' 'Work:Team' ''
+colon="$(complete_for chrome open 'Work:T')"
+assert_eq 'a name with a colon completes to its tail only' "$colon" 'Team'
+
+# An undo that fails keeps the browser closed and says how to recover (review round 9).
+add_profile 'Profile 17' 'Undo' 'undo@corp.test'
+printf '{"profile":{"name":"Undo"}}' > "${chrome_root}/Profile 17/Preferences"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Makes the rename's undo fail: exit 7 is what the editor reports when it cannot put the list back.
+[[ "\$4" == rename ]] && { echo 'could not undo the change' >&2; exit 7; }
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Undo 2' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed undo fails the rename' "$rc"
+assert_contains 'it says how to recover' "$out" 'Local State.init-files.bak'
+assert_not_contains 'and the browser is not reopened' "$(cat "${work}/open.log")" 'open|-na'
+rm -f "${work}/running"
+
+# A browser started again by something else between the quit and the edit stops the change.
+relaunch="${work}/relaunch"
+mkdir -p "$relaunch"
+cat > "${relaunch}/osascript" <<EOF
+#!/usr/bin/env bash
+printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
+rm -f "${work}/running"
+: > "${work}/quit-done"
+exit 0
+EOF
+cat > "${relaunch}/pgrep" <<EOF
+#!/usr/bin/env bash
+if [[ -e "${work}/quit-done" ]]; then
+    # the first look after the quit (waiting for it to go) sees nothing; the next one sees it back
+    n=\$(cat "${work}/quit-calls" 2> /dev/null || echo 0)
+    echo \$((n + 1)) > "${work}/quit-calls"
+    [[ \$((n + 1)) -ge 2 ]] && echo 4242
+else
+    [[ -e "${work}/running" ]] && echo 4242
+fi
+EOF
+chmod +x "${relaunch}/osascript" "${relaunch}/pgrep"
+printf '{"profile":{"name":"Undo"}}' > "${chrome_root}/Profile 17/Preferences"
+touch "${work}/running"
+rm -f "${work}/quit-done" "${work}/quit-calls"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${relaunch}:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Relaunched' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a browser started again before the edit stops the rename' "$rc"
+assert_contains 'it says so' "$out" 'was started again'
+assert_contains 'and that nothing was changed' "$out" 'nothing was changed'
+run list
+assert_exit_0 'the list still reads' "$rc"
+assert_contains 'and the profile still has its old name' "$(printf '%s\n' "$out" | grep 'undo@corp.test')" 'Undo'
+assert_not_contains 'it did not open the settings guide for a restarted browser' "$(cat "${work}/open.log")" 'manageProfile'
+assert_contains 'it prints the retry command' "$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${relaunch}:${stubs}:${PATH}" "$tool" rename undo@corp.test 'Relaunched' --yes 2>&1 < /dev/null || true)" 'browser_profile --chrome rename'
+rm -f "${work}/running" "${work}/quit-done" "${work}/quit-calls"
+
+# --- review round 10 -----------------------------------------------------------------------
+# Folder identity: the exact spelling wins; a differently cased one only when it is unambiguous.
+case_home="${work}/case-home"
+case_root="${case_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${case_root}/Work" "${case_root}/work" "${case_root}/Solo"
+python3 -I - "$case_root" <<'PYC'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Work': {'name': 'Upper', 'user_name': 'upper@corp.test'},
+    'work': {'name': 'Lower', 'user_name': 'lower@corp.test'},
+    'Solo': {'name': 'Solo', 'user_name': 'solo@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYC
+res_dir() { python3 -I -c "$py_src" resolvedir "$case_root" "$1" 2> /dev/null || echo NONE; }
+assert_eq 'an exact-case folder picks that folder (Work)' "$(res_dir Work)" 'Work'
+assert_eq 'and the other spelling picks the other folder (work)' "$(res_dir work)" 'work'
+assert_eq 'a differently cased spelling of a unique folder still resolves' "$(res_dir SOLO)" 'Solo'
+assert_eq 'an ambiguous differently cased spelling does not guess' "$(res_dir WORK)" 'NONE'
+
+# A lock directory that was replaced after it was first looked at is not moved aside.
+rm -rf "$lockdir" "${lockdir}.reclaim"
+mkdir -p "$lockdir"
+touch -t 202001010000 "$lockdir"
+run rename o.connor@corp.test 'Twin 40' --yes
+assert_exit_0 'an old lock directory with no pid is reclaimed' "$rc"
+rm -rf "$lockdir"
+mkdir -p "$lockdir"
+run rename o.connor@corp.test 'Twin 50' --yes
+assert_not_contains 'a fresh no-pid lock leaks no redirect noise' "$out" 'No such file'
+assert_exit_nonzero 'a fresh lock directory with no pid yet is not reclaimed' "$rc"
+assert_contains 'it is reported as being taken' "$out" 'taking'
+rm -rf "$lockdir"
+
+# The lock directory is replaced between the first look and the reclaim guard: the stat stub gives
+# its inode a different number the second time, as a swap would, and the reclaim must back off.
+mkdir -p "${work}/inostub"
+real_stat="$(command -v stat)"
+cat > "${work}/inostub/stat" <<STUB
+#!/usr/bin/env bash
+case "\$*" in
+    *%i*)
+        c=\$(cat "${work}/ino-count" 2>/dev/null || echo 0); c=\$((c + 1)); echo "\$c" > "${work}/ino-count"
+        echo \$((1000 + c)); exit 0 ;;
+esac
+exec "${real_stat}" "\$@"
+STUB
+chmod +x "${work}/inostub/stat"
+rm -rf "$lockdir" "${lockdir}.reclaim" "${work}/ino-count"
+mkdir -p "$lockdir"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/inostub:${stubs}:${PATH}" "$tool" rename o.connor@corp.test 'Twin 60' --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a lock directory swapped after the first look is not reclaimed' "$rc"
+assert_contains 'and the run says another one took it' "$out" 'just now'
+if [[ -d "$lockdir" ]]; then pass_case 'and the lock directory is left in place'; else fail_case 'and the lock directory is left in place'; fi
+rm -rf "$lockdir" "${lockdir}.reclaim" "${work}/ino-count" "${work}/inostub"
+
+# A folder that cannot be put back keeps the browser closed (review round 10).
+add_profile 'Profile 18' 'Stuck' 'stuck@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Fails the list edit of a delete, and makes the folder impossible to put back.
+if [[ "\$4" == delete ]]; then
+    printf x > "${chrome_root}/Profile 18"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete stuck@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a delete whose folder cannot be put back fails' "$rc"
+assert_contains 'it says the folder is still in the Trash' "$out" 'still in the Trash'
+assert_contains 'and that the browser was left closed' "$out" 'left closed'
+assert_not_contains 'the browser was not reopened' "$(cat "${work}/open.log")" 'open|-na'
+rm -rf "${chrome_root}/Profile 18"
+rm -f "${work}/running"
+
+# Completion: an escaped break character stays inside the word; an unescaped one ends it.
+add_profile 'Profile 19' 'Work;Team' ''
+assert_eq 'an unescaped ; is a word break: only the tail is offered' "$(complete_for chrome open 'Work;T')" 'Team'
+assert_eq 'an escaped ; is part of the word: the whole name is offered, escaped' "$(complete_for chrome open 'Work\;T')" 'Work\;Team'
+assert_eq 'an email after the @ is offered without it (readline keeps the @)' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
+
+# --- review round 11 ----------------------------------------------------------------------
+# Only the browser started on THIS data directory is looked at and signalled: one launched with its
+# own --user-data-dir (a proxy profile) is another instance.
+argv 4242 '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --user-data-dir=/elsewhere/proxy-profile
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Not-Waiting' --yes
+assert_exit_0 'a browser on another data directory does not hold the rename up' "$rc"
+assert_not_contains 'and it is never signalled' "$(cat "${work}/open.log")" 'kill|'
+argv 4242 '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' "--user-data-dir=${chrome_root}"
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Same-Dir' --yes
+assert_contains 'one on this data directory is signalled by pid' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+rm -f "${work}/argv-4242" "${work}/running" "${work}/stubborn"
+
+# Delete: only folders that exist count, BEFORE the browser is closed.
+pre_home="${work}/pre-home"
+pre_root="${pre_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${pre_root}/Real"
+python3 -I - "$pre_root" <<'PYP'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Real': {'name': 'Real', 'user_name': 'real@corp.test'},
+    'Ghost': {'name': 'Ghost', 'user_name': 'ghost@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYP
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$pre_home" PATH="${stubs}:${PATH}" "$tool" delete real@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'the last real profile is refused up front' "$rc"
+assert_contains 'with the reason' "$out" 'only profile'
+assert_not_contains 'and the browser was never asked to quit' "$(cat "${work}/open.log")" 'osascript'
+rm -f "${work}/running"
+
+# A delete whose list edit fails does not nest the saved folder into a recreated one.
+add_profile 'Profile 20' 'Nest' 'nest@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then mkdir -p "${chrome_root}/Profile 20"; exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete nest@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_contains 'an occupied path keeps the saved folder in the Trash' "$out" 'still in the Trash'
+if [[ ! -e "${chrome_root}/Profile 20/Profile 20" ]]; then pass_case 'and nothing is nested into the recreated folder'; else fail_case 'and nothing is nested into the recreated folder'; fi
+rm -rf "${chrome_root}/Profile 20"
+
+# Completion lists keep case-sensitive full paths apart (Work and work, one account).
+dedup_home="${work}/dedup-home"
+dedup_root="${dedup_home}/Library/Application Support/Google/Chrome"
+mkdir -p "${dedup_root}/Work" "${dedup_root}/work"
+python3 -I - "$dedup_root" <<'PYD'
+import json, sys
+json.dump({'profile': {'info_cache': {
+    'Work': {'name': 'A', 'user_name': 'same@corp.test'},
+    'work': {'name': 'B', 'user_name': 'same@corp.test'}}}}, open(sys.argv[1] + '/Local State', 'w'))
+PYD
+dedup_out="$(python3 -I -c "$py_src" complete "$dedup_root")"
+assert_contains 'the first folder is offered by its full path' "$dedup_out" "${dedup_root}/Work"
+assert_contains 'and so is the other one' "$dedup_out" "${dedup_root}/work"
+
+# The sign-in is read once more after the last sleep, even when that sleep ended the wait: the
+# account lands ~1s after the launch, the first read (right after the launch) misses it, the loop
+# sleeps 2s past the 2s deadline, and the read after it must still happen. (--wait 2 and a 1s delay
+# leave a second of margin on both sides of the whole-second SECONDS clock.)
+touch "${work}/simulate-signin-late"
+rm -f "${work}/signin-late-started"
+run new late-user@corp.test --name "late user" --wait 2 --yes
+assert_exit_0 'a sign-in that lands as the wait ends is still seen' "$rc"
+assert_contains 'and the profile is named' "$out" 'Signed in as late-user@corp.test'
+rm -f "${work}/simulate-signin-late" "${work}/signin-late-started"
+
+# When @ is not a word break, readline replaces the whole word, so the typed prefix is kept.
+saved_wb="$COMP_WORDBREAKS"
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+assert_eq 'without @ as a break the whole email is offered' "$(complete_for chrome open 'Me.Work@c')" 'Me.Work@corp.test'
+COMP_WORDBREAKS="$saved_wb"
+assert_eq 'with @ as a break only the tail is offered' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
+
+# A run is not broken by the script file being replaced underneath it (a pasted breakage: "syntax
+# error near unexpected token" printed after the work was done). bash reads a script as it runs, so
+# a file replaced meanwhile is read on from the old byte offset. The copy sleeps in a stubbed `open`,
+# the file is rewritten in place with extra lines on top, and the run must still end cleanly; the
+# same scenario on a copy whose final exit is on its own line must show the failure, so the test can fail.
+live="${work}/live-tool"
+mkdir -p "${live}/lib" "${work}/slowbin"
+cp "${root}/lib/error" "${live}/lib/error"
+cat > "${work}/slowbin/open" <<'SLOW'
+#!/usr/bin/env bash
+sleep 2
+exit 0
+SLOW
+chmod +x "${work}/slowbin/open"
+rm -f "${work}/running"
+live_run()
+{
+    # $1 = script to run, $2 = lines to insert after its first line while it runs
+    cp "$1" "${live}/browser_profile"
+    (
+        OSTYPE=darwin25 HOME="$home" PATH="${work}/slowbin:${stubs}:${PATH}" bash "${live}/browser_profile" > "${work}/live.out" 2>&1
+        echo "exit=$?" >> "${work}/live.out"
+    ) &
+    local pid=$! k
+    sleep 0.7
+    {
+        head -n 1 "$1"
+        for ((k = 0; k < $2; k++)); do printf '# shifted line %d, with a ) and a }\n' "$k"; done
+        tail -n +2 "$1"
+    } > "${live}/browser_profile.new"
+    cat "${live}/browser_profile.new" > "${live}/browser_profile"
+    wait "$pid" || true
+}
+sed '$d' "$tool" > "${live}/old-script"
+printf 'bp_main "$@"\nexit\n' >> "${live}/old-script"
+old_failures=0
+for shift_by in 3 7 29; do
+    live_run "$tool" "$shift_by"
+    assert_contains "the script survives being replaced mid-run (shifted by ${shift_by})" "$(cat "${work}/live.out")" 'exit=0'
+    assert_not_contains "with no syntax error (shifted by ${shift_by})" "$(cat "${work}/live.out")" 'syntax error'
+    live_run "${live}/old-script" "$shift_by"
+    if grep -q 'syntax error' "${work}/live.out"; then old_failures=$((old_failures + 1)); fi
+done
+if [[ "$old_failures" -ge 1 ]]; then
+    pass_case 'an exit on its own line does break under the same replacement (the test can fail)'
+else
+    fail_case 'an exit on its own line does break under the same replacement (the test can fail)'
+fi
+tail -n 1 "$tool" > "${work}/last-line"
+assert_eq 'the script ends with the call and the exit in one line' "$(cat "${work}/last-line")" '{ bp_main "$@"; exit; }'
+
+# --- review round 14: unknown ownership and discovery errors stop the change --------------------
+rm -f "${work}/argv-default"
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Unknown-Owner' --yes
+assert_exit_nonzero 'a browser process whose data directory cannot be told stops the change' "$rc"
+assert_contains 'and says so' "$out" 'cannot tell which data directory'
+assert_not_contains 'nothing is signalled' "$(cat "${work}/open.log")" 'kill|'
+assert_not_contains 'and AppleScript is not used' "$(cat "${work}/open.log")" 'osascript'
+printf '%s\0' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' > "${work}/argv-default"
+rm -f "${work}/running"
+
+# pgrep failing (exit 2) is not "no browser running".
+cp "${stubs}/pgrep" "${work}/pgrep.keep"
+printf '#!/usr/bin/env bash\nexit 2\n' > "${stubs}/pgrep"
+run rename o.connor@corp.test 'Pgrep-Broken' --yes
+assert_exit_nonzero 'a failing pgrep stops the change' "$rc"
+assert_contains 'and says discovery failed' "$out" 'pgrep failed'
+cp "${work}/pgrep.keep" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"
+
+# The folder of a new profile is reserved while the lock is held.
+run new reserve@corp.test --no-signin
+assert_exit_0 'new --no-signin creates the profile' "$rc"
+assert_contains 'the reserved folder exists right after the run' "$(ls "$chrome_root")" 'reserve@corp.test'
+run new reserve@corp.test --no-signin
+assert_exit_0 'a second run for the same account succeeds' "$rc"
+assert_contains 'and chooses the next folder, not the reserved one' "$(last_open)" '--profile-directory=reserve@corp.test-2'
+reserved_n=0
+for d in "${chrome_root}"/reserve@corp.test*; do [[ -d "$d" ]] && reserved_n=$((reserved_n + 1)); done
+assert_eq 'and both folders exist' "$reserved_n" 2
+
+# The rollback / recovery move never nests into a directory that appeared: the atomic rename
+# refuses it and the source is left untouched.
+mv_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+mkdir -p "${work}/mv/src/inner" "${work}/mv/dst"
+mv_rc=0
+python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/dst" >/dev/null 2>&1 || mv_rc=$?
+if [[ "$mv_rc" -ne 0 && ! -e "${work}/mv/dst/src" && -d "${work}/mv/src/inner" ]]; then pass_case 'movenew refuses an existing destination instead of nesting into it'; else fail_case "movenew refuses an existing destination instead of nesting into it (exit ${mv_rc})"; fi
+mv_rc=0
+python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/free" >/dev/null 2>&1 || mv_rc=$?
+# renamex_np exists on macOS only: elsewhere movenew says "not supported here" (3) and moves nothing,
+# which bp_move_new answers by refusing (see below).
+if [[ "$mv_rc" -eq 3 && ! -e "${work}/mv/free" ]]; then
+    pass_case 'and off macOS says "not supported" (3) without moving, which bp_move_new refuses'
+elif [[ "$mv_rc" -eq 0 && -d "${work}/mv/free/inner" && ! -e "${work}/mv/src" ]]; then
+    pass_case 'and moves to a free destination'
+else
+    fail_case "and moves to a free destination (exit ${mv_rc})"
+fi
+rm -rf "${work}/mv"
+
+# Where movenew is "not supported" (3) there is no safe exclusive move: bp_move_new refuses and leaves
+# the source as it is (a check plus mv would leave a window that nests the data). Run through bp_move_new with a python that always answers 3.
+bpmv="$(awk '/^bp_move_new\(\)$/,/^}$/' "$tool")"
+mkdir -p "${work}/fb/src/inner" "${work}/fb/dst"
+fb_run() { # src dst -> exit status of bp_move_new with movenew unsupported
+    # shellcheck disable=SC2329  # bp_py is called by the evaluated bp_move_new
+    ( bp_py() { return 3; }; eval "$bpmv"; bp_move_new "$1" "$2" )
+}
+fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/dst" || fb_rc=$?
+if [[ "$fb_rc" -ne 0 && -d "${work}/fb/src/inner" && ! -e "${work}/fb/dst/src" ]]; then pass_case 'the fallback refuses an existing destination'; else fail_case "the fallback refuses an existing destination (exit ${fb_rc})"; fi
+fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/free" || fb_rc=$?
+if [[ "$fb_rc" -ne 0 && -d "${work}/fb/src/inner" && ! -e "${work}/fb/free" ]]; then pass_case 'and with no exclusive rename it moves nothing at all (fail closed)'; else fail_case "and with no exclusive rename it moves nothing at all (exit ${fb_rc})"; fi
+rm -rf "${work}/fb"
+
+# An unattributable process appearing between the two looks, when this run closed nothing, does not
+# claim the browser was closed by this run.
+touch "${work}/pgrep-flip"
+cp "${stubs}/pgrep" "${work}/pgrep.keep2"
+cat > "${stubs}/pgrep" <<STUB
+#!/usr/bin/env bash
+# First call: nothing runs. Later calls: discovery fails.
+n=\$(cat "${work}/pgrep-n" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "${work}/pgrep-n"
+if [[ "\$n" -le 1 ]]; then exit 1; fi
+exit 2
+STUB
+chmod +x "${stubs}/pgrep"
+rm -f "${work}/pgrep-n" "${work}/running"
+run rename o.connor@corp.test 'Flip' --yes
+assert_exit_nonzero 'discovery failing after a first clean look stops the change' "$rc"
+assert_not_contains 'and does not claim it closed the browser' "$out" 'was closed by this run'
+cp "${work}/pgrep.keep2" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n" "${work}/pgrep-flip"
+
+# --- review round 15 ------------------------------------------------------------------------
+# A reservation made for a launch that failed is released (the folder is empty and ours).
+cp "${stubs}/open" "${work}/open.keep"
+printf '#!/usr/bin/env bash\nexit 1\n' > "${stubs}/open"; chmod +x "${stubs}/open"
+run new nolaunch@corp.test --no-signin
+assert_exit_nonzero 'a failed launch fails new' "$rc"
+if [[ -e "${chrome_root}/nolaunch@corp.test" ]]; then fail_case 'and the unused reservation is released'; else pass_case 'and the unused reservation is released'; fi
+cp "${work}/open.keep" "${stubs}/open"; chmod +x "${stubs}/open"
+
+# A delete of an entry whose folder is already gone says so, not "in the Trash".
+add_profile 'Profile 26' 'Stale' 'stale@corp.test'
+rm -rf "${chrome_root}/Profile 26"
+run delete stale@corp.test --yes
+assert_exit_0 'deleting a stale entry works' "$rc"
+assert_contains 'and says there was no folder to move' "$out" 'stale entry'
+assert_not_contains 'and does not claim a Trash move' "$out" 'folder is in the Trash'
+
+# Recovery: a Local State that is readable but lists no profile at all is not proof of a commit.
+add_profile 'Profile 27' 'Emptied' 'emptied@corp.test'
+add_profile 'Profile 28' 'Keeper' 'keeper@corp.test'
+pend27="${home}/.local/state/init-files/browser-profile.chrome.pending"
+mkdir -p "${home}/.Trash/x27" "${home}/.local/state/init-files"
+printf 'Profile 27\t%s\n' "${home}/.Trash/x27" > "$pend27"
+cp "${chrome_root}/Local State" "${work}/LS.keep27"
+python3 -I -c "import json,sys; p=sys.argv[1]+'/Local State'; d=json.load(open(p)); d['profile']['info_cache']={}; json.dump(d,open(p,'w'))" "$chrome_root"
+run open keeper@corp.test
+assert_exit_nonzero 'an emptied profile cache stops recovery' "$rc"
+if [[ -f "$pend27" ]]; then pass_case 'and keeps the note'; else fail_case 'and keeps the note'; fi
+cp "${work}/LS.keep27" "${chrome_root}/Local State"; rm -f "$pend27"; rm -rf "${home}/.Trash/x27"
+
+# --- review round 16 ------------------------------------------------------------------------
+# --wait / the quit wait are checked as text before arithmetic: a number past 64 bits is refused
+# (or capped), never wrapped to something small.
+run new huge@corp.test --no-signin --wait 18446744073709551616
+assert_exit_nonzero 'new --wait past 64 bits is refused' "$rc"
+assert_contains 'with the limit named' "$out" '86400'
+run new zeros@corp.test --no-signin --wait 0000000000000000000008
+assert_exit_0 'leading zeros are still decimal (008 is eight)' "$rc"
+rm -rf "${chrome_root}/zeros@corp.test"
+
+# A profile whose name starts with a dash is offered by its folder path, never as an option.
+add_profile 'Profile 30' '--edge' ''
+dash_out="$(complete_for chrome open '')"
+assert_not_contains 'no completion starts with a dash' "$(printf '%s\n' "$dash_out" | grep '^-' || true)" '-'
+assert_contains 'the dash-named profile is offered by its folder name, escaped' "$dash_out" 'Profile\ 30'
+
+# The rename editor refuses (exit 8) when the account the caller saw signed in is gone by the time
+# the browser has closed (a browser saves a signed-out state on quit), and changes nothing.
+ed_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+add_profile 'Profile 31' 'Signedout' ''
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 31' 'Renamed' 'signedout@corp.test' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'renaming for an account that is no longer signed in exits 8' "$ed_rc" 8
+assert_not_contains 'and changes nothing' "$(cat "${chrome_root}/Local State")" '"name":"Renamed"'
+add_profile 'Profile 31' 'Signedout' 'signedout@corp.test'
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 31' 'Renamed' 'SignedOut@Corp.Test' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'the same account (any letter case) is renamed' "$ed_rc" 0
+assert_contains 'and Local State has the name' "$(cat "${chrome_root}/Local State")" '"name":"Renamed"'
+add_profile 'Profile 32' 'Free' 'free@corp.test'
+ed_rc=0
+python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 32' 'Free 2' '' > /dev/null 2>&1 || ed_rc=$?
+assert_eq 'with no expected account the rename still works' "$ed_rc" 0
+
+# The Trash entry appears from elsewhere while the profile folder is still in place: nothing moved.
+add_profile 'Profile 33' 'Elsewhere' 'elsewhere@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == movenew ]]; then
+    mkdir -p "\$7"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete elsewhere@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a Trash entry made by someone else fails the delete' "$rc"
+assert_not_contains 'and is not reported as a cut-short move' "$out" 'cut short'
+if [[ -d "${chrome_root}/Profile 33" && ! -f "$pend24" ]]; then pass_case 'and the folder stays with no recovery note'; else fail_case 'and the folder stays with no recovery note'; fi
+rm -f "${work}/pystub/python3" "$pend24"; rm -rf "${chrome_root}/Profile 33" "${home}/.Trash/Google Chrome Profile 33 "*
+
+# The printed commands name the profile after "--", so a name that starts with a dash works in them.
+add_profile 'Profile 34' 'Dashed' 'dashed@corp.test'
+run rename --yes -- 'dashed@corp.test' '-dash-name'
+assert_exit_0 'rename accepts a "--" and a name that starts with a dash' "$rc"
+assert_contains 'and the name is applied' "$(cat "${chrome_root}/Local State")" '"name":"-dash-name"'
+run delete --yes -- 'dashed@corp.test'
+assert_exit_0 'delete accepts a "--" too' "$rc"
+
+# The quit wait: a zero-padded and a non-numeric value still quit the browser (a huge value is capped
+# at 300s by the same text check, not run here: it would wait that long).
+touch "${work}/running" "${work}/stubborn"
+for qw in 0000000000000000000002 abc; do
+    : > "${work}/open.log"
+    rc=0
+    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT="$qw" HOME="$home" PATH="${stubs}:${PATH}" "$tool" rename o.connor@corp.test "QW-${qw: -2}" --yes 2>&1 < /dev/null)" || rc=$?
+    assert_contains "BROWSER_PROFILE_QUIT_WAIT=${qw} still quits the browser" "$(cat "${work}/open.log")" 'kill|-TERM'
+done
+rm -f "${work}/running" "${work}/stubborn"
+
+# The main-process pattern (what pgrep -f is given) covers a browser started from Contents/MacOS by
+# a relative name, and still excludes helpers, other builds and a lookalike path.
+for br in chrome edge; do
+    case "$br" in chrome) app='Google Chrome' ;; edge) app='Microsoft Edge' ;; esac
+    pat="$(awk -v b="$br" '$0 ~ "^        " b "\\)$" {f=1} f && /bp_main_pattern=/ {sub(/^[^=]*=./,""); sub(/.$/,""); print; exit}' "$tool")"
+    while IFS='|' read -r want argv0; do
+        argv0="${argv0//APP/$app}"
+        if printf '%s\n' "$argv0" | grep -Eq "$pat"; then got=match; else got=no; fi
+        assert_eq "${br}: ${want} (${argv0})" "$got" "$([[ "$want" == match* ]] && echo match || echo no)"
+    done <<LIST
+match absolute|/Applications/APP.app/Contents/MacOS/APP
+match relative|./APP
+match bare name|APP
+match with arguments|/Applications/APP.app/Contents/MacOS/APP --x
+no helper|/Applications/APP.app/Contents/Frameworks/APP Helper.app/Contents/MacOS/APP Helper
+no other build|/Applications/APP Canary.app/Contents/MacOS/APP Canary
+no lookalike path|/tmp/x/APP
+LIST
+done
+
+# --- round 18: exact executable name, one fail-closed scan, note written durably ----------------
+canary_rc=0
+argv 5151 './Google Chrome Canary'
+python3 -I -c "$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")" owns "$chrome_root" 5151 'Google Chrome' >/dev/null 2>&1 || canary_rc=$?
+assert_eq 'a longer executable name (a Canary build) is another instance, not this one' "$canary_rc" 1
+argv 5151 './Google Chrome'
+canary_rc=0
+python3 -I -c "$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")" owns "$chrome_root" 5151 'Google Chrome' >/dev/null 2>&1 || canary_rc=$?
+assert_eq 'and the exact name is this instance' "$canary_rc" 0
+rm -f "${work}/argv-5151"
+
+# The final scan keeps an error as "running". The last two looks before an edit are the validating
+# scan and bp_running; the stub answers "nothing running" to the first two calls and then fails, so
+# only bp_running (the third call) sees the error. If it read an error as "closed", the rename would
+# go ahead.
+cp "${stubs}/pgrep" "${work}/pgrep.keep3"
+cat > "${stubs}/pgrep" <<STUB
+#!/usr/bin/env bash
+n=\$(cat "${work}/pgrep-n3" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "${work}/pgrep-n3"
+if [[ "\$n" -le 3 ]]; then exit 1; fi
+exit 2
+STUB
+chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n3" "${work}/running"
+run rename o.connor@corp.test 'Scan-Error' --yes
+assert_exit_nonzero 'an error in the last scan before the edit does not edit' "$rc"
+assert_not_contains 'and the profile was not renamed' "$(cat "${chrome_root}/Local State")" 'Scan-Error'
+cp "${work}/pgrep.keep3" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n3"
+
+# The recovery note is written through the durable writer (content as before, one line).
+add_profile 'Profile 36' 'Durable' 'durable@corp.test'
+run delete durable@corp.test --yes
+assert_exit_0 'a delete with the durable note works' "$rc"
+if [[ ! -e "${home}/.local/state/init-files/browser-profile.chrome.pending" ]]; then pass_case 'and the note is gone after a successful delete'; else fail_case 'and the note is gone after a successful delete'; fi
+wn_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+python3 -I -c "$wn_src" writenote "$chrome_root" "${work}/note.txt" "$(printf 'Profile 9\t/x/y')" 2>/dev/null || true
+assert_eq 'writenote stores the text' "$(cat "${work}/note.txt")" "$(printf 'Profile 9\t/x/y')"
+assert_eq 'and the file is private' "$(file_mode "${work}/note.txt")" 600
+rm -f "${work}/note.txt"
+
+# --- review round 12 ----------------------------------------------------------------------
+# Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
+owns() { # root, then argv after the program -> yes / no (pid 5151)
+    local rt="$1"; shift
+    argv 5151 /A/Chrome "$@"
+    local v=0
+    "$bp_python3" -I -c "$py_src" owns "$rt" 5151 || v=$?
+    case "$v" in 0) echo yes ;; 1) echo no ;; *) echo unknown ;; esac
+}
+bp_python3="$(command -v python3)"
+py_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+R="${work}/R Chrome Dir"; mkdir -p "$R" "${work}/elsewhere"
+ln -sfn "$R" "${work}/link-to-root"
+assert_eq 'no --user-data-dir: the default root, this instance' "$(owns "$R")" yes
+assert_eq 'the exact root' "$(owns "$R" "--user-data-dir=$R")" yes
+assert_eq 'the root with a trailing slash' "$(owns "$R" "--user-data-dir=$R/")" yes
+assert_eq 'the root spelled with /. is the same directory' "$(owns "$R" "--user-data-dir=$R/.")" yes
+assert_eq 'a symlink to the root is the same directory' "$(owns "$R" "--user-data-dir=${work}/link-to-root")" yes
+assert_eq 'the root followed by another switch' "$(owns "$R" "--user-data-dir=$R" --no-first-run)" yes
+assert_eq 'the root followed by a URL' "$(owns "$R" "--user-data-dir=$R" https://example.test)" yes
+assert_eq 'a sibling that merely starts with the root is another instance' "$(owns "$R" "--user-data-dir=$R-proxy")" no
+assert_eq 'root + space + Proxy is another instance (argument boundary kept)' "$(owns "$R" "--user-data-dir=$R Proxy")" no
+assert_eq 'another directory is another instance' "$(owns "$R" "--user-data-dir=${work}/elsewhere" --proxy-server=x)" no
+assert_eq 'URL text that holds the flag is not the flag' "$(owns "$R" 'https://example.test/?--user-data-dir=/elsewhere')" yes
+assert_eq 'the space form is not a Chromium switch value: the default root' "$(owns "$R" --user-data-dir "${work}/elsewhere")" yes
+assert_eq 'a relative directory is not guessed at: unknown' "$(owns "$R" '--user-data-dir=elsewhere')" unknown
+swapped="$(printf '%s' "$R" | tr 'a-zA-Z' 'A-Za-z')"
+if [[ -d "$swapped" ]]; then
+    assert_eq 'the same directory spelled with other letter case is this instance' "$(owns "$R" "--user-data-dir=$swapped")" yes
+fi
+# Chromium also takes a single-dash switch, and stops reading switches at a bare "--".
+assert_eq 'a single-dash -user-data-dir is read too (another directory)' "$(owns "$R" "-user-data-dir=${work}/elsewhere")" no
+assert_eq 'a single-dash -user-data-dir naming the root is this instance' "$(owns "$R" "-user-data-dir=$R")" yes
+assert_eq 'a switch after the "--" terminator is not a switch' "$(owns "$R" -- "--user-data-dir=${work}/elsewhere")" yes
+
+rm -f "${work}/argv-5151"
+mv "${work}/argv-default" "${work}/argv-default.keep"
+assert_eq 'arguments that cannot be read are unknown, not this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 >/dev/null 2>&1; case $? in 0) echo yes;; 1) echo no;; *) echo unknown;; esac)" unknown
+mv "${work}/argv-default.keep" "${work}/argv-default"
+
+# With another instance running, the graceful quit by app name is left out (it would reach both).
+argv 4343 '/A/Google Chrome' --user-data-dir=/elsewhere/proxy
+echo 4343 > "${work}/other-pid"
+touch "${work}/running" "${work}/stubborn"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Two-Instances' --yes
+assert_not_contains 'AppleScript is not used while another instance of the app runs' "$(cat "${work}/open.log")" 'osascript'
+assert_contains 'only this data directory pid is signalled' "$(cat "${work}/open.log")" 'kill|-TERM 4242'
+assert_not_contains 'and the other instance is not' "$(cat "${work}/open.log")" 'kill|-TERM 4343'
+rm -f "${work}/argv-4343" "${work}/other-pid" "${work}/running" "${work}/stubborn"
+
+# A browser whose command line only CONTAINS the flag text (a URL) still counts as running.
+argv 4242 '/A/Google Chrome' 'https://example.test/?--user-data-dir=/elsewhere'
+touch "${work}/running"
+: > "${work}/open.log"
+run rename o.connor@corp.test 'Url-Flag' --yes
+assert_contains 'a URL holding the flag text does not hide a running browser' "$(cat "${work}/open.log")" 'osascript'
+rm -f "${work}/argv-4242" "${work}/running"
+
+# An interrupted delete is recovered by the next run, before anything else (also `open`).
+add_profile 'Profile 21' 'Crash' 'crash@corp.test'
+pend="${home}/.local/state/init-files/browser-profile.chrome.pending"
+mkdir -p "${home}/.Trash" "${home}/.local/state/init-files"
+mv "${chrome_root}/Profile 21" "${home}/.Trash/Google Chrome Profile 21 crashed"
+printf 'Profile 21\t%s\n' "${home}/.Trash/Google Chrome Profile 21 crashed" > "$pend"
+rm -f "${work}/running"
+run open crash@corp.test
+assert_exit_0 'a run after an interrupted delete still works' "$rc"
+assert_contains 'it says it put the folder back' "$out" 'put back from the Trash'
+if [[ -d "${chrome_root}/Profile 21" && ! -e "$pend" ]]; then pass_case 'the folder is back and the note is gone'; else fail_case 'the folder is back and the note is gone'; fi
+
+# If the list edit had been done, the note is obsolete and the Trash copy stays.
+mkdir -p "${home}/.Trash/Google Chrome Gone 1"
+printf 'GoneProfile\t%s\n' "${home}/.Trash/Google Chrome Gone 1" > "$pend"
+run open crash@corp.test
+assert_exit_0 'a note for a profile the list no longer names is dropped' "$rc"
+if [[ ! -e "$pend" && -d "${home}/.Trash/Google Chrome Gone 1" ]]; then pass_case 'and the Trash copy is left alone'; else fail_case 'and the Trash copy is left alone'; fi
+
+# A folder that cannot be put back stops the next run, with where it is.
+mkdir -p "${home}/.Trash/Google Chrome Stuck 1"
+python3 -I - "$chrome_root" <<'PYS'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Stuck21'] = {'name': 'Stuck', 'user_name': 'stuck21@corp.test'}
+json.dump(d, open(p, 'w'))
+PYS
+mkdir -p "${chrome_root}/Stuck21"
+printf 'Stuck21\t%s\n' "${home}/.Trash/Google Chrome Stuck 1" > "$pend"
+run open crash@corp.test
+assert_exit_nonzero 'a profile folder that exists again keeps the note and stops' "$rc"
+if [[ -f "$pend" ]]; then pass_case 'the note is kept'; else fail_case 'the note is kept'; fi
+
+rm -f "$pend"
+rm -rf "${chrome_root}/Stuck21"
+
+# Neither the folder nor the Trash copy exists any more: the note stays and the run stops.
+python3 -I - "$chrome_root" <<'PYS'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Lost22'] = {'name': 'Lost', 'user_name': 'lost22@corp.test'}
+json.dump(d, open(p, 'w'))
+PYS
+printf 'Lost22\t%s\n' "${home}/.Trash/Google Chrome Lost 1" > "$pend"
+run open crash@corp.test
+assert_exit_nonzero 'a delete whose folder is in neither place stops' "$rc"
+if [[ -f "$pend" ]]; then pass_case 'and keeps the note'; else fail_case 'and keeps the note'; fi
+rm -f "$pend"
+
+# Local State missing after an interrupted delete: the note stays until it is restored.
+mkdir -p "${home}/.Trash/Google Chrome Nols 1"
+cp "${chrome_root}/Local State" "${work}/Local State.keep"
+rm -f "${chrome_root}/Local State"
+printf 'Nols23\t%s\n' "${home}/.Trash/Google Chrome Nols 1" > "$pend"
+run open crash@corp.test
+assert_exit_nonzero 'a missing Local State stops the recovery' "$rc"
+if [[ -f "$pend" ]]; then pass_case 'and keeps the note (missing list)'; else fail_case 'and keeps the note (missing list)'; fi
+cp "${work}/Local State.keep" "${chrome_root}/Local State"
+rm -f "$pend"
+
+# A profile name with shell syntax in it is escaped for the quote context it completes in, so
+# choosing it never runs anything (review round 8).
+# shellcheck disable=SC2016  # the $( ) is the point: it must stay literal
+add_profile 'Profile 15' 'Cost $(touch PWNED)' ''
+for q in '"' "'" ''; do
+    reply="$(complete_for chrome open "${q}Cost")"
+    case "$q" in
+        '"') line="printf %s \"${reply}\"" ;;
+        "'") line="printf %s '${reply}'" ;;
+        *) line="printf %s ${reply}" ;;
+    esac
+    got="$(cd "$work" && eval "$line")"
+    # shellcheck disable=SC2016  # literal on purpose
+    assert_eq "a name with \$( ) completes to itself in the [${q}] context" "$got" 'Cost $(touch PWNED)'
+    if [[ ! -e "${work}/PWNED" ]]; then pass_case "and nothing ran in the [${q}] context"; else fail_case "and nothing ran in the [${q}] context"; fi
+done
+
+test_summary

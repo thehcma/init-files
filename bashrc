@@ -1841,6 +1841,170 @@ function applypatch()
     "$init_tool_patch" -p0 -l --ignore-whitespace < "$@"
 }
 
+# Open Chrome / Edge on a profile picked by the account signed in to it, list / create / rename
+# profiles (macOS only; see browser_profile). chrome and edge below preset the browser.
+function browser_profile()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile" "$@"
+}
+
+# Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY: each
+# without its first ${#keep} characters (the part of the word readline does not replace; by length,
+# because the match above ignored case), then shell-escaped for the quote context it is in.
+# Reads cur / quote / keep / line of its caller.
+function _init_files_browser_profile_reply()
+{
+    # Escaped one character at a time: pattern substitution treats quotes, backslashes and & in the
+    # replacement differently across Bash 3.2, 4.x compat levels and 5.2+, so it is not used here.
+    local sq="'" bs=$'\\' dq='"' dollar='$' bt='`' ch out i
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        line="${line:${#keep}}"
+        case "$quote" in
+            # Inside double quotes the shell still expands \ " $ and `, so a profile named
+            # Cost $(cmd) must not reach the line as a command substitution.
+            '"')
+                out=""
+                for ((i = 0; i < ${#line}; i++)); do
+                    ch="${line:i:1}"
+                    case "$ch" in
+                        "$bs" | "$dq" | "$dollar" | "$bt") out="${out}${bs}${ch}" ;;
+                        *) out="${out}${ch}" ;;
+                    esac
+                done
+                COMPREPLY+=("$out")
+                ;;
+            # Inside single quotes nothing is special except the quote itself: close, escape, reopen.
+            "'")
+                out=""
+                for ((i = 0; i < ${#line}; i++)); do
+                    ch="${line:i:1}"
+                    if [[ "$ch" == "$sq" ]]; then out="${out}${sq}${bs}${sq}${sq}"; else out="${out}${ch}"; fi
+                done
+                COMPREPLY+=("$out")
+                ;;
+            *) COMPREPLY+=("$(printf '%q' "$line")") ;;
+        esac
+    done < <("$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
+}
+
+# Completion for browser_profile / chrome / edge: the actions first, then (after open / rename /
+# delete) profiles by the account email signed in to them (name, then directory, for profiles with none). Bash 3.2-safe.
+function _init_files_browser_profile_complete()
+{
+    local cmd="${COMP_WORDS[0]}"
+    local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}"
+    local -a words=() pos=()
+    local list=""
+
+    COMPREPLY=()
+    # Readline breaks words at "@" (COMP_WORDBREAKS), which would cut an email in two, so the line up
+    # to the cursor is split here instead: on blanks outside quotes. cur is the word under the cursor.
+    line="${COMP_LINE:0:COMP_POINT}"
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [[ -n "$q" ]]; then
+            cur+="$c"
+            [[ "$c" == "$q" ]] && q=""
+        elif [[ "$c" == "$bslash" ]]; then
+            # An escaped character (the "\ " in Side\ Project, which this completion inserts itself)
+            # is part of the word, as the character it stands for.
+            i=$((i + 1))
+            cur+="${line:i:1}"
+            started=1
+        elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
+            if [[ "$started" -eq 1 ]]; then
+                words+=("$cur")
+                cur=""
+                started=0
+                lastbreak=0
+            fi
+        else
+            [[ "$c" == '"' || "$c" == "'" ]] && q="$c"
+            cur+="$c"
+            started=1
+            # Readline breaks the word at an UNescaped break character only (an escaped one, as in
+            # Work\;Team, stays inside the word it replaces), so the span is noted as it is read.
+            if [[ -z "$q" && "$c" != '"' && "$c" != "'" && "$wb" == *"$c"* ]]; then
+                lastbreak=${#cur}
+            fi
+        fi
+    done
+    [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
+    [[ "$cmd" == edge ]] && { browser=edge; other=chrome; }
+    for ((i = 1; i < ${#words[@]}; i++)); do
+        w="${words[i]}"
+        case "$w" in
+            --chrome) browser=chrome; other=edge ;;
+            --edge) browser=edge; other=chrome ;;
+            --name | --wait) i=$((i + 1)) ;;
+            -*) ;;
+            *) pos+=("$w") ;;
+        esac
+    done
+    if [[ "$cur" == [\"\']* ]]; then
+        quote="${cur:0:1}"
+        cur="${cur:1}"
+    fi
+    # Readline replaces only what follows the last word-break character ("@" here, and whatever
+    # COMP_WORDBREAKS holds, ":" by default) of an unquoted word; an open quote protects them, so
+    # there it replaces the whole word. Candidates are cut after that prefix.
+    if [[ -z "$quote" ]]; then
+        keep="${cur:0:lastbreak}"
+    fi
+
+    case "${pos[0]:-}" in
+        "")
+            # First word: the actions only (the bare `chrome EMAIL` form still works, but the
+            # explicit `open` is what completes the emails).
+            if [[ "$cur" == -* ]]; then
+                list='--chrome --edge --help'
+            else
+                list='list new rename open delete help'
+            fi
+            ;;
+        list) list='--accounts --complete --chrome --edge' ;;
+        new)
+            if [[ "$cur" == -* ]]; then
+                list='--name --no-signin --wait --yes --chrome --edge'
+            elif [[ "$prev" != --name && "$prev" != --wait && ${#pos[@]} -eq 1 ]]; then
+                # Offer the accounts already signed in to the other browser: the common case.
+                _init_files_browser_profile_reply "$script" "--$other" list --accounts
+            fi
+            ;;
+        delete)
+            if [[ "$cur" == -* ]]; then
+                list='--yes --chrome --edge'
+            elif [[ ${#pos[@]} -eq 1 ]]; then
+                _init_files_browser_profile_reply "$script" "--$browser" list --complete
+            fi
+            ;;
+        rename)
+            if [[ "$cur" == -* ]]; then
+                list='--yes --chrome --edge'
+            elif [[ ${#pos[@]} -eq 1 ]]; then
+                _init_files_browser_profile_reply "$script" "--$browser" list --complete
+            elif [[ ${#pos[@]} -eq 2 ]]; then
+                _init_files_browser_profile_reply "$script" "--$browser" list --accounts
+            fi
+            ;;
+        open)
+            if [[ "$cur" == -* ]]; then
+                list='--chrome --edge'
+            elif [[ ${#pos[@]} -eq 1 ]]; then
+                _init_files_browser_profile_reply "$script" "--$browser" list --complete
+            fi
+            ;;
+        *) ;;
+    esac
+    if [[ -n "$list" ]]; then
+        # shellcheck disable=SC2207
+        COMPREPLY=($(compgen -W "$list" -- "$cur"))
+    fi
+    return 0
+}
+
 
 function bt()
 {
@@ -2750,6 +2914,18 @@ function check_tool_versions()
 
     printf '%s' "$report"
     _tool_version_finish_report_print "$pending_tool_count"
+}
+
+# Google Chrome on a profile chosen by its signed-in account: chrome EMAIL [URL...] (macOS; on
+# Linux the alias of the same name launches the binary instead). See browser_profile.
+function chrome()
+{
+    # Off macOS this is not ours: keep whatever `chrome` the PATH provides.
+    if ! _init_is_darwin; then
+        command chrome "$@"
+        return
+    fi
+    browser_profile --chrome "$@"
 }
 
 function _init_files_copilot_run()
@@ -3749,6 +3925,16 @@ EOF
     fi
 
     /bin/rm -rf -- "$extract_dir" "${target}.tar"
+}
+
+# Microsoft Edge on a profile chosen by its signed-in account: edge EMAIL [URL...] (macOS only).
+function edge()
+{
+    if ! _init_is_darwin; then
+        command edge "$@"
+        return
+    fi
+    browser_profile --edge "$@"
 }
 
 function bash_completion_install_hint()
@@ -14226,6 +14412,10 @@ if [[ $- == *i* ]]; then
     complete -o filenames -F _cda cda
     complete -o filenames -F _cdb cdb
     complete -o filenames -F _cdh cdh
+    # Functions, not binaries: bind the profile completer explicitly (macOS only, like the tool).
+    if _init_is_darwin && type _init_files_browser_profile_complete > /dev/null 2>&1; then
+        complete -o default -F _init_files_browser_profile_complete browser_profile chrome edge
+    fi
     # agent is a bash function wrapping the CLI; bind our completer explicitly.
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent

@@ -1,0 +1,1477 @@
+#!/usr/bin/env bash
+# browser_profile — open Chrome / Edge on a profile picked by the account signed in to it, list
+# the profiles, create one for an account, and rename one. macOS only (fails closed elsewhere).
+# The email is the handle: every PROFILE argument matches the exact account, then the exact folder, then the exact
+# profile name, then the looser (case / prefix) matches. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
+# carry its shell completion. See README.md ("Browser profiles").
+# shellcheck disable=SC2317,SC2329  # functions run indirectly (bp_with_browser_closed "$@", the EXIT trap),
+# which the final `; exit` makes shellcheck read as unreachable / never invoked (SC2329 in 0.11)
+set -euo pipefail
+
+bp_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly bp_script_dir
+# shellcheck disable=SC1091
+. "${bp_script_dir}/lib/error"
+
+readonly bp_default_wait=600
+
+bp_usage()
+{
+    cat <<'EOF'
+Usage: browser_profile [--chrome|--edge] [PROFILE [BROWSER-ARGS...]]
+       browser_profile [--chrome|--edge] ACTION ...
+
+Open Chrome (default) or Edge on a profile, chosen by the account signed in to it.
+PROFILE is the account email, an unambiguous start or part of it, the profile name, or the profile
+folder (Default, Profile 3, or the full path `list` prints). Everything after PROFILE is handed to the browser unchanged
+(URLs, --incognito, ...). With no PROFILE the browser opens on its last-used profile.
+
+  open PROFILE [ARGS...]   the same as the bare form (use it when a profile is named like an action)
+  list [--accounts|--complete]
+                           account, name and full folder path of every profile (a folder that is
+                           listed but gone is marked); --accounts prints just the emails,
+                           --complete one completion candidate per line
+  new ACCOUNT [--name NAME] [--no-signin] [--wait SECONDS] [--yes]
+                           create a profile for ACCOUNT (an email; its folder is named after it, sanitized:
+                           lower case, safe characters only): open it, open the browser's
+                           sign-in page with the email prefilled, wait for you to finish (the
+                           browser has no way to sign in without you), then name the profile NAME
+                           (default: the email). Naming needs the browser closed, so it asks first
+  rename PROFILE NAME [--yes]
+                           rename a profile; quits the browser (asking first), edits its profile
+                           list, and reopens it on that profile. The browser rewrites that list
+                           when it exits, so it must close entirely (all windows, every profile)
+                           for the edit to stick. If it cannot be closed, the tool opens the
+                           browser's profile settings on that profile and says what to click
+  delete PROFILE [--yes]   remove a profile from the browser and move its folder to the Trash
+                           (asks first; closes the whole browser like rename, then reopens it on
+                           its last-used profile; never the Default profile)
+
+Options:
+      --chrome            Google Chrome (default)
+      --edge              Microsoft Edge
+      --yes               answer the questions (quit the browser, delete) with yes
+      --wait SECONDS      with new: how long to wait for the sign-in (default: 600)
+      --no-signin         with new: only create and open the profile
+  -h, --help              this help
+
+Examples:
+  chrome me@example.com https://github.com     # the profile signed in as me@example.com
+  edge new me@brk.example --name "me @ BRK"
+  browser_profile --edge list
+EOF
+}
+
+# --- output ---------------------------------------------------------------------------------------
+# One line per step, labelled fields indented under it, commands on their own indented line. Colour
+# (lib/error: a terminal, not NO_COLOR) is only decoration: every word is the same without it.
+# bp_fd picks the stream (1 = stdout, 2 = stderr); the guidance functions set it to 2.
+
+bp_fd=1
+
+# Colour is decided once per stream, here, not per call: inside $(...) stdout is a pipe, so a
+# per-call "is it a terminal" check would never colour anything written to stdout.
+bp_color_1=0
+bp_color_2=0
+if init_files_use_color 1; then bp_color_1=1; fi
+if init_files_use_color 2; then bp_color_2=1; fi
+
+# bp_paint FD CODE TEXT: TEXT in the SGR CODE when stream FD (1 or 2) takes colour.
+bp_paint()
+{
+    local on="$bp_color_2"
+    [[ "$1" != 1 ]] || on="$bp_color_1"
+    if [[ "$on" -eq 1 ]]; then
+        printf '\033[%sm%s\033[0m' "$2" "$3"
+    else
+        printf '%s' "$3"
+    fi
+}
+
+bp_step()
+{
+    printf '%s %s\n' "$(bp_paint "$bp_fd" '1;36' '▸')" "$(bp_paint "$bp_fd" 1 "$*")" >&"$bp_fd"
+}
+
+bp_ok()
+{
+    printf '%s %s\n' "$(bp_paint "$bp_fd" '1;32' '✓')" "$*" >&"$bp_fd"
+}
+
+bp_warn()
+{
+    printf '%s %s\n' "$(bp_paint "$bp_fd" '1;33' '!')" "$(bp_paint "$bp_fd" 1 "$*")" >&"$bp_fd"
+}
+
+bp_note()
+{
+    printf '%s %s\n' "$(bp_paint "$bp_fd" 2 '·')" "$(bp_paint "$bp_fd" 2 "$*")" >&"$bp_fd"
+}
+
+# A label / value pair under a step.
+bp_field()
+{
+    printf '    %s  %s\n' "$(bp_paint "$bp_fd" 2 "$(printf '%-8s' "$1")")" "$2" >&"$bp_fd"
+}
+
+# A command to copy, on its own line.
+bp_cmd()
+{
+    printf '    %s %s\n' "$(bp_paint "$bp_fd" 2 '$')" "$(bp_paint "$bp_fd" 36 "$*")" >&"$bp_fd"
+}
+
+# The [Y/n] / [y/N] hint with the default answer in bold, the other dim (stderr: where read -p prints).
+bp_yn_hint()
+{
+    if [[ "$1" == y ]]; then
+        printf '%s%s%s' "$(bp_paint 2 2 '[')" "$(bp_paint 2 '1;32' 'Y')" "$(bp_paint 2 2 '/n]')"
+    else
+        printf '%s%s%s' "$(bp_paint 2 2 '[y/')" "$(bp_paint 2 '1;33' 'N')" "$(bp_paint 2 2 ']')"
+    fi
+}
+
+# Shell-quotes one word for a command we print, so it can be pasted: as is when it is plain,
+# else in single quotes ("Profile 3" -> 'Profile 3', a name with a quote -> '...'\\''...').
+bp_q()
+{
+    local s="$1" esc="'\\''"
+    if [[ "$s" =~ ^[A-Za-z0-9@._+:/=-]+$ ]]; then
+        printf '%s' "$s"
+    else
+        printf "'%s'" "${s//\'/$esc}"
+    fi
+}
+
+# --- browser table -------------------------------------------------------------------------------
+
+bp_browser=chrome
+bp_app=""
+bp_root=""
+bp_signin_url_prefix=""
+bp_main_pattern=""
+bp_settings_url=""
+bp_settings_steps=""
+
+# Sets the per-browser globals. Chrome and Edge share the --profile-directory flag and the
+# Local State layout, so everything else is browser-independent.
+bp_select_browser()
+{
+    case "$1" in
+        chrome)
+            bp_app="Google Chrome"
+            bp_root="${HOME}/Library/Application Support/Google/Chrome"
+            bp_signin_url_prefix="https://accounts.google.com/ServiceLogin?Email="
+            # Absolute, or started from Contents/MacOS as ./Google\ Chrome or by its bare name.
+            bp_main_pattern='^((/.*/Google Chrome\.app/Contents/MacOS/)|(\./))?Google Chrome( |$)'
+            bp_settings_url="chrome://settings/manageProfile"
+            bp_settings_steps="In the Chrome tab that opened, click the name field under \"Customize your Chrome profile\", type the new name and press Enter."
+            ;;
+        edge)
+            bp_app="Microsoft Edge"
+            bp_root="${HOME}/Library/Application Support/Microsoft Edge"
+            bp_signin_url_prefix="https://login.microsoftonline.com/?login_hint="
+            bp_main_pattern='^((/.*/Microsoft Edge\.app/Contents/MacOS/)|(\./))?Microsoft Edge( |$)'
+            bp_settings_url="edge://settings/profiles"
+            bp_settings_steps="In the Edge tab that opened, find this profile's card, choose Edit, type the new name and Save."
+            ;;
+        *) init_files_die "unknown browser: $1" ;;
+    esac
+    bp_browser="$1"
+}
+
+# --- profile data (Local State) --------------------------------------------------------------------
+# JSON is read and written by python3 (macOS ships one with the Command Line Tools, which this
+# repo already requires for git). One embedded program, one mode per call.
+
+bp_python=""
+
+bp_find_python()
+{
+    [[ -n "$bp_python" ]] && return 0
+    bp_python="$(command -v python3 2>/dev/null || true)"
+    [[ -n "$bp_python" ]] || init_files_die "python3 not found (needed to read the browser's profile list)"
+}
+
+bp_py_src=$(
+    cat <<'PY'
+import json, os, re, sys, tempfile
+
+def clean(s):
+    return re.sub(r'[\t\r\n]+', ' ', s or '')
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+
+def write_json(path, obj):
+    # Atomic, same mode as before, compact like the browser writes it. <file>.init-files.bak is the
+    # file as it was just before this edit, so restoring it (browser closed) undoes exactly this edit.
+    st = os.stat(path)
+    bak = path + '.init-files.bak'
+    # Private from the first byte (the caller's umask would make it world-readable), also when an
+    # older backup exists with a looser mode.
+    # Built beside the old backup and swapped in whole, so a failed copy never leaves the previous
+    # edit's recovery file empty or partial.
+    bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bpbak.')
+    try:
+        os.fchmod(bfd, 0o600)  # before the first byte
+        with os.fdopen(bfd, 'wb') as dst, open(path, 'rb') as src:
+            dst.write(src.read())
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(btmp, bak)
+    except BaseException:
+        if os.path.exists(btmp):
+            os.unlink(btmp)
+        raise
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, separators=(',', ':'), ensure_ascii=False)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+def stage_bytes(path, data):
+    # Writes DATA to a temporary file next to PATH, with PATH's mode, and returns its name. Done
+    # before a change is committed, so that undoing it is only an atomic os.replace that needs no
+    # new space and cannot leave a truncated file behind.
+    st = os.stat(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.chmod(tmp, st.st_mode & 0o777)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return tmp
+
+def order(d):
+    m = re.fullmatch(r'Profile (\d+)', d)
+    return (d != 'Default', int(m.group(1)) if m else 10 ** 9, d)
+
+def profiles(root):
+    cache = read_json(os.path.join(root, 'Local State')).get('profile', {}).get('info_cache', {})
+    rows = [(d, clean(v.get('name')), clean(v.get('user_name'))) for d, v in cache.items()]
+    rows.sort(key=lambda r: order(r[0]))
+    return rows
+
+def resolve(ps, query):
+    # ('ok', dir) | ('amb', rows) | ('none', None). Exact matches (account, folder, name) come
+    # before the fuzzy ones (start or part of an account, part of a name), so a profile named "Work"
+    # is not shadowed by another one signed in as work@example.com.
+    q = query.lower()
+    steps = [
+        lambda p: p[2].lower() == q,
+        lambda p: p[0].lower() == q,
+        lambda p: p[1].lower() == q,
+        lambda p: p[2] != '' and p[2].lower().startswith(q),
+        lambda p: p[2] != '' and q in p[2].lower(),
+        lambda p: q in p[1].lower(),
+    ]
+    for test in steps:
+        hits = [p for p in ps if test(p)]
+        if len(hits) == 1:
+            return 'ok', hits[0][0]
+        if len(hits) > 1:
+            return 'amb', hits
+    return 'none', None
+
+mode, root = sys.argv[1], sys.argv[2]
+
+if mode == 'list':
+    for r in profiles(root):
+        print('\t'.join(r))
+
+elif mode == 'resolve':
+    kind, res = resolve(profiles(root), sys.argv[3])
+    if kind == 'ok':
+        print(res)
+        sys.exit(0)
+    if kind == 'amb':
+        for h in res:
+            print('\t'.join(h))
+        sys.exit(2)
+    sys.exit(1)
+
+elif mode == 'complete':
+    # Completion candidates, each checked against the resolver: a candidate is offered only if it
+    # selects its own profile; otherwise that profile is offered by its full folder path (which
+    # always means exactly that folder). So Tab never proposes a word that opens another profile.
+    seen = set()
+    ps = profiles(root)
+
+    def offer(cand, d):
+        kind, res = resolve(ps, cand)
+        return kind == 'ok' and res == d
+
+    for d, name, email in ps:
+        cands = []
+        if email:
+            cands.append(email)
+        else:
+            if name and not re.fullmatch(r'Profile \d+', name):
+                cands.append(name)
+            cands.append(d)
+        # A word starting with "-" would be read as an option by chrome / edge / rename / delete:
+        # that profile is offered by its folder path instead.
+        good = [c for c in cands if not c.startswith('-') and offer(c, d)]
+        if not good:
+            good = [os.path.join(root, d)]
+        for c in good:
+            # Emails and names fold case; a full folder path does not (Work and work can both exist).
+            key = c if c.startswith(root + os.sep) else c.lower()
+            if key not in seen:
+                seen.add(key)
+                print(c)
+
+elif mode == 'resolvedir':
+    # An explicit folder (e.g. the full path `list` prints): exact folder identity, never an account
+    # or name match: a folder named after one account can sit beside a profile signed in as another.
+    q = sys.argv[3]
+    names = [r[0] for r in profiles(root)]
+    if q in names:
+        print(q)
+        sys.exit(0)
+    # A case-insensitive volume folds case, a case-sensitive one can hold Work and work side by
+    # side: the exact spelling wins, and a differently cased one only when it is unambiguous.
+    folded = [n for n in names if n.lower() == q.lower()]
+    if len(folded) == 1:
+        print(folded[0])
+        sys.exit(0)
+    sys.exit(1)
+
+elif mode == 'nextdir':
+    # The folder is named after the account: readable on disk and in `list`. Lower-cased (the
+    # filesystem folds case, so two spellings would be one folder), anything outside a small safe
+    # set becomes "_", never a leading "." or "-"; a taken name (in the list or on disk, any case)
+    # gets -2, -3, ...
+    base = re.sub(r'[^a-z0-9@._+-]', '_', sys.argv[3].lower()).lstrip('.-')[:100] or 'profile'
+    taken = set(n.lower() for n in [r[0] for r in profiles(root)])
+    try:
+        taken |= set(n.lower() for n in os.listdir(root))
+    except OSError:
+        pass
+    name, n = base, 1
+    while name.lower() in taken:
+        n += 1
+        name = '%s-%d' % (base, n)
+    print(name)
+
+elif mode == 'account':
+    for r in profiles(root):
+        if r[0] == sys.argv[3]:
+            print(r[2])
+            sys.exit(0)
+    sys.exit(1)
+
+elif mode == 'rename':
+    d, name = sys.argv[3], sys.argv[4]
+    expect = sys.argv[5] if len(sys.argv) > 5 else ''
+    ls_path = os.path.join(root, 'Local State')
+    pref_path = os.path.join(root, d, 'Preferences')
+    # Everything is read and validated before anything is written: an unreadable Preferences must
+    # not leave the new name in Local State alone.
+    ls = read_json(ls_path)
+    entry = ls.get('profile', {}).get('info_cache', {}).get(d)
+    if entry is None:
+        sys.exit(1)
+    # The account the caller saw signed in must still be: the browser can save a signed-out state
+    # when it quits, and the name was meant for that account.
+    if expect and (entry.get('user_name') or '').lower() != expect.lower():
+        sys.exit(8)
+    prefs = read_json(pref_path) if os.path.exists(pref_path) else None
+    if os.path.exists(pref_path) and not isinstance(prefs, dict):
+        sys.exit(1)  # present but not an object (null, a list, ...): refused before anything is written
+    if prefs is not None:
+        # A Preferences file whose shape is not what we edit (a null "profile", say) is refused
+        # here, before Local State is touched.
+        if not isinstance(prefs, dict) or not isinstance(prefs.get('profile', {}), (dict, type(None))):
+            sys.exit(1)
+        if prefs.get('profile') is None:
+            prefs['profile'] = {}
+        prefs['profile']['name'] = name
+    ls_before = open(ls_path, 'rb').read()
+    undo = stage_bytes(ls_path, ls_before)
+    entry['name'] = name
+    entry['is_using_default_name'] = False
+    committed = False
+    try:
+        write_json(ls_path, ls)
+        committed = True
+        # The profile's own Preferences carries the name too; keep them in step so the browser
+        # does not overwrite the list from it on the next start.
+        if prefs is not None:
+            write_json(pref_path, prefs)
+    except BaseException:
+        if not committed:
+            # Local State was never replaced: nothing to undo, so report the original failure.
+            try:
+                os.unlink(undo)
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(undo, ls_path)
+        except BaseException:
+            sys.stderr.write('could not undo the change to %s\n' % ls_path)
+            sys.exit(7)
+        raise
+    try:
+        os.unlink(undo)
+    except OSError:
+        # Both files carry the new name: the rename happened. A leftover temp file is only noise.
+        sys.stderr.write('could not remove the temporary file %s\n' % undo)
+
+elif mode == 'delete':
+    d = sys.argv[3]
+    ls_path = os.path.join(root, 'Local State')
+    ls = read_json(ls_path)
+    prof = ls.get('profile', {})
+    if d not in prof.get('info_cache', {}):
+        sys.exit(1)
+    # What is left is judged by the folders that exist: a cached entry whose folder is gone is not a
+    # profile the browser can open, so it neither makes this "not the last one" nor a fallback.
+    existing = [k for k in prof['info_cache'] if k != d and os.path.isdir(os.path.join(root, k))]
+    if not existing:
+        # Re-checked here, on the data as it is now (the browser was closed after the first check).
+        sys.stderr.write('refusing to delete the only profile\n')
+        sys.exit(3)
+    del prof['info_cache'][d]
+    for key in ('profiles_order', 'last_active_profiles'):
+        if isinstance(prof.get(key), list):
+            prof[key] = [x for x in prof[key] if x != d]
+    if prof.get('last_used') == d or prof.get('last_used') not in existing:
+        # Default only when it is there on disk; else the first existing profile (never a name the
+        # browser would have to create empty).
+        left = sorted(existing, key=order)
+        prof['last_used'] = 'Default' if 'Default' in existing else left[0]
+    write_json(ls_path, ls)
+
+elif mode == 'owns':
+    # Is process PID (argv[3]) the instance on this data directory? True argument boundaries come
+    # from the kernel (KERN_PROCARGS2), not from `ps` text, unless BROWSER_PROFILE_ARGV_DIR is set:
+    # a TEST HOOK that reads argv-<pid> files from that directory instead. Exit 0: this instance; 1: another data
+    # directory; 2: cannot tell (arguments unreadable, a relative value, a directory that exists but
+    # cannot be compared). The caller stops on 2: guessing either way could edit under a running
+    # browser or signal an unrelated one.
+    pid = sys.argv[3]
+    try:
+        hook = os.environ.get('BROWSER_PROFILE_ARGV_DIR')
+        if hook:
+            f = os.path.join(hook, 'argv-' + pid)
+            if not os.path.exists(f):
+                f = os.path.join(hook, 'argv-default')
+            args = open(f, 'rb').read().split(b'\0')
+            if args and args[-1] == b'':
+                args.pop()
+        else:
+            import ctypes, ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+            mib = (ctypes.c_int * 3)(1, 49, int(pid))
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+                raise OSError('sysctl')
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                raise OSError('sysctl')
+            raw = buf.raw[:size.value]
+            argc = int.from_bytes(raw[:4], sys.byteorder)
+            rest = raw[4:]
+            rest = rest[rest.index(b'\0'):].lstrip(b'\0')
+            args = rest.split(b'\0')[:argc]
+            if len(args) != argc:
+                raise OSError('argv')
+        # The executable's own name must be this app's: a longer name that merely starts with it
+        # (Google Chrome Canary) is another build, not this instance.
+        expected = sys.argv[4] if len(sys.argv) > 4 else ''
+        if expected and os.path.basename(args[0].decode('utf-8', 'surrogateescape')) != expected:
+            sys.exit(1)
+        value = None
+        for a in args[1:]:
+            if a == b'--':
+                break  # Chromium stops reading switches here
+            for pre in (b'--user-data-dir=', b'-user-data-dir='):
+                if a.startswith(pre):
+                    value = a[len(pre):].decode('utf-8', 'surrogateescape')
+        if value is None:
+            sys.exit(0)
+        # A relative value is relative to the browser's own working directory, which is not
+        # known here: cannot tell.
+        if not os.path.isabs(value):
+            sys.exit(2)
+        mine = os.path.realpath(root)
+        theirs = os.path.realpath(value)
+        if mine == theirs:
+            sys.exit(0)
+        try:
+            # Same directory under another spelling (a case-insensitive volume, a hard-linked path).
+            sys.exit(0 if os.path.samefile(mine, theirs) else 1)
+        except OSError:
+            # An existing data directory we cannot compare: cannot tell. One that does not exist
+            # is not a running instance's directory.
+            sys.exit(2 if os.path.exists(theirs) else 1)
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(2)
+
+elif mode == 'writenote':
+    # Write FILE (argv[3]) with TEXT (argv[4]) and push it to disk, file and directory, so a power
+    # loss right after the move cannot keep the move and lose the note.
+    path, text = sys.argv[3], sys.argv[4]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    dfd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+elif mode == 'movenew':
+    # Rename directory SRC to DST (argv[3], argv[4]) atomically, refusing when DST exists: mv -n
+    # would move SRC *into* an existing directory instead. Exit 0 moved; 1 refused or failed (SRC
+    # untouched); 3 not supported here (another volume, an old filesystem): the caller falls back.
+    import ctypes, ctypes.util, errno
+    src, dst = sys.argv[3], sys.argv[4]
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+        b_src, b_dst = src.encode('utf-8', 'surrogateescape'), dst.encode('utf-8', 'surrogateescape')
+        if hasattr(libc, 'renamex_np'):
+            # macOS: RENAME_EXCL (0x4) refuses an existing destination.
+            r = libc.renamex_np(b_src, b_dst, 0x4)
+        elif hasattr(libc, 'renameat2'):
+            # Linux (the CI runners): RENAME_NOREPLACE (1) with AT_FDCWD (-100).
+            r = libc.renameat2(-100, b_src, -100, b_dst, 1)
+        else:
+            raise OSError(errno.ENOSYS, 'no exclusive rename')
+        if r == 0:
+            sys.exit(0)
+        err = ctypes.get_errno()
+    except SystemExit:
+        raise
+    except Exception:
+        err = errno.ENOTSUP
+    sys.exit(3 if err in (errno.ENOTSUP, errno.EXDEV, errno.ENOSYS, errno.EINVAL) else 1)
+
+else:
+    sys.exit(64)
+PY
+)
+
+# Runs one mode of the embedded program against this browser's data directory.
+bp_py()
+{
+    bp_find_python
+    "$bp_python" -I -c "$bp_py_src" "$1" "$bp_root" "${@:2}"
+}
+
+# --- helpers ---------------------------------------------------------------------------------------
+
+bp_require_macos()
+{
+    [[ "${OSTYPE:-}" == darwin* ]] || init_files_die "browser_profile is macOS only"
+}
+
+bp_require_data()
+{
+    [[ -f "${bp_root}/Local State" ]] ||
+        init_files_die "${bp_app} has no profile data at ${bp_root} (not installed, or never started)"
+}
+
+# True while the browser's main process runs. Not `pgrep -x "$bp_app"`: Edge and Chrome keep
+# background processes of the same name under Contents/Frameworks/ (parent PID 1) after the app
+# quits, so a name match says "running" forever. The main one lives in Contents/MacOS/, in the
+# exact bundle (a Canary / Beta build is another app), and is this user's (another logged-in user's
+# browser cannot be closed from here and would read as "never quits").
+bp_running()
+{
+    # One scan; a discovery error or a process that cannot be attributed counts as running (the
+    # callers then do not edit, and a wait for it to go ends as "did not quit"), never as closed.
+    local out rc=0 pid verdict
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    if ((rc > 1)); then return 0; fi
+    for pid in $out; do
+        verdict=0
+        bp_py owns "$pid" "$bp_app" >/dev/null 2>&1 || verdict=$?
+        if ((verdict != 1)); then return 0; fi
+    done
+    return 1
+}
+
+# Every main process of this browser bundle for this user, whatever data directory it uses.
+bp_main_pids()
+{
+    pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null || true
+}
+
+# Pids of the browser's main process for THIS data directory, one per line. A browser started with
+# its own --user-data-dir (a proxy profile, say) is another instance that must neither hold this
+# tool up nor be terminated by it. The arguments come from the kernel with their real boundaries
+# and the directory is compared by its resolved path. Only pids known to be this instance are listed;
+# a process whose arguments cannot be read (or whose directory cannot be compared) is not guessed at:
+# bp_require_known_processes stops the run before anything is quit, signalled or edited.
+bp_pids()
+{
+    local pid
+    for pid in $(bp_main_pids); do
+        if bp_py owns "$pid" "$bp_app"; then
+            printf '%s\n' "$pid"
+        fi
+    done
+}
+
+# Stops (init_files_die) unless every browser main process of this bundle can be attributed to a
+# data directory, and process discovery itself worked: a pgrep that fails (exit 2+) says nothing about
+# whether a browser runs, and a process whose data directory cannot be told is neither safe to edit
+# under nor safe to signal. Called in the main shell, never inside $( ).
+bp_require_known_processes()
+{
+    local out rc=0 pid verdict
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    if ((rc > 1)); then
+        init_files_die "could not look for a running ${bp_app} (pgrep failed, exit ${rc}); nothing was changed"
+    fi
+    for pid in $out; do
+        verdict=0
+        bp_py owns "$pid" "$bp_app" >/dev/null 2>&1 || verdict=$?
+        if ((verdict > 1)); then
+            init_files_die "cannot tell which data directory ${bp_app} process ${pid} uses; nothing was changed and nothing was signalled. Quit that instance yourself, then run again"
+        fi
+    done
+}
+
+# The same check without exiting: 1 when discovery failed or a process cannot be attributed.
+bp_require_known_processes_soft()
+{
+    ( bp_require_known_processes ) >/dev/null 2>&1
+}
+
+# Moves directory $1 to the new path $2, never into an existing directory there. 0 moved; else not
+# (also when this system has no exclusive rename: nothing was moved then).
+bp_move_new()
+{
+    local rc=0
+    bp_py movenew "$1" "$2" || rc=$?
+    if ((rc == 3)); then
+        # No atomic refuse-if-exists rename on this system: a check plus mv leaves a window in
+        # which a recreated folder would receive the data as a subdirectory. Not guessed at:
+        # the source and the recovery state are left as they are.
+        return 1
+    fi
+    return "$rc"
+}
+
+# True when a main process of this bundle belongs to another data directory.
+bp_other_instance_running()
+{
+    local all mine
+    all="$(bp_main_pids | wc -l | tr -d ' ')"
+    mine="$(bp_pids | wc -l | tr -d ' ')"
+    [[ "$all" -gt "$mine" ]]
+}
+
+# Opens the browser on DIR, handing any further arguments to it. `-n` makes `open` pass the
+# arguments even when the browser is already running; the running instance picks them up.
+bp_launch()
+{
+    local dir="$1"
+    shift
+    open -na "$bp_app" --args "--profile-directory=${dir}" "$@"
+}
+
+# "? QUESTION [Y/n]" with a yes default; --yes answers it. Returns 1 for an answer of no and 2 when
+# there is nobody to ask (no terminal) and no --yes: the callers treat those differently.
+bp_confirm()
+{
+    local question="$1" reply=""
+    [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
+    if [[ ! -t 0 ]]; then
+        init_files_warn "${question}: not interactive; pass --yes to allow it"
+        return 2
+    fi
+    read -r -p "$(bp_paint 2 '1;36' '?') ${question} $(bp_yn_hint y) " reply || return 1
+    [[ -z "$reply" || "$reply" =~ ^[Yy] ]]
+}
+
+# The same with a no default, for what cannot be undone from here; --yes answers it.
+bp_confirm_no()
+{
+    local question="$1" reply=""
+    [[ "${bp_assume_yes:-0}" -eq 1 ]] && return 0
+    if [[ ! -t 0 ]]; then
+        init_files_warn "${question}: not interactive; pass --yes to allow it"
+        return 2
+    fi
+    read -r -p "$(bp_paint 2 '1;36' '?') ${question} $(bp_yn_hint n) " reply || return 1
+    [[ "$reply" =~ ^[Yy] ]]
+}
+
+# Waits up to $1 seconds for the browser to go; 0 when it has.
+bp_wait_gone()
+{
+    local i
+    for ((i = 0; i < $1 * 2; i++)); do
+        bp_running || return 0
+        sleep 0.5
+    done
+    bp_running && return 1
+    return 0
+}
+
+# Asks the browser to quit (AppleScript, which can be refused by macOS Automation or by a "close
+# all windows?" prompt), then terminates its main process: Chromium shuts down cleanly on SIGTERM
+# and writes its profile list on the way out. 1 when it is still there after both.
+bp_quit_browser()
+{
+    local wait_s="${BROWSER_PROFILE_QUIT_WAIT:-10}"
+    # Used in arithmetic below: anything but digits falls back to the default; 10# keeps 08 / 010
+    # decimal (bash would read them as octal); capped so a typo cannot hang for hours.
+    [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=10
+    # Compared as text first: 64-bit bash wraps a huge number to 0 or a negative one.
+    wait_s="${wait_s#"${wait_s%%[!0]*}"}"
+    wait_s="${wait_s:-0}"
+    if ((${#wait_s} > 3)); then wait_s=300; fi
+    wait_s=$((10#$wait_s))
+    ((wait_s <= 300)) || wait_s=300
+    # Bounded: a confirmation dialog in the browser would otherwise hold this call (the Apple event
+    # timeout is minutes) and the SIGTERM fallback would not run on time.
+    # AppleScript names the app, not a process: with another instance of it running (a proxy profile
+    # on its own data directory) the quit would reach that one too, so it is left out and only the
+    # verified pids of this data directory are signalled.
+    if ! bp_other_instance_running; then
+        osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
+        bp_wait_gone "$wait_s" && return 0
+    fi
+    # BROWSER_PROFILE_KILL: the program that sends the signal (tests point it at a stub). Like
+    # BROWSER_PROFILE_ARGV_DIR (argument vectors read from files, see the `owns` mode) it is a TEST
+    # HOOK: leave both unset outside the test suite.
+    local pid
+    for pid in $(bp_pids); do
+        "${BROWSER_PROFILE_KILL:-kill}" -TERM "$pid" >/dev/null 2>&1 || true
+    done
+    bp_wait_gone "$wait_s"
+}
+
+# Percent-encodes the characters that can occur in an email.
+bp_urlencode()
+{
+    local s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) out+="$c" ;;
+            *) out+="$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Resolves QUERY to one profile directory on stdout, or dies with what is ambiguous / missing.
+bp_resolve()
+{
+    local query="$1" out rc=0
+    [[ -n "$query" ]] || init_files_die "empty profile"
+    bp_require_data
+    # A path as `list` prints it (or pasted from Finder) names the profile by its folder, exactly.
+    if [[ "$query" == "${bp_root}/"* ]]; then
+        query="${query#"${bp_root}/"}"
+        out="$(bp_py resolvedir "$query")" || init_files_die "no ${bp_app} profile in the folder ${bp_root}/${query} (see: browser_profile --${bp_browser} list)"
+        printf '%s\n' "$out"
+        return 0
+    fi
+    out="$(bp_py resolve "$query")" || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$out" ;;
+        2)
+            bp_fd=2
+            bp_warn "\"${query}\" matches more than one ${bp_app} profile; name one by its folder:"
+            printf '%s\n' "$out" | awk -F'\t' -v r="$bp_root" '{ printf "    %s  %s  <%s>\n", "\047" r "/" $1 "\047", $2, ($3 == "" ? "no account" : $3) }' >&2
+            exit 2
+            ;;
+        1) init_files_die "no ${bp_app} profile matches \"${query}\" (see: browser_profile --${bp_browser} list)" ;;
+        *) init_files_die "could not read the ${bp_app} profile list (exit ${rc})" ;;
+    esac
+}
+
+# --- lock -----------------------------------------------------------------------------------------
+# rename / delete / new read the profile list, change it and write it back (with the browser shut
+# down in between). Two runs at once would each write from a stale read, and the second would undo
+# the first, so one run per browser holds this lock from before the first read to the last write.
+# mkdir is the atomic step; the holder's "host pid" tells a live holder from a leftover. The pid is
+# only meaningful on the host that wrote it (the state directory may sit on a shared home), so a
+# lock from another host is never judged or reclaimed here: it is reported and left for the user.
+
+bp_lock_dir=""
+
+# Releases the lock only if it is still ours: a stale-lock reclaimer may have replaced it.
+bp_unlock()
+{
+    [[ -n "$bp_lock_dir" ]] || return 0
+    if [[ "$(cat "${bp_lock_dir}/pid" 2>/dev/null || true)" == "${bp_host} $$" ]]; then
+        rm -f "${bp_lock_dir}/pid"
+        rmdir "$bp_lock_dir" 2>/dev/null || true
+    fi
+    bp_lock_dir=""
+}
+
+# Modification time of a path in epoch seconds (GNU stat, else BSD stat).
+bp_mtime()
+{
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
+# Inode of a directory: which lock directory this is, as opposed to a fresh one with the same name.
+bp_inode()
+{
+    stat -c %i "$1" 2>/dev/null || stat -f %i "$1" 2>/dev/null || echo 0
+}
+
+# The host the lock records: macOS ComputerName (like lib/ssh_master and the other per-host keys),
+# else the short hostname, read once. A network-driven hostname change in the middle of a run must
+# not turn this run's own lock into a foreign one.
+bp_host=""
+bp_host_key()
+{
+    local name=""
+    if [[ "${OSTYPE:-}" == darwin* ]] && command -v scutil >/dev/null 2>&1; then
+        name="$(scutil --get ComputerName 2>/dev/null || true)"
+    fi
+    [[ -n "$name" ]] || name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+    name="${name//[^A-Za-z0-9._-]/_}"
+    printf '%s' "${name:-host}"
+}
+
+bp_lock()
+{
+    [[ -n "$bp_host" ]] || bp_host="$(bp_host_key)"
+    # HOME, not XDG_STATE_HOME: the browser data is found through HOME, so the lock must not be able
+    # to vary on its own while the data stays the same.
+    local state="${HOME}/.local/state/init-files" holder holder_host dir stale guard
+    mkdir -p "$state"
+    dir="${state}/browser-profile.${bp_browser}.lock"
+    if ! mkdir "$dir" 2>/dev/null; then
+        holder_host="" holder=""
+        { read -r holder_host holder < "${dir}/pid"; } 2>/dev/null || true
+        if [[ "$holder" =~ ^[0-9]+$ ]]; then
+            if [[ "$holder_host" != "$bp_host" ]]; then
+                init_files_die "the ${bp_app} profiles are locked by pid ${holder} on ${holder_host}, which cannot be checked from here; if that run is gone, remove ${dir}"
+            fi
+            if kill -0 "$holder" 2>/dev/null; then
+                init_files_die "another browser_profile (pid ${holder}) is changing the ${bp_app} profiles; wait for it to finish"
+            fi
+        fi
+        # A directory without a pid yet is a run that is still taking the lock, not a dead one:
+        # busy, unless it has sat that way for a while.
+        if [[ -z "$holder" ]] && (($(date +%s) - $(bp_mtime "$dir") < 10)); then
+            init_files_die "another browser_profile is taking the ${bp_app} profile lock; wait for it to finish"
+        fi
+        # No live holder: a run that was killed. Reclaiming is serialised by a second mkdir guard, and
+        # the holder is read again inside it, so a caller that read the same dead pid as another
+        # cannot move aside a lock the first one has just taken.
+        local ino_before
+        ino_before="$(bp_inode "$dir")"
+        guard="${dir}.reclaim"
+        if ! mkdir "$guard" 2>/dev/null; then
+            # A guard left by a reclaimer that was killed is not respected for ever.
+            if (($(date +%s) - $(bp_mtime "$guard") > 30)); then
+                rmdir "$guard" 2>/dev/null || true
+            fi
+            init_files_die "another browser_profile is reclaiming the ${bp_app} profile lock; try again"
+        fi
+        local again_host="" again=""
+        { read -r again_host again < "${dir}/pid"; } 2>/dev/null || true
+        # An empty pid does not say which lock this is: a fresh directory taken after the first look
+        # reads the same. So the directory itself must be the one seen before, and one that still has
+        # no pid must still be old enough to be abandoned.
+        if [[ "$again_host" != "$holder_host" || "$again" != "$holder" || "$(bp_inode "$dir")" != "$ino_before" ]] \
+            || { [[ -z "$again" ]] && (($(date +%s) - $(bp_mtime "$dir") < 10)); }; then
+            rmdir "$guard" 2>/dev/null || true
+            init_files_die "another browser_profile took the ${bp_app} profile lock just now; wait for it to finish"
+        fi
+        stale="${dir}.stale.$$"
+        mv "$dir" "$stale" 2>/dev/null || true
+        rm -f "${stale}/pid"
+        rmdir "$stale" 2>/dev/null || true
+        if ! mkdir "$dir" 2>/dev/null; then
+            rmdir "$guard" 2>/dev/null || true
+            init_files_die "could not take the ${bp_app} profile lock (${dir}); another run got there first"
+        fi
+        printf '%s %s\n' "$bp_host" "$$" > "${dir}/pid"
+        rmdir "$guard" 2>/dev/null || true
+    fi
+    bp_lock_dir="$dir"
+    printf '%s %s\n' "$bp_host" "$$" > "${dir}/pid"
+    trap bp_unlock EXIT
+    bp_pending="${state}/browser-profile.${bp_browser}.pending"
+    bp_recover_pending
+}
+
+# A delete moves the folder to the Trash and then edits the list. A run that dies between the two
+# (a kill, a power cut) leaves the list naming a profile whose data is in the Trash, and a browser
+# started then would recreate an empty one. The move is therefore written down first
+# (<dir> TAB <trash path>); every later run that takes the lock (`new`, `rename`, `delete`, and
+# `open`) finishes or undoes it before doing anything else. The read-only actions (`list`, the
+# completion modes) do not take the lock and so do not recover: until the next such run they show
+# the profile list as it stands.
+bp_pending=""
+bp_recover_pending()
+{
+    [[ -f "$bp_pending" ]] || return 0
+    local dir="" dest=""
+    IFS=$'\t' read -r dir dest < "$bp_pending" || true
+    if [[ -z "$dir" || -z "$dest" ]]; then
+        rm -f "$bp_pending"
+        return 0
+    fi
+    # The list no longer names it: the edit was done, the Trash copy is meant to be there. An
+    # unreadable list proves nothing, so then the note stays and the run stops.
+    if [[ ! -f "${bp_root}/Local State" ]]; then
+        init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State is missing; its folder is in the Trash (${dest}). Restore Local State, then run again"
+    else
+        local listing
+        if ! listing="$(bp_py list 2>/dev/null)"; then
+            init_files_die "an earlier delete of ${dir} was interrupted and the ${bp_app} profile list cannot be read (${bp_root}/Local State); its folder is in the Trash (${dest}). Fix or restore Local State, then run again"
+        fi
+        if [[ -z "$listing" ]]; then
+            # A readable file that lists no profile at all (an emptied or replaced cache) does not
+            # show the delete was committed: keep the note.
+            init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State lists no profiles; its folder is in the Trash (${dest}). Restore Local State, then run again"
+        fi
+        if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+            rm -f "$bp_pending"
+            return 0
+        fi
+    fi
+    # Not moved yet (the run died right after writing this note): nothing to do.
+    if [[ ! -e "$dest" ]]; then
+        if [[ -d "${bp_root}/${dir}" ]]; then
+            rm -f "$bp_pending"
+            return 0
+        fi
+        # Neither copy exists: the data was moved or removed since. Say so, keep the note.
+        init_files_die "an earlier delete of ${dir} was interrupted; neither ${bp_root}/${dir} nor the Trash copy (${dest}) exists. Restore the folder or delete the note ${bp_pending}, then run again"
+    fi
+    # Both exist: a browser start recreated the folder while the original is in the Trash. Which
+    # one is wanted is the operator's call, so the note stays.
+    if [[ -e "${bp_root}/${dir}" ]]; then
+        init_files_die "an earlier delete of ${dir} was interrupted; ${bp_root}/${dir} exists again while the original is in the Trash (${dest}). Decide which to keep (move the Trash copy over it, or delete the note ${bp_pending}), then run again"
+    fi
+    if bp_move_new "$dest" "${bp_root}/${dir}"; then
+        rm -f "$bp_pending"
+        init_files_warn "an earlier delete of ${dir} was interrupted; its folder was put back from the Trash"
+        return 0
+    fi
+    init_files_die "an earlier delete of ${dir} was interrupted and its folder is still in the Trash (${dest}); the ${bp_app} profile list still names it. Move it back to '${bp_root}/${dir}', then run again"
+}
+
+# --- actions ---------------------------------------------------------------------------------------
+
+# Bolds the first line (the table header) when stdout takes colour; otherwise passes input through.
+bp_bold_header()
+{
+    if [[ "$bp_color_1" -eq 1 ]]; then
+        awk 'NR == 1 { printf "\033[1m%s\033[0m\n", $0; next } { print }'
+    else
+        cat
+    fi
+}
+
+bp_cmd_list()
+{
+    local mode=table
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --accounts) mode=accounts ;;
+            --complete) mode=complete ;;
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            -h | --help) bp_usage; exit 0 ;;
+            *) init_files_die "list: unexpected argument: $1" ;;
+        esac
+        shift
+    done
+    # Completion must stay quiet when the browser is absent or has no profiles yet.
+    if [[ "$mode" != table && ! -f "${bp_root}/Local State" ]]; then
+        return 0
+    fi
+    bp_require_data
+    case "$mode" in
+        accounts)
+            bp_py list | awk -F'\t' '$3 != "" && !seen[tolower($3)]++ { print $3 }'
+            ;;
+        complete)
+            # Account emails first (the memorable handle); profiles without one by name, then folder;
+            # each candidate is checked against the resolver, else the full folder path is offered.
+            bp_py complete
+            ;;
+        table)
+            {
+                printf 'ACCOUNT\tNAME\tPATH\n'
+                bp_py list | while IFS=$'\t' read -r d n a; do
+                    printf '%s\t%s\t%s%s\n' "${a:--}" "$n" "${bp_root}/${d}" "$([[ -d "${bp_root}/${d}" ]] || printf ' (missing)')"
+                done
+            } | column -t -s "$(printf '\t')" | bp_bold_header
+            ;;
+    esac
+}
+
+# Open PROFILE (or the last-used one with none), then pass the rest to the browser.
+bp_cmd_open()
+{
+    local dir
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome; shift ;;
+            --edge) bp_select_browser edge; shift ;;
+            *) break ;;
+        esac
+    done
+    # The same lock as new / rename / delete: opening while one of them has the browser closed would
+    # restart it before its files are written, and the running browser would then overwrite them.
+    bp_lock
+    if [[ $# -eq 0 ]]; then
+        open -na "$bp_app"
+        return
+    fi
+    dir="$(bp_resolve "$1")"
+    shift
+    bp_launch "$dir" "$@"
+}
+
+# Quit the browser if it is running (after asking), run "$@", reopen it on DIR (the last-used
+# profile when DIR is empty) if it had been up. Having changed nothing, returns 1 when the browser
+# is left running by an answer of no or will not quit (the caller then guides the manual route),
+# 3 when there was nobody to ask (no terminal, no --yes: the caller stops and launches nothing),
+# 2 when the operation itself failed (the browser is reopened), and 4 when it worked but the browser
+# could not be reopened (the caller reports that; the edit is not retried).
+bp_with_browser_closed()
+{
+    local dir="$1" was_running=0
+    shift
+    bp_require_known_processes
+    if bp_running; then
+        was_running=1
+        # The browser rewrites its profile list when it exits, so an edit under a running one is lost:
+        # it has to close entirely (every window of every profile), not just the profile concerned.
+        bp_fd=2
+        bp_warn "This closes ALL ${bp_app} windows, in every profile"
+        bp_note "The browser rewrites its profile list when it exits, so it must be closed to change it."
+        bp_note "It reopens on ${dir:-its last-used profile}."
+        bp_fd=1
+        local asked=0
+        bp_confirm "Close ${bp_app} and continue?" || asked=$?
+        [[ "$asked" -eq 0 ]] || { [[ "$asked" -eq 2 ]] && return 3; return 1; }
+        if ! bp_quit_browser; then
+            init_files_warn "${bp_app} did not quit (a prompt may be holding it)"
+            return 1
+        fi
+    fi
+    # Something outside this tool (the Dock, a link, another launcher) can start the browser between
+    # the quit and the edit, and a running browser rewrites the profile list when it exits, undoing
+    # the edit or recreating a deleted profile. So it is looked at once more right before the edit,
+    # and a browser that is back means nothing is changed. (A start after this check is the one
+    # case a tool cannot rule out; the lock only covers launches through browser_profile.)
+    if ! bp_require_known_processes_soft; then
+        if [[ "$was_running" -eq 1 ]]; then
+            init_files_die "could not tell whether ${bp_app} is running again; ${bp_app} was closed by this run and not reopened, and nothing was changed"
+        fi
+        init_files_die "could not tell whether ${bp_app} is running; this run closed nothing and changed nothing"
+    fi
+    if bp_running; then
+        init_files_warn "${bp_app} was started again (outside browser_profile) before the change was made; nothing was changed"
+        return 5
+    fi
+    local rc=0 op=0
+    "$@" || op=$?
+    [[ "$op" -eq 0 ]] || rc=2
+    # An undo that failed leaves the profile list inconsistent: the browser stays closed (reopening
+    # it would let it rewrite that list), and the caller says how to recover.
+    if [[ "$op" -eq 7 || "$op" -eq 9 ]]; then
+        return "$op"
+    fi
+    if [[ "$was_running" -eq 1 ]]; then
+        local reopened=0
+        if [[ -n "$dir" ]]; then bp_launch "$dir" || reopened=$?; else open -na "$bp_app" || reopened=$?; fi
+        # 4: the edit is done and is not retried; the caller says so and that the browser is closed.
+        # 8: the edit failed too, so both are said (the browser is closed, nothing changed).
+        if [[ "$reopened" -ne 0 ]]; then
+            if [[ "$rc" -eq 0 ]]; then rc=4; else rc=8; fi
+        fi
+    fi
+    return "$rc"
+}
+
+bp_expect_account=""
+bp_do_rename()
+{
+    local rc=0
+    bp_py rename "$1" "$2" "$bp_expect_account" || rc=$?
+    case "$rc" in
+        0) ;;
+        8)
+            init_files_warn "${1} is no longer signed in as ${bp_expect_account} (it changed while ${bp_app} was closing); nothing was renamed"
+            return 1
+            ;;
+        7)
+            # The undo itself failed: the profile list may hold the new name while Preferences does not.
+            init_files_warn "the change could not be undone; ${bp_root}/Local State may be inconsistent (the state before is in 'Local State.init-files.bak')"
+            return 7
+            ;;
+        *)
+            init_files_warn "could not rename ${1} (not in the profile list, or its files could not be updated); nothing was changed"
+            return 1
+            ;;
+    esac
+}
+
+# The browser could not be closed, so the name cannot be changed from here: open its own profile
+# settings on that profile and say what to click, then how to retry. Exit 6 = all done but the name.
+bp_guide_rename()
+{
+    local dir="$1" name="$2" bp_fd=2
+    bp_launch "$dir" "$bp_settings_url" || true
+    bp_warn "Could not rename ${dir} automatically"
+    bp_step "Rename it in the browser"
+    bp_note "${bp_settings_steps}"
+    bp_field "name" "$name"
+    bp_step "Or close ${bp_app} (Cmd-Q) and run"
+    bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+    exit 6
+}
+
+# Rename DIR to NAME with the browser closed, or fall back to the guided steps above.
+bp_rename_or_guide()
+{
+    local dir="$1" name="$2" rc=0
+    bp_with_browser_closed "$dir" bp_do_rename "$dir" "$name" || rc=$?
+    [[ "$rc" -ne 3 ]] || init_files_die "nothing changed: pass --yes to close ${bp_app} and rename ${dir}"
+    if [[ "$rc" -eq 4 ]]; then
+        bp_ok "${bp_app} ${dir} is now named \"${name}\""
+        init_files_die "but ${bp_app} could not be reopened: start it yourself"
+    fi
+    if [[ "$rc" -eq 7 ]]; then
+        init_files_die "${dir}: the rename failed half way and could not be undone; ${bp_app} was left closed. Restore '${bp_root}/Local State.init-files.bak' over '${bp_root}/Local State', then start ${bp_app}"
+    fi
+    if [[ "$rc" -eq 5 ]]; then
+        bp_fd=2
+        bp_step "Close ${bp_app} (Cmd-Q) and run"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        exit 6
+    fi
+    if [[ "$rc" -eq 8 ]]; then
+        init_files_die "${dir} was not renamed (see above) and ${bp_app} could not be reopened: start it yourself"
+    fi
+    if [[ "$rc" -eq 2 ]]; then
+        init_files_die "${dir} was not renamed (see above); ${bp_app} was reopened if it had been running"
+    fi
+    [[ "$rc" -eq 0 ]] || bp_guide_rename "$dir" "$name"
+    bp_ok "${bp_app} ${dir} is now named \"${name}\""
+}
+
+bp_cmd_rename()
+{
+    local -a args=()
+    local dir name
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            -h | --help) bp_usage; exit 0 ;;
+            --) shift; args+=("$@"); break ;;
+            -*) init_files_die "rename: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 2 ]] || init_files_die "usage: browser_profile rename PROFILE NAME"
+    name="${args[1]}"
+    [[ -n "$name" ]] || init_files_die "rename: empty NAME"
+    bp_lock
+    dir="$(bp_resolve "${args[0]}")"
+    bp_rename_or_guide "$dir" "$name"
+}
+
+bp_cmd_new()
+{
+    local -a args=()
+    local account name="" signin=1 wait_s="$bp_default_wait" dir existing signed="" i
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            --no-signin) signin=0 ;;
+            --name)
+                [[ $# -ge 2 ]] || init_files_die "new: --name needs a value"
+                name="$2"
+                shift
+                ;;
+            --wait)
+                [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || init_files_die "new: --wait needs a number of seconds"
+                # Leading zeros dropped and the length checked before any arithmetic: a number
+                # past 64 bits would wrap to something small instead of being refused.
+                wait_s="${2#"${2%%[!0]*}"}"
+                wait_s="${wait_s:-0}"
+                if ((${#wait_s} > 5)); then init_files_die "new: --wait is at most 86400 seconds"; fi
+                wait_s=$((10#$wait_s))
+                ((wait_s <= 86400)) || init_files_die "new: --wait is at most 86400 seconds"
+                shift
+                ;;
+            -h | --help) bp_usage; exit 0 ;;
+            -*) init_files_die "new: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 1 ]] || init_files_die "usage: browser_profile new ACCOUNT [--name NAME] [--no-signin] [--wait SECONDS] [--yes]"
+    account="${args[0]}"
+    [[ "$account" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] ||
+        init_files_die "new: ACCOUNT must be an email address, got: ${account}"
+    [[ -n "$name" ]] || name="$account"
+    bp_require_data
+    bp_lock
+
+    existing="$(bp_py list | awk -F'\t' -v a="$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" 'tolower($3) == a { print $1 " (" $2 ")"; exit }')"
+    [[ -z "$existing" ]] ||
+        init_files_die "${bp_app} already has ${account} signed in on ${existing}; open it with: browser_profile --${bp_browser} ${account}"
+
+    dir="$(bp_py nextdir "$account")"
+    # Reserved while the lock is held: the browser creates the folder only after it has started,
+    # and a second run in that gap would pick the same still-absent name.
+    mkdir "${bp_root}/${dir}" 2>/dev/null || init_files_die "could not reserve ${bp_root}/${dir} (it appeared meanwhile); run again"
+    bp_step "Creating ${bp_app} profile"
+    bp_field account "$account"
+    bp_field folder "${bp_root}/${dir}"
+    bp_field name "$name"
+    if [[ "$signin" -eq 0 ]]; then
+        if ! bp_launch "$dir"; then
+            rmdir "${bp_root}/${dir}" 2>/dev/null || true
+            init_files_die "could not start ${bp_app}"
+        fi
+        bp_ok "Opened in ${bp_app}, not signed in"
+        bp_step "Next: sign in there, then name the profile"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        return 0
+    fi
+
+    if ! bp_launch "$dir" "${bp_signin_url_prefix}$(bp_urlencode "$account")"; then
+        rmdir "${bp_root}/${dir}" 2>/dev/null || true
+        init_files_die "could not start ${bp_app}"
+    fi
+    bp_step "Sign in as ${account} in the window that opened"
+    bp_note "Accept the browser's sign-in prompt when it appears."
+    bp_note "Waiting up to ${wait_s}s for ${bp_app} to record the account (Ctrl-C to stop)…"
+    local deadline=$((SECONDS + wait_s))
+    while :; do
+        signed="$(bp_py account "$dir" 2>/dev/null || true)"
+        [[ -n "$signed" ]] && break
+        ((SECONDS < deadline)) || break
+        sleep 2
+    done
+    if [[ -z "$signed" ]]; then
+        bp_fd=2
+        bp_warn "No account signed in on ${dir} after ${wait_s}s"
+        bp_step "Finish the sign-in, then name the profile"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        exit 4
+    fi
+    if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
+        # Naming it after an account it is not signed in to would be a lie in the profile list.
+        bp_fd=2
+        bp_warn "${dir} is signed in as ${signed}, not ${account}; not naming it"
+        bp_step "Sign it out and in as ${account} in the browser, or remove the profile"
+        bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
+        exit 5
+    fi
+    bp_ok "Signed in as ${signed}"
+    bp_step "Naming the profile \"${name}\""
+    # The rename re-reads the account after the browser is closed and refuses if it changed.
+    bp_expect_account="$account"
+    bp_rename_or_guide "$dir" "$name"
+    bp_expect_account=""
+}
+
+# Removes PROFILE from the browser's list and moves its folder to the Trash (recoverable; the
+# list edit is too, from Local State.init-files.bak). Never Default: the browser's fallback.
+# What a successful delete did to the folder: moved it, or there was none (a stale list entry).
+bp_deleted_where()
+{
+    if [[ "$bp_delete_moved" -eq 1 ]]; then printf ' (its folder is in the Trash)'; else printf ' (a stale entry: there was no folder to move)'; fi
+}
+bp_delete_moved=0
+bp_do_delete()
+{
+    local dir="$1" trash dest="" stamp
+    bp_delete_moved=0
+    if [[ -d "${bp_root}/${dir}" ]]; then
+        stamp="$(date +%Y%m%d-%H%M%S)"
+        trash="${HOME}/.Trash"
+        # A unique entry: a name that already exists would make mv nest the folder inside it, and
+        # the rollback would then put back the wrong thing. mv -n never overwrites either.
+        dest="${trash}/${bp_app} ${dir} ${stamp}"
+        local n=1
+        while [[ -e "$dest" ]]; do
+            n=$((n + 1))
+            dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
+        done
+        # Written before the move, removed when the list edit is done or the move is undone.
+        if [[ -n "$bp_pending" ]] && ! bp_py writenote "$bp_pending" "$(printf '%s\t%s' "$dir" "$dest")"$'\n'; then
+            rm -f "$bp_pending"
+            init_files_warn "could not record the delete of ${dir} (${bp_pending}); nothing was changed"
+            return 1
+        fi
+        if ! { mkdir -p "$trash" && bp_move_new "${bp_root}/${dir}" "$dest"; }; then
+            if [[ -e "$dest" && ! -e "${bp_root}/${dir}" ]]; then
+                # The Trash entry exists and the profile folder is gone: the data may have moved,
+                # so the note stays and the browser stays closed until it is back (the next run
+                # finishes it). (An atomic rename never leaves a half copy, so an entry that
+                # exists while the folder is still in place is somebody else's: nothing moved.)
+                init_files_warn "the move of ${bp_root}/${dir} to the Trash is unclear: ${dest} exists and the folder is gone"
+                return 9
+            fi
+            [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+            init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
+            return 1
+        fi
+    fi
+    if bp_py delete "$dir"; then
+        [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+        [[ -z "$dest" ]] || bp_delete_moved=1
+        return 0
+    fi
+    if true; then
+        init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
+        if [[ -n "$dest" ]]; then
+            if bp_move_new "$dest" "${bp_root}/${dir}"; then
+                [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+                init_files_warn "its folder was put back; nothing was changed"
+            else
+                # Local State still lists a profile whose data is in the Trash: reopening the
+                # browser now would let it recreate an empty one. Leave it closed, say where it is.
+                init_files_warn "its folder is still in the Trash: ${dest}"
+                return 7
+            fi
+        fi
+        return 1
+    fi
+}
+
+bp_cmd_delete()
+{
+    local -a args=()
+    local dir row account name
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            -h | --help) bp_usage; exit 0 ;;
+            --) shift; args+=("$@"); break ;;
+            -*) init_files_die "delete: unknown option: $1" ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    [[ ${#args[@]} -eq 1 ]] || init_files_die "usage: browser_profile delete PROFILE [--yes]"
+    bp_lock
+    dir="$(bp_resolve "${args[0]}")"
+    [[ "$dir" != Default ]] ||
+        init_files_die "refusing to delete Default, the browser's fallback profile; remove it in the browser's own profile settings if you really want it gone"
+    # Counted by folders that exist, before anything is asked or closed: a cached entry without a
+    # folder is not a profile left behind (the editor checks again after the browser is closed).
+    local others=0 other_dir
+    while IFS=$'\t' read -r other_dir _; do
+        [[ "$other_dir" != "$dir" && -d "${bp_root}/${other_dir}" ]] && others=$((others + 1))
+    done < <(bp_py list)
+    [[ "$others" -ge 1 ]] || init_files_die "refusing to delete the only profile"
+    row="$(bp_py list | awk -F'\t' -v d="$dir" '$1 == d { print }')"
+    name="$(cut -f2 <<< "$row")"
+    account="$(cut -f3 <<< "$row")"
+    bp_fd=2
+    bp_warn "Delete ${bp_app} profile ${dir}"
+    bp_field account "${account:--}"
+    bp_field name "$name"
+    bp_field folder "${bp_root}/${dir} (moves to the Trash)"
+    bp_fd=1
+    bp_confirm_no "Delete it?" || init_files_die "not deleted"
+    local rc=0
+    bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
+    case "$rc" in
+        0) ;;
+        9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run any browser_profile command again (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
+        7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
+        4)
+            bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"
+            init_files_die "but ${bp_app} could not be reopened: start it yourself"
+            ;;
+        3) init_files_die "nothing changed: pass --yes to close ${bp_app} and delete ${dir}" ;;
+        1)
+            bp_fd=2
+            bp_warn "Could not delete ${dir}: ${bp_app} is still running"
+            bp_step "Close it (Cmd-Q), then run"
+            bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
+            exit 6
+            ;;
+        5)
+            bp_fd=2
+            bp_step "Close ${bp_app} (Cmd-Q) and run"
+            bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
+            exit 6
+            ;;
+        8) init_files_die "${dir} was not deleted (see above) and ${bp_app} could not be reopened: start it yourself" ;;
+        *) init_files_die "${dir} was not deleted (see above); ${bp_app} was reopened if it had been running" ;;
+    esac
+    bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"
+}
+
+# --- main ------------------------------------------------------------------------------------------
+
+bp_main()
+{
+    bp_assume_yes=0
+    bp_select_browser chrome
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            -h | --help) bp_usage; exit 0 ;;
+            --) shift; break ;;
+            -*) init_files_die "unknown option: $1 (see --help)" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    bp_require_macos
+    if [[ $# -eq 0 ]]; then
+        bp_cmd_open
+        return
+    fi
+    case "$1" in
+        list) shift; bp_cmd_list "$@" ;;
+        new) shift; bp_cmd_new "$@" ;;
+        rename) shift; bp_cmd_rename "$@" ;;
+        delete) shift; bp_cmd_delete "$@" ;;
+        open) shift; bp_cmd_open "$@" ;;
+        help) bp_usage ;;
+        *) bp_cmd_open "$@" ;;
+    esac
+}
+
+# `exit` inside a one-line group with the call: bash reads a script from disk as it runs, and a line that is
+# not parsed yet is read from the old byte offset. A file replaced while a run is in progress (a
+# refresh, a commit in this clone) would otherwise yield a syntax error after the work is done.
+# Parsed together with the call, the exit needs nothing more from the file.
+{ bp_main "$@"; exit; }
