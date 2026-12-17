@@ -91,12 +91,31 @@ assert_eq 'the original hyphenated completer still runs' "${COMPREPLY[*]}" 'web'
 printf '\n=== only the destination word is folded ===\n'
 HOME="${tmp}/home.k"
 _fake_ssh_complete() { COMPREPLY=(web web.example.org db); }
+# Drives the wrapper the way bash does: COMP_LINE is the typed text, COMP_WORDS is that text split at blanks
+# and also at the COMP_WORDBREAKS characters @ : = (each break char becomes a word of its own, "alice@" being
+# "alice" "@"), and the word to complete is the last one.
 fold_case()
 {
-    # COMP_WORDS is split at @ : = like bash does; the decision must not depend on that splitting.
-    COMP_LINE="$*"
+    local line="$*" split="" c i
+    local -a words=()
+    COMP_LINE="$line"
     COMP_POINT=${#COMP_LINE}
-    COMP_WORDS=("$@")
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        case "$c" in
+            ' ') split+=$'\n' ;;
+            '@' | ':' | '=') split+=$'\n'"$c"$'\n' ;;
+            *) split+="$c" ;;
+        esac
+    done
+    [[ "$line" == *' ' || -z "$line" ]] && split+=$'\n'
+    while IFS= read -r c; do words+=("$c"); done <<< "$split"
+    # Drop the empty words the break characters produced between themselves and a blank, keep the last.
+    COMP_WORDS=()
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        [[ -z "${words[i]}" && $i -lt $((${#words[@]} - 1)) ]] && continue
+        COMP_WORDS+=("${words[i]}")
+    done
     COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
     COMPREPLY=()
     _init_ssh_folded_complete "${COMP_WORDS[0]}" "${COMP_WORDS[COMP_CWORD]}" ''
@@ -110,6 +129,8 @@ assert_eq 'the value of -i keeps every candidate' "$(fold_case cssh -i '')" 'web
 assert_eq 'the value of -F keeps every candidate' "$(fold_case cssh -F web.)" 'web web.example.org db'
 assert_eq 'after -p 22 the destination is folded' "$(fold_case cssh -p 22 '')" 'web db'
 assert_eq 'a remote command after the destination is left alone' "$(fold_case cssh web '')" 'web web.example.org db'
+fold_case cssh -o User=x 'alice@' > /dev/null
+assert_eq 'the helper splits at @ : = like bash' "$(printf '%s|' "${COMP_WORDS[@]}")" 'cssh|-o|User|=|x|alice|@||'
 assert_eq 'user@ destination is folded' "$(fold_case cssh 'alice@')" 'web db'
 assert_eq 'after -o Key=value the destination is folded' "$(fold_case cssh -o User=x '')" 'web db'
 assert_eq 'after -L 8080:h:80 the destination is folded' "$(fold_case cssh -L 8080:h:80 '')" 'web db'
