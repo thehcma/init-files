@@ -689,6 +689,7 @@ fi
 # Not the interactive file: only the completer function is taken from bashrc.
 eval "$(awk '/^function _init_files_ssh_master_complete\(\)/,/^}$/' "${root}/bashrc")"
 eval "$(awk '/^function _init_ssh_hosts\(\)/,/^}$/' "${root}/bashrc")"
+eval "$(awk '/^function _init_ssh_tagged\(\)/,/^}$/' "${root}/bashrc")"
 eval "$(awk '/^function _init_ssh_config_tree\(\)/,/^}$/' "${root}/bashrc")"
 # shellcheck disable=SC2034  # read by the completer evaluated above
 init_files_dir="$root"

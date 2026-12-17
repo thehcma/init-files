@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# bashrc _init_ssh_hosts: a short Host name and its own dotted form on one Host line are one completion
+# candidate; unrelated aliases, patterns and known_hosts names behave as before. Hermetic: throwaway HOME.
+# The function is eval'd from bashrc, so shellcheck cannot see that it is used.
+# shellcheck disable=SC2317,SC2329
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for fn in _init_ssh_config_tree _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_completing_destination _init_ssh_wrap_completion; do
+    eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
+done
+
+hosts_for()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    mkdir -p "${HOME}/.ssh/config.d"
+    printf '%s' "$2" > "${HOME}/.ssh/config.d/x.conf"
+    _init_ssh_hosts | sort -u | tr '\n' ' '
+}
+
+printf '\n=== short name and its FQDN on one Host line: one candidate ===\n'
+assert_eq 'fqdn folded into the short name' "$(hosts_for a $'Host web web.example.org\n    User alice\n')" 'web '
+assert_eq 'every dotted spelling folds into the short name' "$(hosts_for b $'Host box box.example.org box.example.net\n')" 'box '
+
+printf '\n=== unrelated aliases, patterns and negations ===\n'
+assert_eq 'unrelated aliases stay' "$(hosts_for c $'Host web db\n')" 'db web '
+assert_eq 'a prefix that is not a dotted form stays' "$(hosts_for d $'Host app app2.example.org\n')" 'app app2.example.org '
+assert_eq 'patterns are skipped' "$(hosts_for e $'Host * a? !x real\n')" 'real '
+assert_eq 'an FQDN alone stays' "$(hosts_for f $'Host only.example.org\n')" 'only.example.org '
+assert_eq 'host is case-insensitive' "$(hosts_for g $'HOST Box box.lan\n')" 'Box box.lan '
+
+printf '\n=== known_hosts does not bring a folded FQDN back ===\n'
+HOME="${tmp}/home.h"
+export HOME
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host web web.example.org\n' > "${HOME}/.ssh/config.d/x.conf"
+printf 'web.example.org ssh-ed25519 AAAA\n[web.example.org]:2222 ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
+assert_eq 'the FQDN stays folded; an unrelated known host stays' "$(_init_ssh_hosts | tr '\n' ' ')" 'other.example.org web '
+
+printf '\n=== a comment after the names, and a negation, never hide the real alias ===\n'
+assert_eq 'a comment word is not a fold target' "$(hosts_for i $'Host web.example.org # web server\n')" 'web.example.org '
+assert_eq 'a negation line is not folded, the long alias stays' "$(hosts_for j $'Host web web.example.org !web\n')" 'web web.example.org '
+
+printf '\n=== the inherited ssh/mosh completer is wrapped, so cssh/cesh/cmsh fold too ===\n'
+HOME="${tmp}/home.k"
+export HOME
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host web web.example.org\nHost db\n' > "${HOME}/.ssh/config.d/x.conf"
+_fake_ssh_complete() { COMPREPLY=(web web.example.org db alice@web.example.org "web.example.org:"); }
+complete -F _fake_ssh_complete -o nospace ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cssh
+spec="$(complete -p cssh)"
+case "$spec" in *'-F _init_ssh_folded_complete'*) pass_case 'cssh is bound to the folding wrapper' ;; *) fail_case "cssh spec: ${spec}" ;; esac
+case "$spec" in *'-o nospace'*) pass_case 'the completer options are kept' ;; *) fail_case "options lost: ${spec}" ;; esac
+COMP_LINE='cssh '
+COMP_POINT=${#COMP_LINE}
+COMP_WORDS=(cssh '')
+COMP_CWORD=1
+COMPREPLY=()
+_init_ssh_folded_complete cssh '' ''
+assert_eq 'folded spellings are dropped, others kept' "${COMPREPLY[*]}" 'web db'
+
+printf '\n=== a name a negated line keeps stays; a hyphenated completer name is wrapped whole ===\n'
+assert_eq 'a negated line protects its alias from a fold elsewhere' "$(hosts_for m $'Host web web.example.org\nHost web.example.org !web\n')" 'web web.example.org '
+_fake-ssh:complete() { COMPREPLY=(web web.example.org); }
+complete -F _fake-ssh:complete ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cmsh
+spec="$(complete -p cmsh)"
+case "$spec" in *'-F _init_ssh_folded_complete cmsh'*) pass_case 'the hyphenated name is replaced whole' ;; *) fail_case "cmsh spec: ${spec}" ;; esac
+HOME="${tmp}/home.k"
+COMP_LINE='cmsh '
+COMP_POINT=${#COMP_LINE}
+COMP_WORDS=(cmsh '')
+COMPREPLY=()
+_init_ssh_folded_complete cmsh '' ''
+assert_eq 'the original hyphenated completer still runs' "${COMPREPLY[*]}" 'web'
+
+printf '\n=== only the destination word is folded ===\n'
+HOME="${tmp}/home.k"
+_fake_ssh_complete() { COMPREPLY=(web web.example.org db); }
+# Drives the wrapper the way bash does: COMP_LINE is the typed text, COMP_WORDS is that text split at blanks
+# and also at the COMP_WORDBREAKS characters @ : = (each break char becomes a word of its own, "alice@" being
+# "alice" "@"), and the word to complete is the last one.
+fold_case()
+{
+    local line="$*" split="" c i
+    local -a words=()
+    COMP_LINE="$line"
+    COMP_POINT=${#COMP_LINE}
+    # COMP_WORDS describes only the command being completed, not what precedes a ; | & on the line.
+    line="${line##*[;|&]}"
+    line="${line# }"
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        case "$c" in
+            ' ') split+=$'\n' ;;
+            '@' | ':' | '=') split+=$'\n'"$c"$'\n' ;;
+            *) split+="$c" ;;
+        esac
+    done
+    [[ "$line" == *' ' || -z "$line" ]] && split+=$'\n'
+    while IFS= read -r c; do words+=("$c"); done <<< "$split"
+    # Drop the empty words the break characters produced between themselves and a blank, keep the last.
+    COMP_WORDS=()
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        [[ -z "${words[i]}" && $i -lt $((${#words[@]} - 1)) ]] && continue
+        COMP_WORDS+=("${words[i]}")
+    done
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+    COMPREPLY=()
+    _init_ssh_folded_complete "${COMP_WORDS[0]}" "${COMP_WORDS[COMP_CWORD]}" ''
+    printf '%s' "${COMPREPLY[*]}"
+}
+complete -F _fake_ssh_complete ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cssh
+assert_eq 'the destination is folded' "$(fold_case cssh '')" 'web db'
+assert_eq 'after options that take no value' "$(fold_case cssh -v -A '')" 'web db'
+assert_eq 'the value of -i keeps every candidate' "$(fold_case cssh -i '')" 'web web.example.org db'
+assert_eq 'the value of -F keeps every candidate' "$(fold_case cssh -F web.)" 'web web.example.org db'
+assert_eq 'after -p 22 the destination is folded' "$(fold_case cssh -p 22 '')" 'web db'
+assert_eq 'a remote command after the destination is left alone' "$(fold_case cssh web '')" 'web web.example.org db'
+fold_case cssh -o User=x 'alice@' > /dev/null
+assert_eq 'the helper splits at @ : = like bash' "$(printf '%s|' "${COMP_WORDS[@]}")" 'cssh|-o|User|=|x|alice|@||'
+assert_eq 'user@ destination is folded' "$(fold_case cssh 'alice@')" 'web db'
+assert_eq 'after -o Key=value the destination is folded' "$(fold_case cssh -o User=x '')" 'web db'
+assert_eq 'after -L 8080:h:80 the destination is folded' "$(fold_case cssh -L 8080:h:80 '')" 'web db'
+assert_eq 'after -B en0 the destination is folded' "$(fold_case cssh -B en0 '')" 'web db'
+assert_eq 'the value of a bundled -vi keeps every candidate' "$(fold_case cssh -vi web.e)" 'web web.example.org db'
+assert_eq 'a bundled -vp 22 is skipped, the destination folds' "$(fold_case cssh -vp 22 '')" 'web db'
+assert_eq 'an inline value -p22 does not eat the next word' "$(fold_case cssh -p22 '')" 'web db'
+assert_eq 'only the command after && counts' "$(fold_case true '&&' cssh '')" 'web db'
+assert_eq 'a destination of an earlier command does not count' "$(fold_case ssh host ';' cssh '')" 'web db'
+assert_eq 'an fzf ** trigger is left alone' "$(fold_case cssh 'web**')" 'web web.example.org db'
+
+test_summary
