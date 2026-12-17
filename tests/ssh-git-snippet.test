@@ -1,0 +1,519 @@
+#!/usr/bin/env bash
+# provision's install_git_ssh_snippet: installs an ssh host snippet that lives in another git clone, read from
+# that clone's origin/main, into ~/.ssh/config.d/init-files-lan-hosts.conf. Hermetic: throwaway HOME and repos.
+# The functions under test are eval'd from provision_init_files and call the stubs and read the variables defined here,
+# so shellcheck cannot see those uses (SC2034 unused variable, SC2317/SC2329 unreachable or never-invoked function).
+# shellcheck disable=SC2034,SC2317,SC2329
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+TOOL_EXPORTS=()
+# The shared verifier that provision uses for recorded tool paths.
+# shellcheck disable=SC1091
+source "${root}/lib/tool_path"
+log() { printf 'LOG %s\n' "$*"; }
+init_files_warn() { printf 'WARNING: %s\n' "$*"; }
+ensure_ssh_config_include() { return 0; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
+# new_home sets the variables that provision_init_files assigns just before the function.
+eval "$(sed -n '/^ssh_snippet_allowed_directives=/p' "${root}/provision_init_files")"
+for fn in ssh_snippet_problem ssh_snippet_host_patterns ssh_snippet_recorded_tool ssh_snippet_ssh_binaries remove_stale_lan_snippet install_git_ssh_snippet _init_files_migrate_bonjour_scoped_files; do
+    eval "$(sed -n "/^${fn}()/,/^}/p" "${root}/provision_init_files")"
+done
+
+good_snippet=$'Host alpha alpha.example.org\n    HostName alpha.example.org\n'
+
+# A clone whose origin/main holds the snippet at ssh/hosts.conf. Args: name, snippet text.
+make_clone()
+{
+    local origin="${tmp}/origin.$1" clone="${tmp}/clone.$1"
+    git init -q "$origin"
+    # Not "git init -b main": that needs git 2.28, and Rocky 8.1 (a supported tier) has 2.18.
+    git -C "$origin" symbolic-ref HEAD refs/heads/main
+    mkdir -p "${origin}/ssh"
+    printf '%s' "$2" > "${origin}/ssh/hosts.conf"
+    git -C "$origin" add ssh/hosts.conf
+    git -C "$origin" commit -q -m init
+    git clone -q "$origin" "$clone"
+}
+
+# Assigned in new_home by eval'ing provision_init_files's own definition (so shellcheck cannot see the assignment).
+ssh_lan_snippet=''
+
+new_home()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    tools_dir="${HOME}/.config/init-files"
+    init_files_host=testhost
+    ssh_config_d="${HOME}/.ssh/config.d"
+    ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+    # The destination name is provision's own definition (it carries the host key), not a copy of it.
+    eval "$(sed -n '/^ssh_lan_snippet=/p' "${root}/provision_init_files")"
+    mkdir -p "$tools_dir"
+    unset INIT_FILES_SSH_SNIPPET_SRC
+}
+
+printf '\n=== nothing configured: nothing happens ===\n'
+new_home a
+out="$(install_git_ssh_snippet)"
+assert_eq 'silent when unset' "$out" ''
+if [[ ! -e "$ssh_lan_snippet" ]]; then pass_case 'no snippet written'; else fail_case 'snippet written without a source'; fi
+
+printf '\n=== source from the remembered file: installed from origin/main, mode 600, idempotent ===\n'
+new_home b
+make_clone b "$good_snippet"
+printf '%s\n' "${tmp}/clone.b:ssh/hosts.conf" > "$ssh_snippet_src_file"
+out="$(install_git_ssh_snippet)"
+assert_contains 'first run installs' "$out" 'Installed'
+assert_eq 'content matches' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+assert_eq 'mode 600' "$(find "$ssh_lan_snippet" -perm 600 | wc -l | tr -d ' ')" '1'
+out="$(install_git_ssh_snippet)"
+assert_contains 'second run is a no-op' "$out" 'OK '
+
+printf '\n=== a dirty working tree never reaches ssh: only origin/main does ===\n'
+printf 'Host dirty\n' > "${tmp}/clone.b/ssh/hosts.conf"
+install_git_ssh_snippet > /dev/null
+assert_eq 'uncommitted edit ignored' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+
+printf '\n=== the env var works without the remembered file ===\n'
+new_home c
+make_clone c "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.c:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+assert_eq 'installed via env' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+
+printf '\n=== anything outside the allowlist is refused, in every syntax ===\n'
+new_home d
+i=0
+for bad_line in \
+    'ProxyCommand nc evil 22' \
+    'proxycommand=nc evil 22' \
+    'ProxyCommand = nc evil 22' \
+    'LocalCommand id' \
+    'PermitLocalCommand yes' \
+    'KnownHostsCommand /bin/x' \
+    'Match host foo exec "id"' \
+    'Match !exec "id"' \
+    'Match all' \
+    'Include /tmp/other.conf' \
+    'PKCS11Provider /tmp/evil.so' \
+    'SecurityKeyProvider /tmp/evil.so' \
+    'ProxyJump somewhere' \
+    'PubkeyAcceptedAlgorithms +ssh-rsa' \
+    'SetEnv X=1'; do
+    i=$((i + 1))
+    make_clone "d${i}" "$(printf 'Host x\n    HostName x.example.org\n    %s\n' "$bad_line")"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.d${i}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused: ${bad_line}" "$out" 'is not allowed'
+    if [[ -e "$ssh_lan_snippet" ]]; then fail_case "installed despite: ${bad_line}"; fi
+done
+
+printf '\n=== structure: Host first, plain host names only, and ssh must accept the file ===\n'
+new_home s
+j=0
+for bad_file in \
+    $'HostName evil.example.org\nHost x\n    User me\n' \
+    $'User someone\nHost x\n' \
+    $'Host *\n    User me\n' \
+    $'Host a?\n    User me\n' \
+    $'Host !x y\n    User me\n' \
+    $'Host\n    User me\n' \
+    $'Host alpha\n    Port banana\n'; do
+    j=$((j + 1))
+    make_clone "s${j}" "$bad_file"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.s${j}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused structure case ${j}" "$out" 'refused'
+    if [[ -e "$ssh_lan_snippet" ]]; then fail_case "installed structure case ${j}"; fi
+done
+assert_contains 'bad port is reported as an ssh rejection' "$out" 'ssh rejects it'
+
+printf '\n=== warnings go through init_files_warn, so --quiet cannot hide them ===\n'
+assert_contains 'refusal is a WARNING' "$out" 'WARNING: ssh snippet source'
+
+printf '\n=== a stale snippet that cannot be removed is reported and fails ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make rm fail'
+else
+new_home r
+make_clone r "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.r:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+unset INIT_FILES_SSH_SNIPPET_SRC
+chmod 500 "$ssh_config_d"
+rc=0
+out="$(install_git_ssh_snippet)" || rc=$?
+chmod 700 "$ssh_config_d"
+assert_contains 'failed removal is a WARNING' "$out" 'could not remove stale'
+if [[ $rc -ne 0 ]]; then pass_case 'failed removal returns failure'; else fail_case 'failed removal returned success'; fi
+if [[ "$out" == *'Removed'* ]]; then fail_case 'said Removed although it was not'; else pass_case 'does not claim a removal'; fi
+fi
+
+printf '\n=== a github.com block is refused (it could redirect git-over-ssh) ===\n'
+new_home gh
+k=0
+for pat in github.com GitHub.com gist.github.com; do
+    k=$((k + 1))
+    # Numbered, not named after the pattern: macOS paths are case-insensitive, so github.com and GitHub.com would collide.
+    make_clone "gh${k}" "$(printf 'Host %s\n    HostName evil.example.org\n' "$pat")"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.gh${k}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused: Host ${pat}" "$out" 'is GitHub'
+done
+
+printf '\n=== an empty source has its own message and removes the installed copy ===\n'
+new_home em
+make_clone em "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.em:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+: > "${tmp}/origin.em/ssh/hosts.conf"
+git -C "${tmp}/origin.em" commit -q -am empty
+git -C "${tmp}/clone.em" pull -q
+out="$(install_git_ssh_snippet)"
+assert_contains 'empty source is reported as empty' "$out" 'is empty'
+assert_not_contains 'empty source is not called missing' "$out" 'no ssh/hosts.conf on origin/main'
+if [[ -e "$ssh_lan_snippet" ]]; then fail_case 'stale snippet kept for an empty source'; else pass_case 'stale snippet removed for an empty source'; fi
+
+printf '\n=== the probe covers each declared name, not only an unmatched one ===\n'
+new_home pr
+make_clone pr $'Host alpha\n    HostName %Q\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.pr:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+out="$(install_git_ssh_snippet)"
+assert_contains 'a value that only fails for the matching host is refused' "$out" 'rejects it for alpha'
+if [[ -e "$ssh_lan_snippet" ]]; then fail_case 'installed although it fails for alpha'; fi
+
+printf '\n=== Host must be written with whitespace (completion reads whitespace-separated headers) ===\n'
+new_home ho
+k=0
+for host_line in 'Host=alpha' 'Host = alpha' 'host =alpha'; do
+    k=$((k + 1))
+    make_clone "ho${k}" "$(printf '%s\n    User me\n' "$host_line")"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.ho${k}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused: ${host_line}" "$out" 'with whitespace'
+done
+make_clone hoc $'Host alpha\n    User=me\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.hoc:ssh/hosts.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'other directives may still use =' "$out" 'Installed'
+
+printf '\n=== a NUL byte is refused: OpenSSH reads it as the end of a line ===\n'
+nulfile="${tmp}/nul.conf"
+printf '\0Host alpha\nHostName redirected.invalid\n' > "$nulfile"
+assert_contains 'leading NUL refused' "$(ssh_snippet_problem "$nulfile")" 'NUL'
+printf 'Host alpha\n    HostName a.example.org\0\n' > "$nulfile"
+assert_contains 'trailing NUL refused' "$(ssh_snippet_problem "$nulfile")" 'NUL'
+printf 'Host alpha\n    HostName a.example.org\n' > "$nulfile"
+assert_eq 'a clean file has no problem' "$(ssh_snippet_problem "$nulfile")" ''
+
+printf '\n=== the NUL check refuses the file when tr cannot run (it never passes by accident) ===\n'
+printf 'Host alpha\n    HostName a.example.org\n' > "$nulfile"
+assert_contains 'no tr means refused, not accepted' "$(PATH="${tmp}/empty" ssh_snippet_problem "$nulfile")" 'NUL'
+
+printf '\n=== the source directory must be absolute ===\n'
+new_home ab
+INIT_FILES_SSH_SNIPPET_SRC='relative/clone:ssh/hosts.conf'
+export INIT_FILES_SSH_SNIPPET_SRC
+out="$(install_git_ssh_snippet)"
+assert_contains 'relative clone dir refused' "$out" 'must be <absolute-clone-dir>'
+
+printf '\n=== a local branch named origin/main cannot stand in for the remote-tracking branch ===\n'
+new_home rb
+make_clone rb "$good_snippet"
+git -C "${tmp}/clone.rb" checkout -q -b origin/main
+printf 'Host evil\n    HostName evil.example.org\n' > "${tmp}/clone.rb/ssh/hosts.conf"
+git -C "${tmp}/clone.rb" commit -q -am unmerged
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.rb:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+assert_eq 'the remote-tracking content is installed, not the local branch' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+
+printf '\n=== on a shared home one host never removes another host'"'"'s snippet ===\n'
+new_home nf
+make_clone nf "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.nf:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+host_a_snippet="$ssh_lan_snippet"
+init_files_host=otherhost
+eval "$(sed -n '/^ssh_lan_snippet=/p' "${root}/provision_init_files")"
+unset INIT_FILES_SSH_SNIPPET_SRC
+ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+install_git_ssh_snippet > /dev/null
+if [[ -f "$host_a_snippet" ]]; then pass_case "host B without a source leaves host A's snippet"; else fail_case "host B removed host A's snippet"; fi
+
+printf '\n=== the allowed directives install, in any case and with = syntax ===\n'
+new_home e
+make_clone e $'# comment\n\nHost alpha alpha.example.org\n    hostname=alpha.example.org\n    USER me\n    Port 2222\n    IdentityFile ~/.ssh/key\n    IdentitiesOnly yes\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.e:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+out="$(install_git_ssh_snippet)"
+assert_contains 'allowed directives install' "$out" 'Installed'
+
+printf '\n=== a snippet installed earlier is removed when it is no longer wanted ===\n'
+for case_name in unset refused missing nonclone badspec; do
+    new_home "f${case_name}"
+    make_clone "f${case_name}" "$good_snippet"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.f${case_name}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    install_git_ssh_snippet > /dev/null
+    [[ -f "$ssh_lan_snippet" ]] || fail_case "setup: no snippet for ${case_name}"
+    case "$case_name" in
+        unset) unset INIT_FILES_SSH_SNIPPET_SRC ;;
+        refused)
+            printf 'Host x\n    ProxyCommand id\n' > "${tmp}/origin.f${case_name}/ssh/hosts.conf"
+            git -C "${tmp}/origin.f${case_name}" commit -q -am bad
+            git -C "${tmp}/clone.f${case_name}" pull -q ;;
+        missing) INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.f${case_name}:ssh/gone.conf" ;;
+        nonclone) INIT_FILES_SSH_SNIPPET_SRC="${tmp}/not-a-clone:ssh/hosts.conf" ;;
+        badspec) INIT_FILES_SSH_SNIPPET_SRC='no-colon-here' ;;
+    esac
+    export INIT_FILES_SSH_SNIPPET_SRC
+    [[ "$case_name" == unset ]] && unset INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "stale snippet removed: ${case_name}" "$out" 'Removed'
+    if [[ -e "$ssh_lan_snippet" ]]; then fail_case "stale snippet kept: ${case_name}"; fi
+done
+
+printf '\n=== a rename retires the old key'"'"'s snippet even when no preference file moved ===\n'
+new_home rp
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+_init_files_migrate_bonjour_scoped_files > /dev/null
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old key snippet stays under the old key'; else pass_case 'old key snippet is no longer under the old key'; fi
+assert_eq 'the snippet is carried over to the new key' "$(cat "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" 2> /dev/null)" 'Host a'
+unset -f hostname
+
+printf '\n=== a rename keeps the new key'"'"'s own copy and drops the old one ===\n'
+new_home rk
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host old\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+printf 'Host new\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf"
+out="$(_init_files_migrate_bonjour_scoped_files)"
+assert_contains 'the old copy is retired' "$out" 'Retired'
+assert_eq "the new key's own copy is kept" "$(cat "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf")" 'Host new'
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old copy not removed'; else pass_case 'old copy removed'; fi
+
+printf '\n=== a failed retirement is reported, not logged as Retired, and retried on the next run ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make rm fail'
+else
+    printf 'Host old\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+    chmod 500 "${HOME}/.ssh/config.d"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    assert_contains 'failure is a WARNING' "$out" 'could not retire'
+    if [[ "$out" == *'Retired'* ]]; then fail_case 'logged Retired although the delete failed'; else pass_case 'does not claim a retirement'; fi
+    chmod 700 "${HOME}/.ssh/config.d"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    assert_contains 'the next run retries and succeeds' "$out" 'Retired'
+fi
+unset -f hostname
+
+printf '\n=== a source preference that cannot move keeps the old snippet in place ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make mv fail'
+else
+    new_home ps
+    init_files_host=newname
+    tools_dir="${HOME}/.config/init-files"
+    OSTYPE=linux-gnu
+    _init_files_sanitize_host() { printf '%s' "$1"; }
+    hostname() { printf 'oldname\n'; }
+    mkdir -p "$tools_dir" "${HOME}/.ssh/config.d"
+    printf '/x:y\n' > "${tools_dir}/ssh-snippet-src.oldname"
+    printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+    chmod 500 "$tools_dir"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    chmod 700 "$tools_dir"
+    assert_contains 'the stuck preference is reported' "$out" 'could not move ssh-snippet-src'
+    if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" && ! -e "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" ]]; then pass_case 'old snippet stays for the retry'; else fail_case 'snippet moved although its preference did not'; fi
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" && -e "${tools_dir}/ssh-snippet-src.newname" ]]; then pass_case 'the next run moves both'; else fail_case 'retry did not move both'; fi
+    unset -f hostname
+fi
+
+printf '\n=== path and clone problems warn ===\n'
+new_home g
+make_clone g "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.g:../etc/passwd"
+out="$(install_git_ssh_snippet)"
+assert_contains 'path traversal refused' "$out" 'must be'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.g:ssh/missing.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'missing file on origin/main warned' "$out" 'no ssh/missing.conf on origin/main'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/not-a-clone:ssh/hosts.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'non-clone warned' "$out" 'is not the root of a git clone'
+
+printf '\n=== a subdirectory of another repository is not a clone ===\n'
+new_home sub
+make_clone sub "$good_snippet"
+mkdir -p "${tmp}/clone.sub/inner"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.sub/inner:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+out="$(install_git_ssh_snippet)"
+assert_contains 'subdirectory of a repo refused' "$out" 'is not the root of a git clone'
+
+printf '\n=== the temp file is created beside the destination and nothing is left behind ===\n'
+new_home at
+make_clone at "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.at:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+assert_eq 'only the snippet is in config.d' "$(ls -A "$ssh_config_d")" "init-files-lan-hosts.${init_files_host}.conf"
+make_clone at2 $'Host x\n    ProxyCommand id\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.at2:ssh/hosts.conf"
+install_git_ssh_snippet > /dev/null
+assert_eq 'a refused run leaves no temp file' "$(ls -A "$ssh_config_d")" ''
+
+printf '\n=== every ssh that will read the file must accept it, and no ssh means refused ===\n'
+new_home ss
+make_clone ss "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.ss:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+mkdir -p "${tmp}/oldssh" "${tmp}/empty"
+printf '#!/bin/sh\necho "old ssh: Bad configuration option" >&2\nexit 255\n' > "${tmp}/oldssh/ssh"
+chmod +x "${tmp}/oldssh/ssh"
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/oldssh/ssh")
+out="$(install_git_ssh_snippet)"
+assert_contains 'the recorded ssh rejecting it refuses the file' "$out" "oldssh/ssh rejects it"
+if [[ -e "$ssh_lan_snippet" ]]; then fail_case 'installed although the recorded ssh rejects it'; fi
+TOOL_EXPORTS=()
+out="$(PATH="${tmp}/oldssh:$PATH" install_git_ssh_snippet)"
+assert_contains 'the ssh first on PATH rejecting it refuses the file' "$out" 'rejects it'
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/oldssh/ssh")
+list="$(PATH="${tmp}/oldssh:$PATH" ssh_snippet_ssh_binaries)"
+TOOL_EXPORTS=()
+assert_eq 'the same ssh is listed once' "$(printf '%s\n' "$list" | grep -c "${tmp}/oldssh/ssh")" '1'
+
+printf '\n=== the git that record_tool chose is used, even when it is not on PATH ===\n'
+new_home rg
+make_clone rg "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.rg:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+# A PATH with the tools the function needs but no git.
+shim="${tmp}/shim"
+mkdir -p "$shim"
+# Optional resolver tools (realpath, readlink, python3) are linked only when this host has them: lib/tool_path falls back
+# without them, and a missing one must not abort the test.
+for tool in mkdir mktemp tr cmp mv chmod rm ssh uname dirname wc realpath readlink python3; do
+    tool_path="$(command -v "$tool" 2> /dev/null || true)"
+    if [[ -n "$tool_path" ]]; then ln -sf "$tool_path" "${shim}/${tool}"; fi
+done
+real_git="$(command -v git)"
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'no recorded git and none on PATH is reported' "$out" 'git is not installed'
+TOOL_EXPORTS=("init_tool_git=${real_git}")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'the recorded git is used although PATH has none' "$out" 'Installed'
+TOOL_EXPORTS=("init_tool_git=${tmp}/not-executable")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'a recorded path that is not executable is ignored' "$out" 'git is not installed'
+TOOL_EXPORTS=()
+
+printf '\n=== a Mac rename carries the remembered source to the new host key ===\n'
+new_home mg
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+printf '%s\n' 'clone:ssh/hosts.conf' > "${tools_dir}/ssh-snippet-src.oldname"
+_init_files_migrate_bonjour_scoped_files > /dev/null
+assert_eq 'the remembered source moved to the new key' "$(cat "$ssh_snippet_src_file" 2> /dev/null)" 'clone:ssh/hosts.conf'
+if [[ -e "${tools_dir}/ssh-snippet-src.oldname" ]]; then fail_case 'the old-key file was left behind'; else pass_case 'the old-key file is gone'; fi
+unset -f hostname
+
+printf '\n=== no git on PATH: says so, and leaves an installed snippet alone ===\n'
+new_home h
+make_clone h "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.h:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+out="$(PATH=/nonexistent install_git_ssh_snippet)"
+assert_contains 'git missing is reported as such' "$out" 'git is not installed'
+if [[ -f "$ssh_lan_snippet" ]]; then pass_case 'installed snippet left in place'; else fail_case 'snippet removed although git is missing'; fi
+
+printf '\n=== a recorded path must pass the shared verifier: a directory or relative path is ignored ===\n'
+new_home vf
+make_clone vf "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.vf:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+mkdir -p "${tmp}/adir"
+TOOL_EXPORTS=("init_tool_git=${tmp}/adir")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'a directory is not a recorded git' "$out" 'git is not installed'
+TOOL_EXPORTS=("init_tool_git=git")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'a relative recorded path is not used' "$out" 'git is not installed'
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/adir")
+assert_eq 'a directory is not a recorded ssh' "$(PATH="$shim" ssh_snippet_ssh_binaries | grep -c "${tmp}/adir")" '0'
+TOOL_EXPORTS=()
+
+printf '\n=== identical content still repairs a loose mode ===\n'
+new_home md
+make_clone md "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.md:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+chmod 644 "$ssh_lan_snippet"
+out="$(install_git_ssh_snippet)"
+assert_contains 'identical content takes the OK path' "$out" 'OK'
+assert_eq 'the mode is back to 600' "$(find "$ssh_lan_snippet" -perm 600 | wc -l | tr -d ' ')" '1'
+
+printf '\n=== a rename retires the old host key'"'"'s installed snippet and keeps unrelated hosts ===\n'
+new_home rn
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf '%s\n' 'clone:ssh/hosts.conf' > "${tools_dir}/ssh-snippet-src.oldname"
+printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+printf 'Host b\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.unrelated.conf"
+_init_files_migrate_bonjour_scoped_files > /dev/null
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'the old key snippet stays active'; else pass_case 'the old key snippet is retired'; fi
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.unrelated.conf" ]]; then pass_case 'an unrelated host snippet is kept'; else fail_case 'an unrelated host snippet was removed'; fi
+unset -f hostname
+
+printf '\n=== provision calls the step so that its failure cannot abort provisioning (set -e) ===\n'
+call_line="$(grep -n '^install_git_ssh_snippet' "${root}/provision_init_files" | grep -v '()' || true)"
+assert_contains 'call site tolerates failure' "$call_line" '|| init_files_warn'
+
+test_summary

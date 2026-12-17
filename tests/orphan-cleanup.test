@@ -23,6 +23,7 @@ pipx="$tmp/pipx"
 mkdir -p "$cfg" "$pipx/current-host" "$pipx/legacy-host" "$pipx/nfs-peer"
 touch "$cfg/tools.current-host" "$cfg/tools.legacy-host" \
     "$cfg/github-https.legacy-host" "$cfg/fancy-prompt.other" \
+    "$cfg/ssh-snippet-src.legacy-host" "$cfg/ssh-snippet-src.current-host" \
     "$cfg/tools.nfs-peer" "$cfg/tools"
 
 printf '\n=== normalize mac ===\n'
@@ -55,6 +56,8 @@ printf '\n=== default orphan list ignores unregistered NFS peers ===\n'
 list="$(init_files_orphan_list "$cfg" "$pipx" 'current-host')"
 assert_not_contains 'skips unregistered legacy tools' "$list" "$cfg/tools.legacy-host"
 assert_not_contains 'skips unregistered fancy' "$list" "$cfg/fancy-prompt.other"
+assert_not_contains 'skips unregistered ssh-snippet-src' "$list" "$cfg/ssh-snippet-src.legacy-host"
+assert_not_contains 'keeps current ssh-snippet-src' "$list" "$cfg/ssh-snippet-src.current-host"
 assert_not_contains 'skips unregistered pipx' "$list" "$pipx/legacy-host"
 assert_not_contains 'keeps MAC peer tools' "$list" "$cfg/tools.nfs-peer"
 assert_not_contains 'keeps current tools' "$list" "$cfg/tools.current-host"
@@ -68,6 +71,7 @@ init_files_orphan_include_unregistered=0
 assert_contains 'unreg legacy tools' "$list_u" "$cfg/tools.legacy-host"
 assert_contains 'unreg github-https' "$list_u" "$cfg/github-https.legacy-host"
 assert_contains 'unreg fancy' "$list_u" "$cfg/fancy-prompt.other"
+assert_contains 'unreg ssh-snippet-src' "$list_u" "$cfg/ssh-snippet-src.legacy-host"
 assert_contains 'unreg pipx' "$list_u" "$pipx/legacy-host"
 assert_not_contains 'unreg keeps MAC peer' "$list_u" "$cfg/tools.nfs-peer"
 assert_not_contains 'unreg keeps current' "$list_u" "$cfg/tools.current-host"

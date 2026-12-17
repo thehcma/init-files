@@ -73,7 +73,7 @@ init_files_host="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
 # Call after log() is defined.
 _init_files_migrate_bonjour_scoped_files()
 {
-    local scutil_bin local_raw local_host prefix src dest tag
+    local scutil_bin local_raw local_host prefix src dest tag old_snippet new_snippet pref_stuck
     local -a legacy_hosts=()
 
     mkdir -p "$tools_dir" 2>/dev/null || true
@@ -96,16 +96,42 @@ _init_files_migrate_bonjour_scoped_files()
     [[ -n "$tag" && "$tag" != "$init_files_host" ]] && legacy_hosts+=("$tag")
 
     for local_host in "${legacy_hosts[@]}"; do
-        for prefix in no-dev github-https github-ssh fancy-prompt tools; do
+        pref_stuck=0
+        for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
             src="$tools_dir/${prefix}.${local_host}"
             dest="$tools_dir/${prefix}.${init_files_host}"
             if [[ -e "$src" && ! -e "$dest" ]]; then
                 mv "$src" "$dest" 2>/dev/null || true
                 if [[ -e "$dest" ]]; then
                     log "Migrated ${prefix}.${local_host} -> ${prefix}.${init_files_host}"
+                elif [[ "$prefix" == ssh-snippet-src ]]; then
+                    pref_stuck=1
                 fi
             fi
         done
+        # The installed snippet is named after the host key too. A legacy key is this machine's own former name, so its
+        # copy is carried over to the current key (kept, so a host without git keeps its completions until the source is
+        # read again), or dropped when the current key already has its own. This does not depend on the preference file,
+        # and a failure is reported and retried on the next run (the legacy key is derived from the machine each time).
+        old_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf"
+        new_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${init_files_host}.conf"
+        if [[ -f "$old_snippet" && "$pref_stuck" == 1 ]]; then
+            # The source preference did not move, so the new key would look unconfigured and the installer would delete the
+            # moved copy. Keep the old copy in place; both moves are retried on the next run.
+            init_files_warn "could not move ssh-snippet-src.${local_host} to the new host key, so ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf stays where it is (retried on the next run)"
+        elif [[ -f "$old_snippet" ]]; then
+            if [[ -e "$new_snippet" ]]; then
+                if rm -f "$old_snippet" 2>/dev/null && [[ ! -e "$old_snippet" ]]; then
+                    log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host}; its own copy is kept)"
+                else
+                    init_files_warn "could not retire ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf; its host blocks stay active (retried on the next run)"
+                fi
+            elif mv "$old_snippet" "$new_snippet" 2>/dev/null; then
+                log "Migrated init-files-lan-hosts.${local_host}.conf -> init-files-lan-hosts.${init_files_host}.conf"
+            else
+                init_files_warn "could not move ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf to the new host key (retried on the next run)"
+            fi
+        fi
     done
 }
 
@@ -2364,6 +2390,263 @@ install_ssh_config_snippet()
     log "Installed ${dest_file/#$HOME/~}"
 }
 
+# Optional extra ssh host snippet kept in a git clone of another repository (for example a private infrastructure
+# repo that lists the LAN machines), so cssh / cmsh / cesh tab-complete those names. Nothing about that repo is
+# hardcoded here. The source is "<clone-dir>:<path-in-repo>", from INIT_FILES_SSH_SNIPPET_SRC or the one-line file
+# ~/.config/init-files/ssh-snippet-src.<hostname>.
+# The file is read from the clone's refs/remotes/origin/main (spelled out: a local branch or tag named origin/main would win
+# over the short name; merged state only: a dirty or unmerged working tree never reaches
+# ~/.ssh) and installed as ~/.ssh/config.d/init-files-lan-hosts.<hostname>.conf. The name carries the host key like the
+# source preference does: a home shared over NFS keeps one file per host, so a host without a source removes only its
+# own copy and never another host's. It sorts after init-files-hosts.conf, and ssh keeps
+# the first value it finds for each directive, so for a host both files define the overlay's values win for the
+# directives the overlay sets, and this snippet fills in the rest (Port, User, ...).
+# The allowlist is limited to long-standing directives (no PubkeyAcceptedAlgorithms, which older OpenSSH rejects): on a home
+# shared over NFS every host's copy is included by every host, and only this host's ssh is checked.
+# The whole file is refused (ssh_snippet_problem) unless it is a list of host blocks: only an allowlist of plain
+# connection directives (ssh can run code from many others: ProxyCommand, Match exec, PKCS11Provider, ...), a Host line
+# before any other directive, and Host patterns that are plain names, never github.com (a wildcard, an early directive
+# or a github.com block would change every connection or redirect git-over-ssh). `ssh -G` of every ssh that will read it
+# (ssh_snippet_ssh_binaries) must also accept it, because a bad value such as "Port banana" makes ssh abort for every
+# destination; with no ssh to check with the file is refused. When no snippet is installed this run (nothing configured, refused, or
+# unreadable source), a copy this function installed earlier is removed, so stale host blocks do not stay active.
+ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.${init_files_host}.conf"
+ssh_snippet_allowed_directives='host hostname user port identityfile identitiesonly serveraliveinterval serveralivecountmax'
+
+# Print why the file is not acceptable (empty when it is). Handles "Directive value", "Directive=value" and
+# "Directive = value"; comments and blank lines are ignored.
+ssh_snippet_problem()
+{
+    local line key rest after pat seen_host=0
+    local -a pats
+
+    # bash drops NUL bytes when reading, but OpenSSH treats one as the end of a line, so a file with a NUL could pass
+    # every check below and still configure something else.
+    # Compared as streams (not by counting bytes): if tr fails, the streams differ and the file is refused.
+    if ! cmp -s <(LC_ALL=C tr -d '\000' < "$1") "$1"; then
+        printf 'the file contains NUL bytes\n'
+        return 0
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == '#'* ]] && continue
+        key="${line%%[[:space:]=]*}"
+        rest="${line#"$key"}"
+        after="${rest#"${rest%%[![:space:]]*}"}"
+        rest="${rest#"${rest%%[![:space:]=]*}"}"
+        key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+        case " ${ssh_snippet_allowed_directives} " in
+            *" ${key} "*) ;;
+            *)
+                printf "directive '%s' is not allowed (allowed: %s)\n" "$key" "$ssh_snippet_allowed_directives"
+                return 0
+                ;;
+        esac
+        if [[ "$key" == host ]]; then
+            # cssh / cmsh / cesh completion (_init_ssh_hosts) reads whitespace-separated Host headers only.
+            if [[ "$after" == =* ]]; then
+                printf "write the Host line with whitespace, not '=' (tab completion would miss or mangle it)\n"
+                return 0
+            fi
+            seen_host=1
+            read -r -a pats <<< "$rest"
+            if ((${#pats[@]} == 0)); then
+                printf 'a Host line has no pattern\n'
+                return 0
+            fi
+            for pat in "${pats[@]}"; do
+                if [[ ! "$pat" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    printf "Host pattern '%s' is not a plain host name (wildcards and negations would apply to other hosts)\n" "$pat"
+                    return 0
+                fi
+                case "$(printf '%s' "$pat" | tr '[:upper:]' '[:lower:]')" in
+                    github.com | *.github.com)
+                        printf "Host '%s' is GitHub: git-over-ssh settings belong to the overlay's config.github, not to a LAN snippet\n" "$pat"
+                        return 0
+                        ;;
+                esac
+            done
+        elif ((seen_host == 0)); then
+            printf "'%s' comes before the first Host line, so it would apply to every connection\n" "$key"
+            return 0
+        fi
+    done < "$1"
+}
+
+# The path record_tool chose for a tool (init_tool_<name>), else the first on PATH; empty when neither exists.
+ssh_snippet_recorded_tool()
+{
+    local entry
+
+    for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
+        # A recorded path goes through the shared verifier (lib/tool_path), which also rejects directories and relative paths.
+        if [[ "$entry" == "init_tool_${1}="* ]] && init_files_verify_tool_path "${entry#*=}"; then
+            printf '%s\n' "${entry#*=}"
+            return 0
+        fi
+    done
+    command -v "$1" 2> /dev/null || true
+}
+
+# The Host patterns of a snippet that already passed ssh_snippet_problem, one per line.
+ssh_snippet_host_patterns()
+{
+    local line key rest pat
+    local -a pats
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        key="${line%%[[:space:]=]*}"
+        [[ "$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')" == host ]] || continue
+        rest="${line#"$key"}"
+        read -r -a pats <<< "${rest#"${rest%%[![:space:]=]*}"}"
+        for pat in "${pats[@]}"; do
+            printf '%s\n' "$pat"
+        done
+    done < "$1"
+}
+
+# Every ssh that will read the snippet, one path per line, without duplicates: the one record_tool chose (what
+# cssh / cmsh / cesh run), the first on PATH (what git and plain ssh run) and the system one. Different OpenSSH versions
+# accept different values, so the file must pass them all.
+ssh_snippet_ssh_binaries()
+{
+    local entry cand seen=$'\n'
+    local -a cands=()
+
+    for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
+        if [[ "$entry" == init_tool_ssh=* ]] && init_files_verify_tool_path "${entry#init_tool_ssh=}"; then
+            cands+=("${entry#init_tool_ssh=}")
+        fi
+    done
+    cands+=("$(command -v ssh 2> /dev/null || true)" /usr/bin/ssh)
+    for cand in "${cands[@]}"; do
+        [[ -n "$cand" && -x "$cand" && "$seen" != *$'\n'"$cand"$'\n'* ]] || continue
+        seen+="${cand}"$'\n'
+        printf '%s\n' "$cand"
+    done
+}
+
+# Remove a snippet installed earlier. Fails (and says so) when it cannot, because the stale blocks then stay active.
+remove_stale_lan_snippet()
+{
+    [[ -f "$ssh_lan_snippet" ]] || return 0
+    if ! rm -f "$ssh_lan_snippet" 2> /dev/null || [[ -e "$ssh_lan_snippet" ]]; then
+        init_files_warn "could not remove stale ${ssh_lan_snippet/#$HOME/~} (${1}); its host blocks stay active"
+        return 1
+    fi
+    log "Removed  ${ssh_lan_snippet/#$HOME/~} (${1})"
+}
+
+install_git_ssh_snippet()
+{
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin probe
+    local -a probes
+
+    if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
+        IFS= read -r spec < "$ssh_snippet_src_file" || true
+    fi
+    if [[ -z "$spec" ]]; then
+        remove_stale_lan_snippet "no ssh snippet source is configured"
+        return
+    fi
+
+    clone_dir="${spec%%:*}"
+    repo_path="${spec#*:}"
+    clone_dir="${clone_dir/#\~/$HOME}"
+    # An absolute clone directory: a relative one would resolve against whatever directory provision runs from.
+    if [[ "$spec" != *:* || "$clone_dir" != /* || -z "$repo_path" || "$repo_path" == /* || "$repo_path" == *..* ]]; then
+        init_files_warn "ssh snippet source '${spec}' must be <absolute-clone-dir>:<relative-path-in-repo>"
+        remove_stale_lan_snippet "its source is invalid"
+        return
+    fi
+    git_bin="$(ssh_snippet_recorded_tool git)"
+    if [[ -z "$git_bin" ]]; then
+        init_files_warn "ssh snippet source skipped: git is not installed (${ssh_lan_snippet/#$HOME/~} left as is)"
+        return 0
+    fi
+    # The clone's own root, not a subdirectory of some other repository (a dotfiles repo at $HOME, say).
+    clone_real="$(cd -P "$clone_dir" 2> /dev/null && pwd -P)" || clone_real=""
+    clone_top="$("$git_bin" -C "$clone_dir" rev-parse --show-toplevel 2> /dev/null)" || clone_top=""
+    if [[ -z "$clone_real" || -z "$clone_top" || "$clone_top" != "$clone_real" ]]; then
+        init_files_warn "ssh snippet source: ${clone_dir/#$HOME/~} is not the root of a git clone"
+        remove_stale_lan_snippet "its source is not a git clone"
+        return
+    fi
+
+    # Same directory as the destination, so the final mv is an atomic rename (a dot name, no .conf: ssh never includes it).
+    mkdir -p "$ssh_config_d" || return 1
+    tmp=$(mktemp "${ssh_config_d}/.init-files-lan-hosts.XXXXXX") || return 1
+    if ! "$git_bin" -C "$clone_dir" show "refs/remotes/origin/main:${repo_path}" > "$tmp" 2> /dev/null; then
+        rm -f "$tmp"
+        init_files_warn "ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
+        remove_stale_lan_snippet "its source is missing on origin/main"
+        return
+    fi
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        init_files_warn "ssh snippet source: ${repo_path} on origin/main of ${clone_dir/#$HOME/~} is empty"
+        remove_stale_lan_snippet "its source is empty"
+        return
+    fi
+    problem="$(ssh_snippet_problem "$tmp")"
+    if [[ -z "$problem" ]]; then
+        ssh_count=0
+        # An unmatched name still makes ssh parse every line, so a bad value aborts there. A value that is only expanded
+        # for the host that matches (HostName %Q, say) fails only for that host, so each declared name is probed too.
+        probes=(init-files-snippet-probe.invalid)
+        while IFS= read -r probe; do
+            [[ -n "$probe" ]] && probes+=("$probe")
+        done < <(ssh_snippet_host_patterns "$tmp")
+        while IFS= read -r ssh_path; do
+            [[ -n "$ssh_path" ]] || continue
+            ssh_count=$((ssh_count + 1))
+            for probe in "${probes[@]}"; do
+                if ! ssh_err="$("$ssh_path" -G -F "$tmp" "$probe" 2>&1 > /dev/null)"; then
+                    problem="${ssh_path} rejects it for ${probe}: ${ssh_err%%$'\n'*}"
+                    break 2
+                fi
+            done
+        done < <(ssh_snippet_ssh_binaries)
+        if [[ -z "$problem" && $ssh_count -eq 0 ]]; then
+            problem="no ssh was found to check it with"
+        fi
+    fi
+    if [[ -n "$problem" ]]; then
+        rm -f "$tmp"
+        init_files_warn "ssh snippet source ${repo_path} refused: ${problem}"
+        remove_stale_lan_snippet "its source was refused"
+        return
+    fi
+
+    ensure_ssh_config_include || {
+        rm -f "$tmp"
+        return 1
+    }
+    mkdir -p "$ssh_config_d" || {
+        rm -f "$tmp"
+        return 1
+    }
+    if [[ -f "$ssh_lan_snippet" ]] && cmp -s "$tmp" "$ssh_lan_snippet" 2> /dev/null; then
+        rm -f "$tmp"
+        # Same content, but an earlier copy may have a looser mode: nothing else repairs it.
+        if ! chmod 600 "$ssh_lan_snippet" 2> /dev/null; then
+            init_files_warn "could not set mode 600 on ${ssh_lan_snippet/#$HOME/~}"
+            return 1
+        fi
+        log "OK       ${ssh_lan_snippet/#$HOME/~}"
+        return 0
+    fi
+    mv "$tmp" "$ssh_lan_snippet" || {
+        rm -f "$tmp"
+        return 1
+    }
+    chmod 600 "$ssh_lan_snippet" || true
+    log "Installed ${ssh_lan_snippet/#$HOME/~}"
+}
+
 ensure_github_known_hosts()
 {
     local known="${ssh_dir}/known_hosts"
@@ -2518,6 +2801,8 @@ ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || t
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
 install_shared_authorized_keys
 install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+# Optional: a failure here is reported (the function already warned) but must not stop the rest of provisioning (set -e).
+install_git_ssh_snippet || init_files_warn "the optional ssh host snippet step failed; continuing"
 # Drop legacy snippet so Host blocks are not duplicated after rename.
 if [[ -f "$ssh_hosts_snippet" && -f "$ssh_hosts_snippet_legacy" ]]; then
     rm -f "$ssh_hosts_snippet_legacy" || true
