@@ -40,4 +40,12 @@ assert_eq 'patterns are skipped' "$(hosts_for e $'Host * a? !x real\n')" 'real '
 assert_eq 'an FQDN alone stays' "$(hosts_for f $'Host only.example.org\n')" 'only.example.org '
 assert_eq 'host is case-insensitive' "$(hosts_for g $'HOST Box box.lan\n')" 'Box box.lan '
 
+printf '\n=== known_hosts does not bring a folded FQDN back ===\n'
+HOME="${tmp}/home.h"
+export HOME
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host hcf hcf.house.hcma\n' > "${HOME}/.ssh/config.d/x.conf"
+printf 'hcf.house.hcma ssh-ed25519 AAAA\n[hcf.house.hcma]:2222 ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
+assert_eq 'the FQDN stays folded; an unrelated known host stays' "$(_init_ssh_hosts | tr '\n' ' ')" 'hcf other.example.org '
+
 test_summary

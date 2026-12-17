@@ -3453,7 +3453,7 @@ function claude-brk-tech()
     )
 }
 
-# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d; a name followed by its own dotted form on one Host line is listed once) and
+# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d; a name followed by its own dotted form on one Host line is listed once, also when known_hosts has the dotted form) and
 # cleartext names from ~/.ssh/known_hosts[2]. Hashed known_hosts lines are skipped.
 function _init_ssh_hosts()
 {
@@ -3486,7 +3486,7 @@ function _init_ssh_hosts()
                         for (j = 1; j <= n; j++) {
                             if (j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
                         }
-                        if (!dup) print names[i]
+                        print (dup ? "D " : "K ") names[i]
                     }
                 }
             ' "${config_files[@]}"
@@ -3505,12 +3505,18 @@ function _init_ssh_hosts()
                             sub(/\]:[0-9]+$/, "", h)
                         }
                         if (h == "" || h ~ /[*?]/) continue
-                        print h
+                        print "K " h
                     }
                 }
             ' "${known_files[@]}"
         fi
-    } | LC_ALL=C sort -u
+    } | awk '
+        # K = candidate, D = a long spelling folded into a short name on a Host line: it is dropped from
+        # the config names and from known_hosts too, so ssh to the long name does not bring it back.
+        $1 == "D" { drop[$2] = 1; next }
+        $1 == "K" { keep[$2] = 1 }
+        END { for (h in keep) if (!(h in drop)) print h }
+    ' | LC_ALL=C sort -u
 }
 
 # Fuzzy-pick an SSH host. Prints the selection; optional initial query.
