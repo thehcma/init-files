@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # browser_profile — open Chrome / Edge on a profile picked by the account signed in to it, list
 # the profiles, create one for an account, and rename one. macOS only (fails closed elsewhere).
-# The email is the handle: every PROFILE argument matches the account first, then the profile name,
-# then its directory. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
+# The email is the handle: every PROFILE argument matches the exact account, then the exact folder, then the exact
+# profile name, then the looser (case / prefix) matches. Bashrc wrappers `browser_profile`, `chrome` and `edge` call this script and
 # carry its shell completion. See README.md ("Browser profiles").
 # shellcheck disable=SC2317,SC2329  # functions run indirectly (bp_with_browser_closed "$@", the EXIT trap),
 # which the final `; exit` makes shellcheck read as unreachable / never invoked (SC2329 in 0.11)
@@ -212,10 +212,20 @@ def write_json(path, obj):
     bak = path + '.init-files.bak'
     # Private from the first byte (the caller's umask would make it world-readable), also when an
     # older backup exists with a looser mode.
-    fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)  # before the first byte: the creation mode does not touch an existing file
-    with os.fdopen(fd, 'wb') as dst, open(path, 'rb') as src:
-        dst.write(src.read())
+    # Built beside the old backup and swapped in whole, so a failed copy never leaves the previous
+    # edit's recovery file empty or partial.
+    bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bpbak.')
+    try:
+        os.fchmod(bfd, 0o600)  # before the first byte
+        with os.fdopen(bfd, 'wb') as dst, open(path, 'rb') as src:
+            dst.write(src.read())
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(btmp, bak)
+    except BaseException:
+        if os.path.exists(btmp):
+            os.unlink(btmp)
+        raise
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bp.')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -473,8 +483,11 @@ elif mode == 'owns':
                 raise OSError('argv')
         value = None
         for a in args[1:]:
-            if a.startswith(b'--user-data-dir='):
-                value = a[len(b'--user-data-dir='):].decode('utf-8', 'surrogateescape')
+            if a == b'--':
+                break  # Chromium stops reading switches here
+            for pre in (b'--user-data-dir=', b'-user-data-dir='):
+                if a.startswith(pre):
+                    value = a[len(pre):].decode('utf-8', 'surrogateescape')
         if value is None:
             sys.exit(0)
         # A relative value is relative to the browser's own working directory, which is not
@@ -597,16 +610,17 @@ bp_require_known_processes_soft()
     ( bp_require_known_processes ) >/dev/null 2>&1
 }
 
-# Moves directory $1 to the new path $2, never into an existing directory there. 0 moved; else not.
+# Moves directory $1 to the new path $2, never into an existing directory there. 0 moved; else not
+# (also when this system has no exclusive rename: nothing was moved then).
 bp_move_new()
 {
     local rc=0
     bp_py movenew "$1" "$2" || rc=$?
     if ((rc == 3)); then
-        # No atomic refuse-if-exists rename here: check, then mv -n (a window remains).
-        [[ ! -e "$2" ]] || return 1
-        mv -n "$1" "$2" && [[ ! -e "$1" ]]
-        return
+        # No atomic refuse-if-exists rename on this system: a check plus mv leaves a window in
+        # which a recreated folder would receive the data as a subdirectory. Not guessed at:
+        # the source and the recovery state are left as they are.
+        return 1
     fi
     return "$rc"
 }
@@ -875,6 +889,11 @@ bp_recover_pending()
         local listing
         if ! listing="$(bp_py list 2>/dev/null)"; then
             init_files_die "an earlier delete of ${dir} was interrupted and the ${bp_app} profile list cannot be read (${bp_root}/Local State); its folder is in the Trash (${dest}). Fix or restore Local State, then run again"
+        fi
+        if [[ -z "$listing" ]]; then
+            # A readable file that lists no profile at all (an emptied or replaced cache) does not
+            # show the delete was committed: keep the note.
+            init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State lists no profiles; its folder is in the Trash (${dest}). Restore Local State, then run again"
         fi
         if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
             rm -f "$bp_pending"
@@ -1173,14 +1192,20 @@ bp_cmd_new()
     bp_field folder "${bp_root}/${dir}"
     bp_field name "$name"
     if [[ "$signin" -eq 0 ]]; then
-        bp_launch "$dir"
+        if ! bp_launch "$dir"; then
+            rmdir "${bp_root}/${dir}" 2>/dev/null || true
+            init_files_die "could not start ${bp_app}"
+        fi
         bp_ok "Opened in ${bp_app}, not signed in"
         bp_step "Next: sign in there, then name the profile"
         bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         return 0
     fi
 
-    bp_launch "$dir" "${bp_signin_url_prefix}$(bp_urlencode "$account")"
+    if ! bp_launch "$dir" "${bp_signin_url_prefix}$(bp_urlencode "$account")"; then
+        rmdir "${bp_root}/${dir}" 2>/dev/null || true
+        init_files_die "could not start ${bp_app}"
+    fi
     bp_step "Sign in as ${account} in the window that opened"
     bp_note "Accept the browser's sign-in prompt when it appears."
     bp_note "Waiting up to ${wait_s}s for ${bp_app} to record the account (Ctrl-C to stop)…"
@@ -1213,9 +1238,16 @@ bp_cmd_new()
 
 # Removes PROFILE from the browser's list and moves its folder to the Trash (recoverable; the
 # list edit is too, from Local State.init-files.bak). Never Default: the browser's fallback.
+# What a successful delete did to the folder: moved it, or there was none (a stale list entry).
+bp_deleted_where()
+{
+    if [[ "$bp_delete_moved" -eq 1 ]]; then printf ' (its folder is in the Trash)'; else printf ' (a stale entry: there was no folder to move)'; fi
+}
+bp_delete_moved=0
 bp_do_delete()
 {
     local dir="$1" trash dest="" stamp
+    bp_delete_moved=0
     if [[ -d "${bp_root}/${dir}" ]]; then
         stamp="$(date +%Y%m%d-%H%M%S)"
         trash="${HOME}/.Trash"
@@ -1247,6 +1279,7 @@ bp_do_delete()
     fi
     if bp_py delete "$dir"; then
         [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+        [[ -z "$dest" ]] || bp_delete_moved=1
         return 0
     fi
     if true; then
@@ -1310,7 +1343,7 @@ bp_cmd_delete()
         9) init_files_die "${dir}: moving its folder to the Trash was cut short; ${bp_app} was left closed. Both '${bp_root}/${dir}' and its Trash copy may exist and neither is known to be complete: compare them (the Trash path is above), keep the full one in '${bp_root}/${dir}', remove the other, delete the note '${bp_pending}', then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
-            bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
+            bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"
             init_files_die "but ${bp_app} could not be reopened: start it yourself"
             ;;
         3) init_files_die "nothing changed: pass --yes to close ${bp_app} and delete ${dir}" ;;
@@ -1330,7 +1363,7 @@ bp_cmd_delete()
         8) init_files_die "${dir} was not deleted (see above) and ${bp_app} could not be reopened: start it yourself" ;;
         *) init_files_die "${dir} was not deleted (see above); ${bp_app} was reopened if it had been running" ;;
     esac
-    bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"
+    bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"
 }
 
 # --- main ------------------------------------------------------------------------------------------

@@ -78,7 +78,7 @@ if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin-lat
     # The account is recorded one second AFTER the launch returns (a slow browser), by a detached job.
     touch "${work}/signin-late-started"
     email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
-    ( sleep 0.5; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
+    ( sleep 1; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
 import json, os, sys
 root, d, email = sys.argv[1:4]
 p = os.path.join(root, 'Local State')
@@ -580,10 +580,12 @@ else
 fi
 
 # The backup is the file as it was before the latest edit, so restoring it undoes exactly that edit.
-run rename 'Twin 2' 'Twin 3' --yes
+run rename 'Twin 3' 'Twin 4' --yes
+assert_exit_0 'the rename the backup follows succeeds' "$rc"
 assert_contains 'the backup holds the state before the last edit' \
-    "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 2"'
-assert_not_contains 'and not the one before' "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 3"'
+    "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 3"'
+assert_not_contains 'and not the one before' "$(cat "${chrome_root}/Local State.init-files.bak")" '"name":"Twin 2"'
+assert_contains 'and Local State has the new name' "$(cat "${chrome_root}/Local State")" '"name":"Twin 4"'
 
 # Delete: a filesystem failure changes nothing; a failed list edit puts the folder back.
 add_profile 'Profile 10' 'Doomed' 'doomed@corp.test'
@@ -898,9 +900,9 @@ fi
 
 
 # --- review round 4 -----------------------------------------------------------------------------
-# An older, looser backup is never written to while it is still readable by others: the
-# descriptor is tightened before the first byte (the creation mode alone leaves an existing file).
-if grep -q 'os.fchmod(fd, 0o600)' "${root}/browser_profile"; then
+# An older, looser backup is never written to: the new one is built in a private temporary file
+# (descriptor tightened before the first byte) and swapped in whole.
+if grep -q 'os.fchmod(bfd, 0o600)' "${root}/browser_profile"; then
     pass_case 'the backup descriptor is tightened before anything is written'
 else
     fail_case 'the backup descriptor is tightened before anything is written'
@@ -1158,11 +1160,13 @@ dedup_out="$(python3 -I -c "$py_src" complete "$dedup_root")"
 assert_contains 'the first folder is offered by its full path' "$dedup_out" "${dedup_root}/Work"
 assert_contains 'and so is the other one' "$dedup_out" "${dedup_root}/work"
 
-# The sign-in is read once more when the wait ends: an account recorded after the first read but
-# before the deadline check still counts (a --wait of 1 second, the account lands at ~1 second).
+# The sign-in is read once more after the last sleep, even when that sleep ended the wait: the
+# account lands ~1s after the launch, the first read (right after the launch) misses it, the loop
+# sleeps 2s past the 2s deadline, and the read after it must still happen. (--wait 2 and a 1s delay
+# leave a second of margin on both sides of the whole-second SECONDS clock.)
 touch "${work}/simulate-signin-late"
 rm -f "${work}/signin-late-started"
-run new late-user@corp.test --name "late user" --wait 1 --yes
+run new late-user@corp.test --name "late user" --wait 2 --yes
 assert_exit_0 'a sign-in that lands as the wait ends is still seen' "$rc"
 assert_contains 'and the profile is named' "$out" 'Signed in as late-user@corp.test'
 rm -f "${work}/simulate-signin-late" "${work}/signin-late-started"
@@ -1266,9 +1270,9 @@ if [[ "$mv_rc" -ne 0 && ! -e "${work}/mv/dst/src" && -d "${work}/mv/src/inner" ]
 mv_rc=0
 python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/free" >/dev/null 2>&1 || mv_rc=$?
 # renamex_np exists on macOS only: elsewhere movenew says "not supported here" (3) and moves nothing,
-# which is the case bp_move_new answers with its mv -n fallback.
+# which bp_move_new answers by refusing (see below).
 if [[ "$mv_rc" -eq 3 && ! -e "${work}/mv/free" ]]; then
-    pass_case 'and off macOS says "not supported" (3) without moving, for the mv -n fallback'
+    pass_case 'and off macOS says "not supported" (3) without moving, which bp_move_new refuses'
 elif [[ "$mv_rc" -eq 0 && -d "${work}/mv/free/inner" && ! -e "${work}/mv/src" ]]; then
     pass_case 'and moves to a free destination'
 else
@@ -1276,8 +1280,8 @@ else
 fi
 rm -rf "${work}/mv"
 
-# The fallback: where movenew is "not supported" (3) the move is a check plus mv -n, and it still
-# refuses an existing destination. Run through bp_move_new with a python that always answers 3.
+# Where movenew is "not supported" (3) there is no safe exclusive move: bp_move_new refuses and leaves
+# the source as it is (a check plus mv would leave a window that nests the data). Run through bp_move_new with a python that always answers 3.
 bpmv="$(awk '/^bp_move_new\(\)$/,/^}$/' "$tool")"
 mkdir -p "${work}/fb/src/inner" "${work}/fb/dst"
 fb_run() { # src dst -> exit status of bp_move_new with movenew unsupported
@@ -1287,7 +1291,7 @@ fb_run() { # src dst -> exit status of bp_move_new with movenew unsupported
 fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/dst" || fb_rc=$?
 if [[ "$fb_rc" -ne 0 && -d "${work}/fb/src/inner" && ! -e "${work}/fb/dst/src" ]]; then pass_case 'the fallback refuses an existing destination'; else fail_case "the fallback refuses an existing destination (exit ${fb_rc})"; fi
 fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/free" || fb_rc=$?
-if [[ "$fb_rc" -eq 0 && -d "${work}/fb/free/inner" && ! -e "${work}/fb/src" ]]; then pass_case 'and moves to a free destination'; else fail_case "and moves to a free destination via mv -n (exit ${fb_rc})"; fi
+if [[ "$fb_rc" -ne 0 && -d "${work}/fb/src/inner" && ! -e "${work}/fb/free" ]]; then pass_case 'and with no exclusive rename it moves nothing at all (fail closed)'; else fail_case "and with no exclusive rename it moves nothing at all (exit ${fb_rc})"; fi
 rm -rf "${work}/fb"
 
 # An unattributable process appearing between the two looks, when this run closed nothing, does not
@@ -1307,6 +1311,36 @@ run rename o.connor@corp.test 'Flip' --yes
 assert_exit_nonzero 'discovery failing after a first clean look stops the change' "$rc"
 assert_not_contains 'and does not claim it closed the browser' "$out" 'was closed by this run'
 cp "${work}/pgrep.keep2" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n" "${work}/pgrep-flip"
+
+# --- review round 15 ------------------------------------------------------------------------
+# A reservation made for a launch that failed is released (the folder is empty and ours).
+cp "${stubs}/open" "${work}/open.keep"
+printf '#!/usr/bin/env bash\nexit 1\n' > "${stubs}/open"; chmod +x "${stubs}/open"
+run new nolaunch@corp.test --no-signin
+assert_exit_nonzero 'a failed launch fails new' "$rc"
+if [[ -e "${chrome_root}/nolaunch@corp.test" ]]; then fail_case 'and the unused reservation is released'; else pass_case 'and the unused reservation is released'; fi
+cp "${work}/open.keep" "${stubs}/open"; chmod +x "${stubs}/open"
+
+# A delete of an entry whose folder is already gone says so, not "in the Trash".
+add_profile 'Profile 26' 'Stale' 'stale@corp.test'
+rm -rf "${chrome_root}/Profile 26"
+run delete stale@corp.test --yes
+assert_exit_0 'deleting a stale entry works' "$rc"
+assert_contains 'and says there was no folder to move' "$out" 'stale entry'
+assert_not_contains 'and does not claim a Trash move' "$out" 'folder is in the Trash'
+
+# Recovery: a Local State that is readable but lists no profile at all is not proof of a commit.
+add_profile 'Profile 27' 'Emptied' 'emptied@corp.test'
+add_profile 'Profile 28' 'Keeper' 'keeper@corp.test'
+pend27="${home}/.local/state/init-files/browser-profile.chrome.pending"
+mkdir -p "${home}/.Trash/x27" "${home}/.local/state/init-files"
+printf 'Profile 27\t%s\n' "${home}/.Trash/x27" > "$pend27"
+cp "${chrome_root}/Local State" "${work}/LS.keep27"
+python3 -I -c "import json,sys; p=sys.argv[1]+'/Local State'; d=json.load(open(p)); d['profile']['info_cache']={}; json.dump(d,open(p,'w'))" "$chrome_root"
+run open keeper@corp.test
+assert_exit_nonzero 'an emptied profile cache stops recovery' "$rc"
+if [[ -f "$pend27" ]]; then pass_case 'and keeps the note'; else fail_case 'and keeps the note'; fi
+cp "${work}/LS.keep27" "${chrome_root}/Local State"; rm -f "$pend27"; rm -rf "${home}/.Trash/x27"
 
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
@@ -1338,6 +1372,11 @@ swapped="$(printf '%s' "$R" | tr 'a-zA-Z' 'A-Za-z')"
 if [[ -d "$swapped" ]]; then
     assert_eq 'the same directory spelled with other letter case is this instance' "$(owns "$R" "--user-data-dir=$swapped")" yes
 fi
+# Chromium also takes a single-dash switch, and stops reading switches at a bare "--".
+assert_eq 'a single-dash -user-data-dir is read too (another directory)' "$(owns "$R" "-user-data-dir=${work}/elsewhere")" no
+assert_eq 'a single-dash -user-data-dir naming the root is this instance' "$(owns "$R" "-user-data-dir=$R")" yes
+assert_eq 'a switch after the "--" terminator is not a switch' "$(owns "$R" -- "--user-data-dir=${work}/elsewhere")" yes
+
 rm -f "${work}/argv-5151"
 mv "${work}/argv-default" "${work}/argv-default.keep"
 assert_eq 'arguments that cannot be read are unknown, not this instance' "$("$bp_python3" -I -c "$py_src" owns "$R" 5151 >/dev/null 2>&1; case $? in 0) echo yes;; 1) echo no;; *) echo unknown;; esac)" unknown
