@@ -558,8 +558,9 @@ bp_main_pids()
 # Pids of the browser's main process for THIS data directory, one per line. A browser started with
 # its own --user-data-dir (a proxy profile, say) is another instance that must neither hold this
 # tool up nor be terminated by it. The arguments come from the kernel with their real boundaries
-# and the directory is compared by its resolved path; a process whose arguments cannot be read
-# counts as this instance (fail closed: it is waited for and signalled rather than edited under).
+# and the directory is compared by its resolved path. Only pids known to be this instance are listed;
+# a process whose arguments cannot be read (or whose directory cannot be compared) is not guessed at:
+# bp_require_known_processes stops the run before anything is quit, signalled or edited.
 bp_pids()
 {
     local pid

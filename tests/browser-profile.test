@@ -639,6 +639,27 @@ assert_eq 'and the Trash copy is there' "$(find "${home}/.Trash" -maxdepth 1 -na
 rm -f "$pend24"; rm -rf "${chrome_root}/Profile 24" "${home}/.Trash/Google Chrome Profile 24 "*
 rm -f "${work}/pystub/python3"
 
+# The move itself is unclear: it fails after the Trash entry exists (a partial move). The note is
+# kept and the browser stays closed, with nothing put back over a possibly half-moved folder.
+add_profile 'Profile 25' 'Unclear' 'unclear@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == movenew ]]; then
+    mkdir -p "\$7"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unclear@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'an unclear move to the Trash fails the delete' "$rc"
+assert_contains 'and says the move is unclear' "$out" 'is unclear'
+if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept (unclear move)'; else fail_case 'and the recovery note is kept (unclear move)'; fi
+if [[ -d "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder was not touched'; else fail_case 'and the original folder was not touched'; fi
+rm -f "$pend24" "${work}/pystub/python3"; rm -rf "${chrome_root}/Profile 25" "${home}/.Trash/Google Chrome Profile 25 "*
+
 # An earlier test replaced the osascript stub with one that always fails; put the logging one back.
 cat > "${stubs}/osascript" <<EOF
 #!/usr/bin/env bash
@@ -1227,7 +1248,11 @@ run new reserve@corp.test --no-signin
 assert_exit_0 'new --no-signin creates the profile' "$rc"
 assert_contains 'the reserved folder exists right after the run' "$(ls "$chrome_root")" 'reserve@corp.test'
 run new reserve@corp.test --no-signin
-assert_not_contains 'a second run for the same account does not choose the same folder' "$(last_open)" '--profile-directory=reserve@corp.test|'
+assert_exit_0 'a second run for the same account succeeds' "$rc"
+assert_contains 'and chooses the next folder, not the reserved one' "$(last_open)" '--profile-directory=reserve@corp.test-2'
+reserved_n=0
+for d in "${chrome_root}"/reserve@corp.test*; do [[ -d "$d" ]] && reserved_n=$((reserved_n + 1)); done
+assert_eq 'and both folders exist' "$reserved_n" 2
 
 # The rollback / recovery move never nests into a directory that appeared: the atomic rename
 # refuses it and the source is left untouched.
