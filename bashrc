@@ -3600,9 +3600,9 @@ function _init_ssh_host_complete()
     # Literal prefix match, one name per line. compgen -W would expand $(...) and `...` inside a Host
     # name from an ssh config (now also from Include files) on Tab, before Enter; and what is offered
     # becomes shell syntax on the command line, so a name with anything but host characters is not
-    # offered at all.
+    # offered at all. A leading colon stays allowed: an IPv6 destination such as ::1 starts with one.
     while IFS= read -r h; do
-        [[ "$h" =~ ^[A-Za-z0-9_][A-Za-z0-9._@:%+-]*$ ]] || continue
+        [[ "$h" =~ ^[A-Za-z0-9_:][A-Za-z0-9._@:%+-]*$ ]] || continue
         [[ "$h" == "$cur"* ]] && COMPREPLY+=("$h")
     done < <(_init_ssh_hosts)
 }

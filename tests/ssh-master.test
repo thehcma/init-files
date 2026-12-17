@@ -796,6 +796,10 @@ shared_marker="${work}/shared-ran"; rm -f "$shared_marker"
 printf 'Host shared$(touch${IFS}%s) shareddash shared`touch${IFS}%s`\n' "$shared_marker" "$shared_marker" | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
 shared_out="$( ( export HOME="$cfg_home"; COMP_WORDS=(cssh shared); COMP_CWORD=1; COMPREPLY=(); _init_ssh_host_complete; printf '%s|' ${COMPREPLY[@]+"${COMPREPLY[@]}"} ))"
+printf '::1 ssh-ed25519 AAAA\n' >> "${home}/.ssh/known_hosts"
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+v6_out="$( ( export HOME="$cfg_home"; COMP_WORDS=(cssh '::'); COMP_CWORD=1; COMPREPLY=(); _init_ssh_host_complete; printf '%s|' ${COMPREPLY[@]+"${COMPREPLY[@]}"} ))"
+assert_eq 'an IPv6 destination starting with :: is still offered' "$v6_out" '::1|'
 assert_eq 'the shared completer offers only the safe host' "$shared_out" 'shareddash|'
 if [[ -e "$shared_marker" ]]; then fail_case 'the shared completer ran a command substitution from a Host name'; else pass_case 'the shared completer ran no command substitution from a Host name'; fi
 # Many hosts: the completer makes one pass, not a quadratic one (5000 names, nothing matching).
