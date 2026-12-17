@@ -3455,7 +3455,7 @@ function claude-brk-tech()
 
 # Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d; a name followed by its own dotted form on one Host line is listed once, also when known_hosts has the dotted form) and
 # cleartext names from ~/.ssh/known_hosts[2]. Hashed known_hosts lines are skipped.
-function _init_ssh_hosts()
+function _init_ssh_tagged()
 {
     local f
     local -a config_files=() known_files=()
@@ -3474,8 +3474,10 @@ function _init_ssh_hosts()
             # BSD/macOS awk: no IGNORECASE; skip pattern/negation tokens.
             awk '
                 tolower($1) == "host" {
-                    n = 0
+                    n = 0; neg = 0
                     for (i = 2; i <= NF; i++) {
+                        if (substr($i, 1, 1) == "#") break  # the rest of the line is a comment
+                        if (substr($i, 1, 1) == "!") neg = 1
                         if ($i ~ /[*?]/ || substr($i, 1, 1) == "!") continue
                         names[++n] = $i
                     }
@@ -3484,7 +3486,8 @@ function _init_ssh_hosts()
                     for (i = 1; i <= n; i++) {
                         dup = 0
                         for (j = 1; j <= n; j++) {
-                            if (j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
+                            # A negation can exclude a name from the block, so such a line is never folded.
+                            if (!neg && j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
                         }
                         print (dup ? "D " : "K ") names[i]
                     }
@@ -3510,13 +3513,64 @@ function _init_ssh_hosts()
                 }
             ' "${known_files[@]}"
         fi
-    } | awk '
+    }
+}
+
+# Unique SSH destinations (see _init_ssh_tagged for the sources).
+function _init_ssh_hosts()
+{
+    _init_ssh_tagged | awk '
         # K = candidate, D = a long spelling folded into a short name on a Host line: it is dropped from
         # the config names and from known_hosts too, so ssh to the long name does not bring it back.
         $1 == "D" { drop[$2] = 1; next }
         $1 == "K" { keep[$2] = 1 }
         END { for (h in keep) if (!(h in drop)) print h }
     ' | LC_ALL=C sort -u
+}
+
+# The long spellings that _init_ssh_hosts folds into a short name (one per line), for the completers that
+# read ~/.ssh/config themselves (bash-completion's _ssh, mosh's) and would otherwise offer both.
+function _init_ssh_folded_names()
+{
+    _init_ssh_tagged | awk '$1 == "D" { print $2 }' | LC_ALL=C sort -u
+}
+
+# cssh/cesh/cmsh reuse the completer of ssh/mosh. This runs it (its name is kept in _init_ssh_orig_fn_<cmd>)
+# and drops the folded long spellings, with or without a user@ prefix, from its candidates.
+function _init_ssh_folded_complete()
+{
+    local cmd="${COMP_WORDS[0]##*/}" orig name folded f keep
+    local -a kept=()
+    cmd="${cmd//[^A-Za-z0-9_]/_}"
+    orig="$(eval "printf '%s' \"\${_init_ssh_orig_fn_${cmd}:-}\"")"
+    [[ -n "$orig" ]] || return 0
+    "$orig" "$@"
+    ((${#COMPREPLY[@]})) || return 0
+    folded="$(_init_ssh_folded_names 2> /dev/null)"
+    [[ -n "$folded" ]] || return 0
+    for name in "${COMPREPLY[@]}"; do
+        keep=1
+        while IFS= read -r f; do
+            case "$name" in "$f" | "$f " | "$f:" | *"@$f" | *"@$f " | *"@$f:") keep=0; break ;; esac
+        done <<< "$folded"
+        ((keep)) && kept+=("$name")
+    done
+    COMPREPLY=("${kept[@]+"${kept[@]}"}")
+}
+
+# Re-registers "complete -F <orig> <cmd>" as the folding wrapper. Other forms (no -F) are left alone.
+# Args: the "complete -p" line, the command.
+function _init_ssh_wrap_completion()
+{
+    local line="$1" cmd="$2" fn
+    if [[ "$line" =~ -F[[:space:]]+([A-Za-z0-9_]+) ]]; then
+        fn="${BASH_REMATCH[1]}"
+        printf -v "_init_ssh_orig_fn_${cmd//[^A-Za-z0-9_]/_}" '%s' "$fn"
+        line="${line% *}"
+        eval "${line/-F ${fn}/-F _init_ssh_folded_complete} ${cmd}"
+    else
+        eval "${line% *} ${cmd}"
+    fi
 }
 
 # Fuzzy-pick an SSH host. Prints the selection; optional initial query.
@@ -3580,17 +3634,17 @@ function _init_bind_cssh_cmsh_completion()
     fi
 
     if line="$(complete -p ssh 2>/dev/null)"; then
-        eval "${line% *} cssh"
-        eval "${line% *} cesh"
+        _init_ssh_wrap_completion "$line" cssh
+        _init_ssh_wrap_completion "$line" cesh
     else
         complete -o default -F _init_ssh_host_complete cssh
         complete -o default -F _init_ssh_host_complete cesh
     fi
 
     if line="$(complete -p mosh 2>/dev/null)"; then
-        eval "${line% *} cmsh"
+        _init_ssh_wrap_completion "$line" cmsh
     elif line="$(complete -p ssh 2>/dev/null)"; then
-        eval "${line% *} cmsh"
+        _init_ssh_wrap_completion "$line" cmsh
     else
         complete -o default -F _init_ssh_host_complete cmsh
     fi

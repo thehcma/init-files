@@ -18,7 +18,9 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-eval "$(sed -n '/^function _init_ssh_hosts()/,/^}/p' "${root}/bashrc")"
+for fn in _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_wrap_completion; do
+    eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
+done
 
 hosts_for()
 {
@@ -47,5 +49,26 @@ mkdir -p "${HOME}/.ssh/config.d"
 printf 'Host web web.example.org\n' > "${HOME}/.ssh/config.d/x.conf"
 printf 'web.example.org ssh-ed25519 AAAA\n[web.example.org]:2222 ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
 assert_eq 'the FQDN stays folded; an unrelated known host stays' "$(_init_ssh_hosts | tr '\n' ' ')" 'other.example.org web '
+
+printf '\n=== a comment after the names, and a negation, never hide the real alias ===\n'
+assert_eq 'a comment word is not a fold target' "$(hosts_for i $'Host web.example.org # web server\n')" 'web.example.org '
+assert_eq 'a negation line is not folded, the long alias stays' "$(hosts_for j $'Host web web.example.org !web\n')" 'web web.example.org '
+
+printf '\n=== the inherited ssh/mosh completer is wrapped, so cssh/cesh/cmsh fold too ===\n'
+HOME="${tmp}/home.k"
+export HOME
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host web web.example.org\nHost db\n' > "${HOME}/.ssh/config.d/x.conf"
+_fake_ssh_complete() { COMPREPLY=(web web.example.org db alice@web.example.org "web.example.org:"); }
+complete -F _fake_ssh_complete -o nospace ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cssh
+spec="$(complete -p cssh)"
+case "$spec" in *'-F _init_ssh_folded_complete'*) pass_case 'cssh is bound to the folding wrapper' ;; *) fail_case "cssh spec: ${spec}" ;; esac
+case "$spec" in *'-o nospace'*) pass_case 'the completer options are kept' ;; *) fail_case "options lost: ${spec}" ;; esac
+COMP_WORDS=(cssh '')
+COMP_CWORD=1
+COMPREPLY=()
+_init_ssh_folded_complete cssh '' ''
+assert_eq 'folded spellings are dropped, others kept' "${COMPREPLY[*]}" 'web db'
 
 test_summary
