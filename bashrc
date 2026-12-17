@@ -3540,20 +3540,32 @@ function _init_ssh_folded_names()
     _init_ssh_tagged | awk '$1 == "D" { drop[$2] = 1 } $1 == "N" { prot[$2] = 1 } END { for (h in drop) if (!(h in prot)) print h }' | LC_ALL=C sort -u
 }
 
-# True when the word being completed is the destination: not an option or an option's value (ssh's
+# True when the word being completed is the destination: not an option or an option's value (the ssh
 # options that take a value are skipped over), no destination typed before it, and not an fzf "**" trigger.
+# The words come from COMP_LINE up to the cursor, split at blanks only: COMP_WORDS is also split at @ : =,
+# which would turn "user@we" or "-o User=x" into several words.
 function _init_ssh_completing_destination()
 {
-    local cur="${COMP_WORDS[COMP_CWORD]:-}" prev="" w i
+    local line="${COMP_LINE:0:COMP_POINT}" cur="" prev="" w i noglob=0
+    local -a words=()
+    [[ $- == *f* ]] && noglob=1
+    set -f
+    # shellcheck disable=SC2206
+    words=($line)
+    ((noglob)) || set +f
+    if [[ -n "$line" && "$line" != *[[:space:]] ]] && ((${#words[@]})); then
+        cur="${words[${#words[@]} - 1]}"
+        unset "words[${#words[@]}-1]"
+    fi
     [[ "$cur" == -* || "$cur" == *'**' ]] && return 1
-    for ((i = 1; i < COMP_CWORD; i++)); do
-        w="${COMP_WORDS[i]}"
+    for ((i = 1; i < ${#words[@]}; i++)); do
+        w="${words[i]}"
         if [[ -n "$prev" ]]; then
             prev=""
             continue
         fi
         case "$w" in
-            -[bcDEeFIiJLlmOopQRSWw]) prev="$w" ;;
+            -[bBcDEeFIiJLlmOopQRSWw]) prev="$w" ;;
             -*) ;;
             *) return 1 ;;
         esac

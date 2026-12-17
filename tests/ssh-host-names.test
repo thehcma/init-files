@@ -65,6 +65,8 @@ _init_ssh_wrap_completion "$(complete -p ssh)" cssh
 spec="$(complete -p cssh)"
 case "$spec" in *'-F _init_ssh_folded_complete'*) pass_case 'cssh is bound to the folding wrapper' ;; *) fail_case "cssh spec: ${spec}" ;; esac
 case "$spec" in *'-o nospace'*) pass_case 'the completer options are kept' ;; *) fail_case "options lost: ${spec}" ;; esac
+COMP_LINE='cssh '
+COMP_POINT=${#COMP_LINE}
 COMP_WORDS=(cssh '')
 COMP_CWORD=1
 COMPREPLY=()
@@ -79,6 +81,8 @@ _init_ssh_wrap_completion "$(complete -p ssh)" cmsh
 spec="$(complete -p cmsh)"
 case "$spec" in *'-F _init_ssh_folded_complete cmsh'*) pass_case 'the hyphenated name is replaced whole' ;; *) fail_case "cmsh spec: ${spec}" ;; esac
 HOME="${tmp}/home.k"
+COMP_LINE='cmsh '
+COMP_POINT=${#COMP_LINE}
 COMP_WORDS=(cmsh '')
 COMPREPLY=()
 _init_ssh_folded_complete cmsh '' ''
@@ -89,6 +93,9 @@ HOME="${tmp}/home.k"
 _fake_ssh_complete() { COMPREPLY=(web web.example.org db); }
 fold_case()
 {
+    # COMP_WORDS is split at @ : = like bash does; the decision must not depend on that splitting.
+    COMP_LINE="$*"
+    COMP_POINT=${#COMP_LINE}
     COMP_WORDS=("$@")
     COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
     COMPREPLY=()
@@ -103,6 +110,10 @@ assert_eq 'the value of -i keeps every candidate' "$(fold_case cssh -i '')" 'web
 assert_eq 'the value of -F keeps every candidate' "$(fold_case cssh -F web.)" 'web web.example.org db'
 assert_eq 'after -p 22 the destination is folded' "$(fold_case cssh -p 22 '')" 'web db'
 assert_eq 'a remote command after the destination is left alone' "$(fold_case cssh web '')" 'web web.example.org db'
+assert_eq 'user@ destination is folded' "$(fold_case cssh 'alice@')" 'web db'
+assert_eq 'after -o Key=value the destination is folded' "$(fold_case cssh -o User=x '')" 'web db'
+assert_eq 'after -L 8080:h:80 the destination is folded' "$(fold_case cssh -L 8080:h:80 '')" 'web db'
+assert_eq 'after -B en0 the destination is folded' "$(fold_case cssh -B en0 '')" 'web db'
 assert_eq 'an fzf ** trigger is left alone' "$(fold_case cssh 'web**')" 'web web.example.org db'
 
 test_summary
