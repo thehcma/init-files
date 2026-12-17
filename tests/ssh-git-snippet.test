@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# provision's install_git_ssh_snippet: installs an ssh host snippet that lives in another git clone, read from
+# that clone's origin/main, into ~/.ssh/config.d/init-files-lan-hosts.conf. Hermetic: throwaway HOME and repos.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+log() { printf 'LOG %s\n' "$*"; }
+ensure_ssh_config_include() { return 0; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
+# new_home sets the variables that provision_init_files assigns just before the function.
+eval "$(sed -n '/^install_git_ssh_snippet()/,/^}/p' "${root}/provision_init_files")"
+
+good_snippet=$'Host alpha alpha.example.org\n    HostName alpha.example.org\n'
+
+# A clone whose origin/main holds the snippet at ssh/hosts.conf. Args: name, snippet text.
+make_clone()
+{
+    local origin="${tmp}/origin.$1" clone="${tmp}/clone.$1"
+    git init -q -b main "$origin"
+    mkdir -p "${origin}/ssh"
+    printf '%s' "$2" > "${origin}/ssh/hosts.conf"
+    git -C "$origin" add ssh/hosts.conf
+    git -C "$origin" commit -q -m init
+    git clone -q "$origin" "$clone"
+}
+
+new_home()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    tools_dir="${HOME}/.config/init-files"
+    init_files_host=testhost
+    ssh_config_d="${HOME}/.ssh/config.d"
+    ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+    ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.conf"
+    mkdir -p "$tools_dir"
+    unset INIT_FILES_SSH_SNIPPET_SRC
+}
+
+printf '\n=== nothing configured: nothing happens ===\n'
+new_home a
+out="$(install_git_ssh_snippet)"
+assert_eq 'silent when unset' "$out" ''
+if [[ ! -e "$ssh_lan_snippet" ]]; then pass_case 'no snippet written'; else fail_case 'snippet written without a source'; fi
+
+printf '\n=== source from the remembered file: installed from origin/main, mode 600, idempotent ===\n'
+new_home b
+make_clone b "$good_snippet"
+printf '%s\n' "${tmp}/clone.b:ssh/hosts.conf" > "$ssh_snippet_src_file"
+out="$(install_git_ssh_snippet)"
+assert_contains 'first run installs' "$out" 'Installed'
+assert_eq 'content matches' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+assert_eq 'mode 600' "$(find "$ssh_lan_snippet" -perm 600 | wc -l | tr -d ' ')" '1'
+out="$(install_git_ssh_snippet)"
+assert_contains 'second run is a no-op' "$out" 'OK '
+
+printf '\n=== a dirty working tree never reaches ssh: only origin/main does ===\n'
+printf 'Host dirty\n' > "${tmp}/clone.b/ssh/hosts.conf"
+install_git_ssh_snippet > /dev/null
+assert_eq 'uncommitted edit ignored' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+
+printf '\n=== the env var works without the remembered file ===\n'
+new_home c
+make_clone c "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.c:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+assert_eq 'installed via env' "$(cat "$ssh_lan_snippet")" "${good_snippet%$'\n'}"
+
+printf '\n=== refusals leave nothing behind ===\n'
+new_home d
+make_clone d $'Host x\n    ProxyCommand nc evil 22\n'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.d:ssh/hosts.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'command-running directive refused' "$out" 'refused'
+if [[ ! -e "$ssh_lan_snippet" ]]; then pass_case 'nothing installed'; else fail_case 'refused snippet was installed'; fi
+
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.d:../etc/passwd"
+out="$(install_git_ssh_snippet)"
+assert_contains 'path traversal refused' "$out" 'must be'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.d:ssh/missing.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'missing file on origin/main warned' "$out" 'no ssh/missing.conf on origin/main'
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/not-a-clone:ssh/hosts.conf"
+out="$(install_git_ssh_snippet)"
+assert_contains 'non-clone warned' "$out" 'is not a git clone'
+
+test_summary

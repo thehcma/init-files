@@ -612,6 +612,21 @@ Legacy names `authorized_keys.house` / `config.house` / `init-files-house.conf` 
 
 Provision also ensures `Include ~/.ssh/config.d/*.conf` at the top of `~/.ssh/config`.
 
+### Host snippet from another git clone (tab completion for LAN machines)
+
+`cssh`, `cmsh` and `cesh` complete every `Host` alias in `~/.ssh/config.d/*.conf`. When the host list is generated in another repository (for example a private infrastructure repo that renders an ssh snippet from its DHCP and DNS data), point provision at it instead of copying it into the overlay:
+
+```bash
+# <clone-dir>:<path-in-repo>; one line, per host (the hostname scope key of the prompt)
+printf '%s\n' "$HOME/path/to/clone:ssh/hosts.conf" > ~/.config/init-files/ssh-snippet-src.<hostname>
+# or, for one run: INIT_FILES_SSH_SNIPPET_SRC=<clone-dir>:<path-in-repo> ./provision_init_files
+```
+
+- `provision_init_files` reads the file from the clone's **`origin/main`** (`git show`), so a dirty or unmerged working tree never reaches `~/.ssh`; run `git fetch` in the clone to pick up a merged change. It installs the file as `~/.ssh/config.d/init-files-lan-hosts.conf` (mode 600).
+- The name sorts after `init-files-hosts.conf`, so when both define a host the overlay's block wins (ssh uses the first value it finds).
+- A snippet that uses `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `Match exec` or `Include` is refused with a warning, and an unreadable source or a bad path is a warning, not a failure.
+- Nothing is configured by default: with no source set, provision does nothing for this.
+
 ### What lives where
 
 - **Private keys** stay on each host under `~/.ssh/` (never commit them to init-files or the overlay).

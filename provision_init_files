@@ -2364,6 +2364,70 @@ install_ssh_config_snippet()
     log "Installed ${dest_file/#$HOME/~}"
 }
 
+# Optional extra ssh host snippet kept in a git clone of another repository (for example a private infrastructure
+# repo that lists the LAN machines), so cssh / cmsh / cesh tab-complete those names. Nothing about that repo is
+# hardcoded here. The source is "<clone-dir>:<path-in-repo>", from INIT_FILES_SSH_SNIPPET_SRC or the one-line file
+# ~/.config/init-files/ssh-snippet-src.<hostname>; unset means nothing to do.
+# The file is read from the clone's origin/main (merged state only: a dirty or unmerged working tree never reaches
+# ~/.ssh) and installed as ~/.ssh/config.d/init-files-lan-hosts.conf. It sorts after init-files-hosts.conf, so the
+# private overlay's blocks win when both define a host. A snippet that can run commands is refused.
+ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
+ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.conf"
+
+install_git_ssh_snippet()
+{
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir repo_path tmp
+
+    if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
+        IFS= read -r spec < "$ssh_snippet_src_file" || true
+    fi
+    [[ -n "$spec" ]] || return 0
+
+    clone_dir="${spec%%:*}"
+    repo_path="${spec#*:}"
+    clone_dir="${clone_dir/#\~/$HOME}"
+    if [[ "$spec" != *:* || -z "$clone_dir" || -z "$repo_path" || "$repo_path" == /* || "$repo_path" == *..* ]]; then
+        log "WARN     ssh snippet source '${spec}' must be <clone-dir>:<relative-path-in-repo>"
+        return 0
+    fi
+    if ! git -C "$clone_dir" rev-parse --git-dir > /dev/null 2>&1; then
+        log "WARN     ssh snippet source: ${clone_dir/#$HOME/~} is not a git clone"
+        return 0
+    fi
+
+    tmp=$(mktemp) || return 1
+    if ! git -C "$clone_dir" show "origin/main:${repo_path}" > "$tmp" 2> /dev/null || [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        log "WARN     ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
+        return 0
+    fi
+    if grep -qiE '^[[:space:]]*(ProxyCommand|LocalCommand|PermitLocalCommand|KnownHostsCommand|Match[[:space:]]+exec|Include)([[:space:]=]|$)' "$tmp"; then
+        rm -f "$tmp"
+        log "WARN     ssh snippet source ${repo_path} refused: it uses a directive that can run commands or include files"
+        return 0
+    fi
+
+    ensure_ssh_config_include || {
+        rm -f "$tmp"
+        return 1
+    }
+    mkdir -p "$ssh_config_d" || {
+        rm -f "$tmp"
+        return 1
+    }
+    if [[ -f "$ssh_lan_snippet" ]] && cmp -s "$tmp" "$ssh_lan_snippet" 2> /dev/null; then
+        rm -f "$tmp"
+        log "OK       ${ssh_lan_snippet/#$HOME/~}"
+        return 0
+    fi
+    mv "$tmp" "$ssh_lan_snippet" || {
+        rm -f "$tmp"
+        return 1
+    }
+    chmod 600 "$ssh_lan_snippet" || true
+    log "Installed ${ssh_lan_snippet/#$HOME/~}"
+}
+
 ensure_github_known_hosts()
 {
     local known="${ssh_dir}/known_hosts"
@@ -2518,6 +2582,7 @@ ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || t
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
 install_shared_authorized_keys
 install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+install_git_ssh_snippet
 # Drop legacy snippet so Host blocks are not duplicated after rename.
 if [[ -f "$ssh_hosts_snippet" && -f "$ssh_hosts_snippet_legacy" ]]; then
     rm -f "$ssh_hosts_snippet_legacy" || true
