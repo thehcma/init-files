@@ -73,7 +73,7 @@ init_files_host="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
 # Call after log() is defined.
 _init_files_migrate_bonjour_scoped_files()
 {
-    local scutil_bin local_raw local_host prefix src dest tag
+    local scutil_bin local_raw local_host prefix src dest tag old_snippet new_snippet
     local -a legacy_hosts=()
 
     mkdir -p "$tools_dir" 2>/dev/null || true
@@ -106,12 +106,24 @@ _init_files_migrate_bonjour_scoped_files()
                 fi
             fi
         done
-        # The installed snippet is named after the host key too. A legacy key is this machine's own former name, so
-        # retire its copy whether or not a preference moved: the Include glob would keep its host blocks active after
-        # the source is withdrawn. The current key reinstalls its own on this run.
-        if [[ -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" ]]; then
-            rm -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" 2>/dev/null || true
-            log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host})"
+        # The installed snippet is named after the host key too. A legacy key is this machine's own former name, so its
+        # copy is carried over to the current key (kept, so a host without git keeps its completions until the source is
+        # read again), or dropped when the current key already has its own. This does not depend on the preference file,
+        # and a failure is reported and retried on the next run (the legacy key is derived from the machine each time).
+        old_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf"
+        new_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${init_files_host}.conf"
+        if [[ -f "$old_snippet" ]]; then
+            if [[ -e "$new_snippet" ]]; then
+                if rm -f "$old_snippet" 2>/dev/null && [[ ! -e "$old_snippet" ]]; then
+                    log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host}; its own copy is kept)"
+                else
+                    init_files_warn "could not retire ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf; its host blocks stay active (retried on the next run)"
+                fi
+            elif mv "$old_snippet" "$new_snippet" 2>/dev/null; then
+                log "Migrated init-files-lan-hosts.${local_host}.conf -> init-files-lan-hosts.${init_files_host}.conf"
+            else
+                init_files_warn "could not move ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf to the new host key (retried on the next run)"
+            fi
         fi
     done
 }

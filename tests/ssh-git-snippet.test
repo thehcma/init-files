@@ -309,7 +309,38 @@ hostname() { printf 'oldname\n'; }
 mkdir -p "${HOME}/.ssh/config.d"
 printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
 _init_files_migrate_bonjour_scoped_files > /dev/null
-if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old key snippet stays active without a preference'; else pass_case 'old key snippet retired without a preference'; fi
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old key snippet stays under the old key'; else pass_case 'old key snippet is no longer under the old key'; fi
+assert_eq 'the snippet is carried over to the new key' "$(cat "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" 2> /dev/null)" 'Host a'
+unset -f hostname
+
+printf '\n=== a rename keeps the new key'"'"'s own copy and drops the old one ===\n'
+new_home rk
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host old\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+printf 'Host new\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf"
+out="$(_init_files_migrate_bonjour_scoped_files)"
+assert_contains 'the old copy is retired' "$out" 'Retired'
+assert_eq "the new key's own copy is kept" "$(cat "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf")" 'Host new'
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'old copy not removed'; else pass_case 'old copy removed'; fi
+
+printf '\n=== a failed retirement is reported, not logged as Retired, and retried on the next run ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make rm fail'
+else
+    printf 'Host old\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+    chmod 500 "${HOME}/.ssh/config.d"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    assert_contains 'failure is a WARNING' "$out" 'could not retire'
+    if [[ "$out" == *'Retired'* ]]; then fail_case 'logged Retired although the delete failed'; else pass_case 'does not claim a retirement'; fi
+    chmod 700 "${HOME}/.ssh/config.d"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    assert_contains 'the next run retries and succeeds' "$out" 'Retired'
+fi
 unset -f hostname
 
 printf '\n=== path and clone problems warn ===\n'
@@ -374,7 +405,12 @@ export INIT_FILES_SSH_SNIPPET_SRC
 # A PATH with the tools the function needs but no git.
 shim="${tmp}/shim"
 mkdir -p "$shim"
-for tool in mkdir mktemp tr cmp mv chmod rm ssh realpath uname dirname wc; do ln -sf "$(command -v "$tool")" "${shim}/${tool}"; done
+# Optional resolver tools (realpath, readlink, python3) are linked only when this host has them: lib/tool_path falls back
+# without them, and a missing one must not abort the test.
+for tool in mkdir mktemp tr cmp mv chmod rm ssh uname dirname wc realpath readlink python3; do
+    tool_path="$(command -v "$tool" 2> /dev/null || true)"
+    if [[ -n "$tool_path" ]]; then ln -sf "$tool_path" "${shim}/${tool}"; fi
+done
 real_git="$(command -v git)"
 out="$(PATH="$shim" install_git_ssh_snippet)"
 assert_contains 'no recorded git and none on PATH is reported' "$out" 'git is not installed'
