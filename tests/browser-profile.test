@@ -1435,6 +1435,45 @@ no lookalike path|/tmp/x/APP
 LIST
 done
 
+# --- round 18: exact executable name, one fail-closed scan, note written durably ----------------
+canary_rc=0
+argv 5151 './Google Chrome Canary'
+python3 -I -c "$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")" owns "$chrome_root" 5151 'Google Chrome' >/dev/null 2>&1 || canary_rc=$?
+assert_eq 'a longer executable name (a Canary build) is another instance, not this one' "$canary_rc" 1
+argv 5151 './Google Chrome'
+canary_rc=0
+python3 -I -c "$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")" owns "$chrome_root" 5151 'Google Chrome' >/dev/null 2>&1 || canary_rc=$?
+assert_eq 'and the exact name is this instance' "$canary_rc" 0
+rm -f "${work}/argv-5151"
+
+# The final scan keeps an error as "running". The last two looks before an edit are the validating
+# scan and bp_running; the stub answers "nothing running" to the first two calls and then fails, so
+# only bp_running (the third call) sees the error. If it read an error as "closed", the rename would
+# go ahead.
+cp "${stubs}/pgrep" "${work}/pgrep.keep3"
+cat > "${stubs}/pgrep" <<STUB
+#!/usr/bin/env bash
+n=\$(cat "${work}/pgrep-n3" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "${work}/pgrep-n3"
+if [[ "\$n" -le 3 ]]; then exit 1; fi
+exit 2
+STUB
+chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n3" "${work}/running"
+run rename o.connor@corp.test 'Scan-Error' --yes
+assert_exit_nonzero 'an error in the last scan before the edit does not edit' "$rc"
+assert_not_contains 'and the profile was not renamed' "$(cat "${chrome_root}/Local State")" 'Scan-Error'
+cp "${work}/pgrep.keep3" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n3"
+
+# The recovery note is written through the durable writer (content as before, one line).
+add_profile 'Profile 36' 'Durable' 'durable@corp.test'
+run delete durable@corp.test --yes
+assert_exit_0 'a delete with the durable note works' "$rc"
+if [[ ! -e "${home}/.local/state/init-files/browser-profile.chrome.pending" ]]; then pass_case 'and the note is gone after a successful delete'; else fail_case 'and the note is gone after a successful delete'; fi
+wn_src="$(awk "/^bp_py_src=\\\$\\(/{f=1;next} f&&/^PY\$/{exit} f&&!/^    cat <<'PY'\$/{print}" "$tool")"
+python3 -I -c "$wn_src" writenote "$chrome_root" "${work}/note.txt" "$(printf 'Profile 9\t/x/y')" 2>/dev/null || true
+assert_eq 'writenote stores the text' "$(cat "${work}/note.txt")" "$(printf 'Profile 9\t/x/y')"
+assert_eq 'and the file is private' "$(file_mode "${work}/note.txt")" 600
+rm -f "${work}/note.txt"
+
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
 owns() { # root, then argv after the program -> yes / no (pid 5151)

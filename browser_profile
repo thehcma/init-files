@@ -490,6 +490,11 @@ elif mode == 'owns':
             args = rest.split(b'\0')[:argc]
             if len(args) != argc:
                 raise OSError('argv')
+        # The executable's own name must be this app's: a longer name that merely starts with it
+        # (Google Chrome Canary) is another build, not this instance.
+        expected = sys.argv[4] if len(sys.argv) > 4 else ''
+        if expected and os.path.basename(args[0].decode('utf-8', 'surrogateescape')) != expected:
+            sys.exit(1)
         value = None
         for a in args[1:]:
             if a == b'--':
@@ -518,6 +523,21 @@ elif mode == 'owns':
         raise
     except Exception:
         sys.exit(2)
+
+elif mode == 'writenote':
+    # Write FILE (argv[3]) with TEXT (argv[4]) and push it to disk, file and directory, so a power
+    # loss right after the move cannot keep the move and lose the note.
+    path, text = sys.argv[3], sys.argv[4]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    dfd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 elif mode == 'movenew':
     # Rename directory SRC to DST (argv[3], argv[4]) atomically, refusing when DST exists: mv -n
@@ -577,7 +597,17 @@ bp_require_data()
 # browser cannot be closed from here and would read as "never quits").
 bp_running()
 {
-    [[ -n "$(bp_pids)" ]]
+    # One scan; a discovery error or a process that cannot be attributed counts as running (the
+    # callers then do not edit, and a wait for it to go ends as "did not quit"), never as closed.
+    local out rc=0 pid verdict
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    if ((rc > 1)); then return 0; fi
+    for pid in $out; do
+        verdict=0
+        bp_py owns "$pid" "$bp_app" >/dev/null 2>&1 || verdict=$?
+        if ((verdict != 1)); then return 0; fi
+    done
+    return 1
 }
 
 # Every main process of this browser bundle for this user, whatever data directory it uses.
@@ -596,7 +626,7 @@ bp_pids()
 {
     local pid
     for pid in $(bp_main_pids); do
-        if bp_py owns "$pid"; then
+        if bp_py owns "$pid" "$bp_app"; then
             printf '%s\n' "$pid"
         fi
     done
@@ -615,7 +645,7 @@ bp_require_known_processes()
     fi
     for pid in $out; do
         verdict=0
-        bp_py owns "$pid" >/dev/null 2>&1 || verdict=$?
+        bp_py owns "$pid" "$bp_app" >/dev/null 2>&1 || verdict=$?
         if ((verdict > 1)); then
             init_files_die "cannot tell which data directory ${bp_app} process ${pid} uses; nothing was changed and nothing was signalled. Quit that instance yourself, then run again"
         fi
@@ -1298,7 +1328,7 @@ bp_do_delete()
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
         # Written before the move, removed when the list edit is done or the move is undone.
-        if [[ -n "$bp_pending" ]] && ! printf '%s\t%s\n' "$dir" "$dest" > "$bp_pending"; then
+        if [[ -n "$bp_pending" ]] && ! bp_py writenote "$bp_pending" "$(printf '%s\t%s' "$dir" "$dest")"$'\n'; then
             rm -f "$bp_pending"
             init_files_warn "could not record the delete of ${dir} (${bp_pending}); nothing was changed"
             return 1
