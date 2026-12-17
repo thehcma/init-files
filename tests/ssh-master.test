@@ -689,8 +689,13 @@ fi
 # Not the interactive file: only the completer function is taken from bashrc.
 eval "$(awk '/^function _init_files_ssh_master_complete\(\)/,/^}$/' "${root}/bashrc")"
 eval "$(awk '/^function _init_ssh_hosts\(\)/,/^}$/' "${root}/bashrc")"
+eval "$(awk '/^function _init_ssh_config_tree\(\)/,/^}$/' "${root}/bashrc")"
 # shellcheck disable=SC2034  # read by the completer evaluated above
 init_files_dir="$root"
+# Outside a completion compopt always fails; a stub that works stands in for it (the fallback for
+# a shell without compopt is tested separately below).
+# shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+compopt() { return 0; }
 export PATH="${stubs}:${PATH}"
 cfg_home="${home}"
 # shellcheck disable=SC2030,SC2031  # HOME is set in a subshell on purpose: the real one is kept
@@ -739,6 +744,7 @@ assert_eq 'an open single quote too' "$(complete_ssh ssh_master start "'b")" 'be
 mkdir -p "${work}/fc"; touch "${work}/fc/id key" "${work}/fc/id other"
 # complete_ssh joins candidates with blanks, so a spaced name is checked through a delimiter-safe path:
 # shellcheck disable=SC2031  # HOME is set in the subshell on purpose
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 sp_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
 assert_eq 'two files with a space give two candidates, not four' "$(printf '%s\n' "$sp_out" | tr '|' '\n' | sed '/^$/d' | sort | tr '\n' '|')" 'fc/id key|fc/id other|'
 # user@host: with @ not a break character (bash's default word breaks include it, so test both).
@@ -746,8 +752,46 @@ saved_wb="${COMP_WORDBREAKS:-}"
 COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
 assert_eq 'without @ as a break the typed user@ is kept' "$(complete_ssh ssh_master start 'bob@al')" 'bob@alpha'
 COMP_WORDBREAKS=$' \t\n"\'><=;|&(:@'
-assert_eq 'with @ as a break only the host tail is offered' "$(complete_ssh ssh_master start 'bob@al')" 'alpha'
+# Readline treats @ as a special prefix and replaces it with the word, so the candidate starts with @.
+assert_eq 'with @ as a break the @ stays in the replaced span' "$(complete_ssh ssh_master start 'bob@al')" '@alpha'
 COMP_WORDBREAKS="$saved_wb"
+# A recorded destination that already has a user is never given a second one; a duplicate spelling
+# collapses to one candidate.
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+printf 'Host carolhost\n' >> "${home}/.ssh/config"
+assert_eq 'a bare host completes after user@ and appears once' "$(complete_ssh ssh_master start 'bob@carolh')" 'bob@carolhost'
+COMP_WORDBREAKS="$saved_wb"
+# Include: aliases in an included file are offered, a cycle ends, a cert-authority marker is skipped.
+mkdir -p "${home}/.ssh/inc.d"
+printf 'Host incl_one\nInclude cyc_a\n' > "${home}/.ssh/inc.d/one"
+printf 'Include inc.d/one\nHost cyc_two\n' > "${home}/.ssh/cyc_a"
+printf 'Include inc.d/*\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+inc_out="$(complete_ssh ssh_master start 'incl')"
+assert_eq 'a host in an Include d file is offered' "$inc_out" 'incl_one'
+assert_eq 'a host in a file reached through a cycle is offered once' "$(complete_ssh ssh_master start 'cyc_')" 'cyc_two'
+printf '@cert-authority ca.example ssh-ed25519 AAAA\n@revoked rv.example ssh-ed25519 AAAA\n' > "${home}/.ssh/known_hosts"
+assert_eq 'the cert-authority marker is not a destination' "$(HOME="$cfg_home" _init_ssh_hosts | grep -c '^@' || true)" '0'
+assert_eq 'the host after the marker is' "$(complete_ssh ssh_master start 'ca.')" 'ca.example'
+assert_eq 'a revoked entry names its host too' "$(complete_ssh ssh_master start 'rv.')" 'rv.example'
+# A file candidate is cut to what readline replaces: after an opening quote, and after an @.
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/id o'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+assert_eq 'inside a quote the file candidate keeps what readline replaces, not the part before the quote' "$fq_out" 'fc/id other|'
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+assert_contains 'an unquoted file name is not cut' "$fq_out" 'fc/id key'
+# Without compopt (Bash 3.2) readline cannot be told to quote file names, so the completer does.
+# shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+compopt() { return 1; }
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+assert_contains 'without compopt a spaced name is escaped by the completer' "$fq_out" 'fc/id\ key|'
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/id o'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+assert_eq 'without compopt a name inside a quote is left alone' "$fq_out" 'fc/id other|'
+# shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+compopt() { return 0; }
+
 # Order: a recorded master comes before an alphabetically earlier config host.
 printf 'Host zulu\n    HostName 10.0.0.9\n' >> "${home}/.ssh/config"
 run_tool start zulu
@@ -782,6 +826,27 @@ assert_contains 'registration where nosort is rejected still completes ssh_maste
 assert_not_contains 'and without nosort' "$reg_old" 'nosort'
 assert_eq 'options still complete before the host' "$(complete_ssh ssh_master run --b)" '--batch'
 run_tool stop beta
+
+# --- real readline: type, press Tab, run, read what the command received -----------------------------
+# COMPREPLY alone does not show what readline inserts (it replaces @user as one word, and needs the
+# filenames option to quote). A pty drives an interactive bash for each bash this host has.
+if command -v python3 > /dev/null 2>&1; then
+    for pty_bash in "$BASH" /bin/bash; do
+        [[ -x "$pty_bash" ]] || continue
+        # shellcheck disable=SC2016  # the single quotes are the script handed to the child shell
+        pty_label="$("$pty_bash" -c 'echo "bash ${BASH_VERSINFO[0]}"')"
+        pty_run() { python3 -I "${root}/tests/lib/ssh-master-pty.py" "$pty_bash" "$root" "$1" 2> /dev/null; }
+        assert_eq "${pty_label}: user@ part completes to user@host" "$(pty_run 'ssh_master start bob@al<TAB>')" 'ARGS:[start][bob@alpha]'
+        assert_eq "${pty_label}: a bare host completes" "$(pty_run 'ssh_master start al<TAB>')" 'ARGS:[start][alpha]'
+        assert_eq "${pty_label}: a host in an Include d file completes" "$(pty_run 'ssh_master start work<TAB>')" 'ARGS:[start][workbox]'
+        assert_eq "${pty_label}: the host after @cert-authority completes" "$(pty_run 'ssh_master start serv<TAB>')" 'ARGS:[start][server.example]'
+        assert_eq "${pty_label}: a file name with a space stays one argument" "$(pty_run 'ssh_master start -i keys/id\ a<TAB>')" 'ARGS:[start][-i][keys/id a]'
+        assert_eq "${pty_label}: a name inside an open quote is not doubled" "$(pty_run 'ssh_master start -i keys/"id_a<TAB>"')" 'ARGS:[start][-i][keys/id_a]'
+        assert_eq "${pty_label}: after && the current command completes" "$(pty_run 'true && ssh_master start al<TAB>')" 'ARGS:[start][alpha]'
+    done
+else
+    pass_case 'no python3: the real-readline checks are skipped'
+fi
 
 # --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
 for f in phone_tunnel ssh_phone_via_tunnel lib/phone_tunnel ssh_master; do

@@ -3453,19 +3453,48 @@ function claude-brk-tech()
     )
 }
 
-# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d) and
+# Print FILE, then every file its Include lines name (recursively, each file once, at most 8
+# levels deep, so a cycle ends). Relative Include paths are under ~/.ssh and may be globs, as in ssh.
+# $1 = file, $2 = depth, $3 = newline-separated files already printed (kept in _init_ssh_seen).
+function _init_ssh_config_tree()
+{
+    local file="$1" depth="${2:-0}" inc pat g
+    local -a parts=()
+    [[ -r "$file" && -f "$file" ]] || return 0
+    [[ "$_init_ssh_seen" != *$'\n'"${file}"$'\n'* ]] || return 0
+    _init_ssh_seen+="${file}"$'\n'
+    printf '%s\n' "$file"
+    (( depth < 8 )) || return 0
+    while IFS= read -r inc; do
+        read -r -a parts <<<"$inc"
+        for pat in "${parts[@]}"; do
+            pat="${pat//\"/}"
+            case "$pat" in
+                \~/*) pat="${HOME}/${pat#\~/}" ;;
+                /*) ;;
+                *) pat="${HOME}/.ssh/${pat}" ;;
+            esac
+            # shellcheck disable=SC2086
+            for g in $pat; do _init_ssh_config_tree "$g" $((depth + 1)); done
+        done
+    done < <(awk 'tolower($1) == "include" { $1 = ""; print }' "$file" 2>/dev/null)
+}
+
+# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d, + whatever they Include) and
 # cleartext names from ~/.ssh/known_hosts[2]. Hashed known_hosts lines are skipped.
 function _init_ssh_hosts()
 {
     local f
     local -a config_files=() known_files=()
 
-    [[ -r "${HOME}/.ssh/config" ]] && config_files+=("${HOME}/.ssh/config")
-    if [[ -d "${HOME}/.ssh/config.d" ]]; then
-        for f in "${HOME}/.ssh/config.d"/*.conf; do
-            [[ -r "$f" ]] && config_files+=("$f")
-        done
-    fi
+    # The files are read in a subshell-free loop; Include is followed with a cycle guard.
+    while IFS= read -r f; do config_files+=("$f"); done < <(
+        _init_ssh_seen=$'\n'
+        _init_ssh_config_tree "${HOME}/.ssh/config" 0
+        if [[ -d "${HOME}/.ssh/config.d" ]]; then
+            for f in "${HOME}/.ssh/config.d"/*.conf; do _init_ssh_config_tree "$f" 0; done
+        fi
+    )
     [[ -r "${HOME}/.ssh/known_hosts" ]] && known_files+=("${HOME}/.ssh/known_hosts")
     [[ -r "${HOME}/.ssh/known_hosts2" ]] && known_files+=("${HOME}/.ssh/known_hosts2")
 
@@ -3485,9 +3514,12 @@ function _init_ssh_hosts()
             # Marker + keytype + key…; host field may be comma-separated or [host]:port.
             awk '
                 /^[[:space:]]*(#|$)/ { next }
-                $1 ~ /^\|/ { next }
                 {
-                    n = split($1, hosts, ",")
+                    # An optional @cert-authority / @revoked marker comes first.
+                    field = $1
+                    if (substr(field, 1, 1) == "@") field = $2
+                    if (field ~ /^\|/) next
+                    n = split(field, hosts, ",")
                     for (i = 1; i <= n; i++) {
                         h = hosts[i]
                         if (h ~ /^\[[^]]+\]:[0-9]+$/) {
@@ -11728,7 +11760,13 @@ function _init_files_ssh_master_complete()
         else
             cur+="$c"; started=1
             # Where readline will start replacing: after the last unescaped, unquoted break char.
-            if [[ "$wb" == *"$c"* ]]; then lastbreak=${#cur}; fi
+            # An @ is the exception: readline treats it as a special prefix, so it is part of the
+            # replaced word (bob@al replaces @al, and the candidate must start with the @).
+            if [[ "$c" == "@" ]]; then
+                if [[ "$wb" == *"@"* ]]; then lastbreak=$((${#cur} - 1)); fi
+            elif [[ "$wb" == *"$c"* ]]; then
+                lastbreak=${#cur}
+            fi
         fi
     done
     # Inside an open quote readline replaces only what follows the opening quote (all of the word
@@ -11748,18 +11786,25 @@ function _init_files_ssh_master_complete()
     COMPREPLY=()
     # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
     if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
-    local want_hosts=0
     if (( skip == 1 )); then
         case "$prev" in
             -S | --socket | -i | --identity)
                 # The word under the cursor is a file name: one candidate per output line, so a
                 # name with a space stays one candidate.
-                compopt -o filenames 2>/dev/null || true
-                local f
-                while IFS= read -r f; do [[ -n "$f" ]] && COMPREPLY+=("$f"); done < <(compgen -f -- "$cur")
+                # Only what readline replaces is returned (not the part before an opening quote or
+                # a break char). Without compopt (Bash 3.2) the filenames option is unavailable, so
+                # an unquoted name is escaped here.
+                local f nofn=0
+                compopt -o filenames 2>/dev/null || nofn=1
+                while IFS= read -r f; do
+                    [[ -n "$f" ]] || continue
+                    f="${f:${#keep}}"
+                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v f '%q' "$f"; fi
+                    COMPREPLY+=("$f")
+                done < <(compgen -f -- "$cur")
                 return 0
                 ;;
-            --like) want_hosts=1; action="${action:-start}"; n=1 ;;
+            --like) action="${action:-start}"; n=1 ;;
             *) return 0 ;;
         esac
     fi
@@ -11778,7 +11823,7 @@ function _init_files_ssh_master_complete()
     esac
     # Only the first word after the action is a HOST (run's command after it is the remote's).
     if (( n != 1 )); then return 0; fi
-    local masters="" names="" seen=$'\n' host want
+    local masters="" names="" seen=$'\n' host want cand
     if [[ "$action" != start ]]; then
         masters="$("$script" _hosts 2>/dev/null || true)"
     fi
@@ -11786,17 +11831,20 @@ function _init_files_ssh_master_complete()
     want="$cur"
     while IFS= read -r host; do
         [[ -n "$host" ]] || continue
-        [[ "$seen" != *$'\n'"${host}"$'\n'* ]] || continue
-        seen+="${host}"$'\n'
         # The candidate is compared whole against what was typed (user@ included) ...
+        cand=""
         if [[ "$host" == "$want"* ]]; then
-            COMPREPLY+=("${host:${#keep}}")
-        elif [[ "$want" == *@* && "$host" == "${want#*@}"* ]]; then
-            # ... and a bare host also completes USER@PART, keeping the typed user@ (readline
-            # replaces the whole word unless @ is one of its break characters).
-            out="${want%%@*}@${host}"
-            COMPREPLY+=("${out:${#keep}}")
+            cand="$host"
+        elif [[ "$want" == *@* && "$host" != *@* && "$host" == "${want#*@}"* ]]; then
+            # ... and a bare host (never one that has a user already) also completes USER@PART,
+            # keeping the typed user@.
+            cand="${want%%@*}@${host}"
         fi
+        [[ -n "$cand" ]] || continue
+        # One candidate once, whichever source (and spelling) produced it.
+        [[ "$seen" != *$'\n'"${cand}"$'\n'* ]] || continue
+        seen+="${cand}"$'\n'
+        COMPREPLY+=("${cand:${#keep}}")
     done <<EOT
 ${masters}
 ${names}
