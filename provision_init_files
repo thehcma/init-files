@@ -73,7 +73,7 @@ init_files_host="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
 # Call after log() is defined.
 _init_files_migrate_bonjour_scoped_files()
 {
-    local scutil_bin local_raw local_host prefix src dest tag old_snippet new_snippet
+    local scutil_bin local_raw local_host prefix src dest tag old_snippet new_snippet pref_stuck
     local -a legacy_hosts=()
 
     mkdir -p "$tools_dir" 2>/dev/null || true
@@ -96,6 +96,7 @@ _init_files_migrate_bonjour_scoped_files()
     [[ -n "$tag" && "$tag" != "$init_files_host" ]] && legacy_hosts+=("$tag")
 
     for local_host in "${legacy_hosts[@]}"; do
+        pref_stuck=0
         for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
             src="$tools_dir/${prefix}.${local_host}"
             dest="$tools_dir/${prefix}.${init_files_host}"
@@ -103,6 +104,8 @@ _init_files_migrate_bonjour_scoped_files()
                 mv "$src" "$dest" 2>/dev/null || true
                 if [[ -e "$dest" ]]; then
                     log "Migrated ${prefix}.${local_host} -> ${prefix}.${init_files_host}"
+                elif [[ "$prefix" == ssh-snippet-src ]]; then
+                    pref_stuck=1
                 fi
             fi
         done
@@ -112,7 +115,11 @@ _init_files_migrate_bonjour_scoped_files()
         # and a failure is reported and retried on the next run (the legacy key is derived from the machine each time).
         old_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf"
         new_snippet="${HOME}/.ssh/config.d/init-files-lan-hosts.${init_files_host}.conf"
-        if [[ -f "$old_snippet" ]]; then
+        if [[ -f "$old_snippet" && "$pref_stuck" == 1 ]]; then
+            # The source preference did not move, so the new key would look unconfigured and the installer would delete the
+            # moved copy. Keep the old copy in place; both moves are retried on the next run.
+            init_files_warn "could not move ssh-snippet-src.${local_host} to the new host key, so ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf stays where it is (retried on the next run)"
+        elif [[ -f "$old_snippet" ]]; then
             if [[ -e "$new_snippet" ]]; then
                 if rm -f "$old_snippet" 2>/dev/null && [[ ! -e "$old_snippet" ]]; then
                     log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host}; its own copy is kept)"

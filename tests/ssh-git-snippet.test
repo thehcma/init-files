@@ -343,6 +343,29 @@ else
 fi
 unset -f hostname
 
+printf '\n=== a source preference that cannot move keeps the old snippet in place ===\n'
+if [[ "$(id -u)" -eq 0 ]]; then
+    pass_case 'skipped as root: chmod cannot make mv fail'
+else
+    new_home ps
+    init_files_host=newname
+    tools_dir="${HOME}/.config/init-files"
+    OSTYPE=linux-gnu
+    _init_files_sanitize_host() { printf '%s' "$1"; }
+    hostname() { printf 'oldname\n'; }
+    mkdir -p "$tools_dir" "${HOME}/.ssh/config.d"
+    printf '/x:y\n' > "${tools_dir}/ssh-snippet-src.oldname"
+    printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+    chmod 500 "$tools_dir"
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    chmod 700 "$tools_dir"
+    assert_contains 'the stuck preference is reported' "$out" 'could not move ssh-snippet-src'
+    if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" && ! -e "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" ]]; then pass_case 'old snippet stays for the retry'; else fail_case 'snippet moved although its preference did not'; fi
+    out="$(_init_files_migrate_bonjour_scoped_files)"
+    if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.newname.conf" && -e "${tools_dir}/ssh-snippet-src.newname" ]]; then pass_case 'the next run moves both'; else fail_case 'retry did not move both'; fi
+    unset -f hostname
+fi
+
 printf '\n=== path and clone problems warn ===\n'
 new_home g
 make_clone g "$good_snippet"
