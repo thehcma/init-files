@@ -527,7 +527,16 @@ elif mode == 'movenew':
     src, dst = sys.argv[3], sys.argv[4]
     try:
         libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
-        if libc.renamex_np(src.encode('utf-8', 'surrogateescape'), dst.encode('utf-8', 'surrogateescape'), 0x4) == 0:
+        b_src, b_dst = src.encode('utf-8', 'surrogateescape'), dst.encode('utf-8', 'surrogateescape')
+        if hasattr(libc, 'renamex_np'):
+            # macOS: RENAME_EXCL (0x4) refuses an existing destination.
+            r = libc.renamex_np(b_src, b_dst, 0x4)
+        elif hasattr(libc, 'renameat2'):
+            # Linux (the CI runners): RENAME_NOREPLACE (1) with AT_FDCWD (-100).
+            r = libc.renameat2(-100, b_src, -100, b_dst, 1)
+        else:
+            raise OSError(errno.ENOSYS, 'no exclusive rename')
+        if r == 0:
             sys.exit(0)
         err = ctypes.get_errno()
     except SystemExit:
@@ -1372,7 +1381,7 @@ bp_cmd_delete()
     bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
     case "$rc" in
         0) ;;
-        9) init_files_die "${dir}: moving its folder to the Trash was cut short; ${bp_app} was left closed. Both '${bp_root}/${dir}' and its Trash copy may exist and neither is known to be complete: compare them (the Trash path is above), keep the full one in '${bp_root}/${dir}', remove the other, delete the note '${bp_pending}', then start ${bp_app}" ;;
+        9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run any browser_profile command again (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
             bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"

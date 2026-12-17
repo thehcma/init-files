@@ -1404,14 +1404,13 @@ assert_contains 'and the name is applied' "$(cat "${chrome_root}/Local State")" 
 run delete --yes -- 'dashed@corp.test'
 assert_exit_0 'delete accepts a "--" too' "$rc"
 
-# The quit wait is checked as text like --wait: huge, zero-padded, and non-numeric values are all
-# safe (a huge one is capped; it must not wrap to 0 and skip waiting).
+# The quit wait: a zero-padded and a non-numeric value still quit the browser (a huge value is capped
+# at 300s by the same text check, not run here: it would wait that long).
 touch "${work}/running" "${work}/stubborn"
-for qw in 18446744073709551616 0000000000000000000002 abc; do
+for qw in 0000000000000000000002 abc; do
     : > "${work}/open.log"
     rc=0
-    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT="$qw" HOME="$home" PATH="${stubs}:${PATH}" timeout 20 "$tool" rename o.connor@corp.test "QW-${qw: -2}" --yes 2>&1 < /dev/null)" || rc=$?
-    [[ "$qw" == 18446744073709551616 ]] && continue
+    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT="$qw" HOME="$home" PATH="${stubs}:${PATH}" "$tool" rename o.connor@corp.test "QW-${qw: -2}" --yes 2>&1 < /dev/null)" || rc=$?
     assert_contains "BROWSER_PROFILE_QUIT_WAIT=${qw} still quits the browser" "$(cat "${work}/open.log")" 'kill|-TERM'
 done
 rm -f "${work}/running" "${work}/stubborn"
