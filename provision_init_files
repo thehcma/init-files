@@ -2371,85 +2371,117 @@ install_ssh_config_snippet()
 # The file is read from the clone's origin/main (merged state only: a dirty or unmerged working tree never reaches
 # ~/.ssh) and installed as ~/.ssh/config.d/init-files-lan-hosts.conf. It sorts after init-files-hosts.conf, so the
 # private overlay's blocks win when both define a host.
-# Only an allowlist of plain connection directives is accepted (ssh_snippet_directive_allowed): any other directive
-# (ProxyCommand, LocalCommand, Match, Include, PKCS11Provider, ...) refuses the whole file, because ssh can run code from
-# many of them. When no snippet is installed this run (nothing configured, refused, or unreadable source), a copy this
-# function installed earlier is removed, so stale host blocks do not stay active.
+# The whole file is refused (ssh_snippet_problem) unless it is a list of host blocks: only an allowlist of plain
+# connection directives (ssh can run code from many others: ProxyCommand, Match exec, PKCS11Provider, ...), a Host line
+# before any other directive, and Host patterns that are plain names (a wildcard or an early directive would apply to
+# every connection, github.com included). `ssh -G` must also accept it, because a bad value such as "Port banana"
+# makes ssh abort for every destination. When no snippet is installed this run (nothing configured, refused, or
+# unreadable source), a copy this function installed earlier is removed, so stale host blocks do not stay active.
 ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
 ssh_lan_snippet="${ssh_config_d}/init-files-lan-hosts.conf"
 ssh_snippet_allowed_directives='host hostname user port identityfile identitiesonly pubkeyacceptedalgorithms serveraliveinterval serveralivecountmax'
 
-# Print the first directive in the file that is not allowed (empty when all are). Handles "Directive value",
-# "Directive=value" and "Directive = value"; comments and blank lines are ignored.
-ssh_snippet_first_disallowed_directive()
+# Print why the file is not acceptable (empty when it is). Handles "Directive value", "Directive=value" and
+# "Directive = value"; comments and blank lines are ignored.
+ssh_snippet_problem()
 {
-    local line key
+    local line key rest pat seen_host=0
+    local -a pats
+
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line#"${line%%[![:space:]]*}"}"
         [[ -z "$line" || "$line" == '#'* ]] && continue
         key="${line%%[[:space:]=]*}"
+        rest="${line#"$key"}"
+        rest="${rest#"${rest%%[![:space:]=]*}"}"
         key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
         case " ${ssh_snippet_allowed_directives} " in
             *" ${key} "*) ;;
             *)
-                printf '%s\n' "$key"
+                printf "directive '%s' is not allowed (allowed: %s)\n" "$key" "$ssh_snippet_allowed_directives"
                 return 0
                 ;;
         esac
+        if [[ "$key" == host ]]; then
+            seen_host=1
+            read -r -a pats <<< "$rest"
+            if ((${#pats[@]} == 0)); then
+                printf 'a Host line has no pattern\n'
+                return 0
+            fi
+            for pat in "${pats[@]}"; do
+                if [[ ! "$pat" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    printf "Host pattern '%s' is not a plain host name (wildcards and negations would apply to other hosts)\n" "$pat"
+                    return 0
+                fi
+            done
+        elif ((seen_host == 0)); then
+            printf "'%s' comes before the first Host line, so it would apply to every connection\n" "$key"
+            return 0
+        fi
     done < "$1"
 }
 
+# Remove a snippet installed earlier. Fails (and says so) when it cannot, because the stale blocks then stay active.
 remove_stale_lan_snippet()
 {
-    if [[ -f "$ssh_lan_snippet" ]]; then
-        rm -f "$ssh_lan_snippet" || true
-        log "Removed  ${ssh_lan_snippet/#$HOME/~} ($1)"
+    [[ -f "$ssh_lan_snippet" ]] || return 0
+    if ! rm -f "$ssh_lan_snippet" 2> /dev/null || [[ -e "$ssh_lan_snippet" ]]; then
+        init_files_warn "could not remove stale ${ssh_lan_snippet/#$HOME/~} (${1}); its host blocks stay active"
+        return 1
     fi
+    log "Removed  ${ssh_lan_snippet/#$HOME/~} (${1})"
 }
 
 install_git_ssh_snippet()
 {
-    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir repo_path tmp bad
+    local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir repo_path tmp problem ssh_err
 
     if [[ -z "$spec" && -f "$ssh_snippet_src_file" ]]; then
         IFS= read -r spec < "$ssh_snippet_src_file" || true
     fi
     if [[ -z "$spec" ]]; then
         remove_stale_lan_snippet "no ssh snippet source is configured"
-        return 0
+        return
     fi
 
     clone_dir="${spec%%:*}"
     repo_path="${spec#*:}"
     clone_dir="${clone_dir/#\~/$HOME}"
     if [[ "$spec" != *:* || -z "$clone_dir" || -z "$repo_path" || "$repo_path" == /* || "$repo_path" == *..* ]]; then
-        log "WARN     ssh snippet source '${spec}' must be <clone-dir>:<relative-path-in-repo>"
+        init_files_warn "ssh snippet source '${spec}' must be <clone-dir>:<relative-path-in-repo>"
         remove_stale_lan_snippet "its source is invalid"
-        return 0
+        return
     fi
     if ! command -v git > /dev/null 2>&1; then
         log "SKIP     ssh snippet source (git is not installed; ${ssh_lan_snippet/#$HOME/~} left as is)"
         return 0
     fi
     if ! git -C "$clone_dir" rev-parse --git-dir > /dev/null 2>&1; then
-        log "WARN     ssh snippet source: ${clone_dir/#$HOME/~} is not a git clone"
+        init_files_warn "ssh snippet source: ${clone_dir/#$HOME/~} is not a git clone"
         remove_stale_lan_snippet "its source is not a git clone"
-        return 0
+        return
     fi
 
     tmp=$(mktemp) || return 1
     if ! git -C "$clone_dir" show "origin/main:${repo_path}" > "$tmp" 2> /dev/null || [[ ! -s "$tmp" ]]; then
         rm -f "$tmp"
-        log "WARN     ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
+        init_files_warn "ssh snippet source: no ${repo_path} on origin/main of ${clone_dir/#$HOME/~} (git fetch, or merge it first)"
         remove_stale_lan_snippet "its source is missing on origin/main"
-        return 0
+        return
     fi
-    bad="$(ssh_snippet_first_disallowed_directive "$tmp")"
-    if [[ -n "$bad" ]]; then
+    problem="$(ssh_snippet_problem "$tmp")"
+    if [[ -z "$problem" ]] && command -v ssh > /dev/null 2>&1; then
+        # A destination no block matches still makes ssh parse every line, so a bad value aborts here too.
+        if ! ssh_err="$(ssh -G -F "$tmp" init-files-snippet-probe.invalid 2>&1 > /dev/null)"; then
+            problem="ssh rejects it: ${ssh_err%%$'\n'*}"
+        fi
+    fi
+    if [[ -n "$problem" ]]; then
         rm -f "$tmp"
-        log "WARN     ssh snippet source ${repo_path} refused: directive '${bad}' is not allowed (allowed: ${ssh_snippet_allowed_directives})"
+        init_files_warn "ssh snippet source ${repo_path} refused: ${problem}"
         remove_stale_lan_snippet "its source was refused"
-        return 0
+        return
     fi
 
     ensure_ssh_config_include || {

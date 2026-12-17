@@ -17,13 +17,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 log() { printf 'LOG %s\n' "$*"; }
+init_files_warn() { printf 'WARNING: %s\n' "$*"; }
 ensure_ssh_config_include() { return 0; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 
 # new_home sets the variables that provision_init_files assigns just before the function.
 eval "$(sed -n '/^ssh_snippet_allowed_directives=/p' "${root}/provision_init_files")"
-for fn in ssh_snippet_first_disallowed_directive remove_stale_lan_snippet install_git_ssh_snippet; do
+for fn in ssh_snippet_problem remove_stale_lan_snippet install_git_ssh_snippet; do
     eval "$(sed -n "/^${fn}()/,/^}/p" "${root}/provision_init_files")"
 done
 
@@ -110,6 +111,45 @@ for bad_line in \
     assert_contains "refused: ${bad_line}" "$out" 'is not allowed'
     if [[ -e "$ssh_lan_snippet" ]]; then fail_case "installed despite: ${bad_line}"; fi
 done
+
+printf '\n=== structure: Host first, plain host names only, and ssh must accept the file ===\n'
+new_home s
+j=0
+for bad_file in \
+    $'HostName evil.example.org\nHost x\n    User me\n' \
+    $'User someone\nHost x\n' \
+    $'Host *\n    User me\n' \
+    $'Host a?\n    User me\n' \
+    $'Host !x y\n    User me\n' \
+    $'Host\n    User me\n' \
+    $'Host alpha\n    Port banana\n'; do
+    j=$((j + 1))
+    make_clone "s${j}" "$bad_file"
+    INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.s${j}:ssh/hosts.conf"
+    export INIT_FILES_SSH_SNIPPET_SRC
+    out="$(install_git_ssh_snippet)"
+    assert_contains "refused structure case ${j}" "$out" 'refused'
+    if [[ -e "$ssh_lan_snippet" ]]; then fail_case "installed structure case ${j}"; fi
+done
+assert_contains 'bad port is reported as an ssh rejection' "$out" 'ssh rejects it'
+
+printf '\n=== warnings go through init_files_warn, so --quiet cannot hide them ===\n'
+assert_contains 'refusal is a WARNING' "$out" 'WARNING: ssh snippet source'
+
+printf '\n=== a stale snippet that cannot be removed is reported and fails ===\n'
+new_home r
+make_clone r "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.r:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+unset INIT_FILES_SSH_SNIPPET_SRC
+chmod 500 "$ssh_config_d"
+rc=0
+out="$(install_git_ssh_snippet)" || rc=$?
+chmod 700 "$ssh_config_d"
+assert_contains 'failed removal is a WARNING' "$out" 'could not remove stale'
+if [[ $rc -ne 0 ]]; then pass_case 'failed removal returns failure'; else fail_case 'failed removal returned success'; fi
+if [[ "$out" == *'Removed'* ]]; then fail_case 'said Removed although it was not'; else pass_case 'does not claim a removal'; fi
 
 printf '\n=== the allowed directives install, in any case and with = syntax ===\n'
 new_home e
