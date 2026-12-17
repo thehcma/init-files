@@ -645,7 +645,7 @@ Provision also ensures `Include ~/.ssh/config.d/*.conf` at the top of `~/.ssh/co
 
 ### Host snippet from another git clone (tab completion for LAN machines)
 
-`cssh`, `cmsh` and `cesh` complete every `Host` alias in `~/.ssh/config.d/*.conf`. When the host list is generated in another repository (for example a private infrastructure repo that renders an ssh snippet from its DHCP and DNS data), point provision at it instead of copying it into the overlay:
+`cssh`, `cmsh` and `cesh` complete every `Host` alias in `~/.ssh/config.d/*.conf`. A name and its own dotted form on the same `Host` line (`Host hcf hcf.house.hcma`) complete as one candidate, the short name; the long spelling still works when typed (`tests/ssh-host-names.test`). When the host list is generated in another repository (for example a private infrastructure repo that renders an ssh snippet from its DHCP and DNS data), point provision at it instead of copying it into the overlay:
 
 ```bash
 # <clone-dir>:<path-in-repo>; one line, per host (the hostname scope key of the prompt)

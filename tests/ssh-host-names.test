@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# bashrc _init_ssh_hosts: a short Host name and its own dotted form on one Host line are one completion
+# candidate; unrelated aliases, patterns and known_hosts names behave as before. Hermetic: throwaway HOME.
+# The function is eval'd from bashrc, so shellcheck cannot see that it is used.
+# shellcheck disable=SC2317
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+eval "$(sed -n '/^function _init_ssh_hosts()/,/^}/p' "${root}/bashrc")"
+
+hosts_for()
+{
+    HOME="${tmp}/home.$1"
+    export HOME
+    mkdir -p "${HOME}/.ssh/config.d"
+    printf '%s' "$2" > "${HOME}/.ssh/config.d/x.conf"
+    _init_ssh_hosts | sort -u | tr '\n' ' '
+}
+
+printf '\n=== short name and its FQDN on one Host line: one candidate ===\n'
+assert_eq 'fqdn folded into the short name' "$(hosts_for a $'Host hcf hcf.house.hcma\n    User hcma\n')" 'hcf '
+assert_eq 'every dotted spelling folds into the short name' "$(hosts_for b $'Host meerkat meerkat.house.hcma meerkat.hcma.info\n')" 'meerkat '
+
+printf '\n=== unrelated aliases, patterns and negations ===\n'
+assert_eq 'unrelated aliases stay' "$(hosts_for c $'Host web db\n')" 'db web '
+assert_eq 'a prefix that is not a dotted form stays' "$(hosts_for d $'Host app app2.example.org\n')" 'app app2.example.org '
+assert_eq 'patterns are skipped' "$(hosts_for e $'Host * a? !x real\n')" 'real '
+assert_eq 'an FQDN alone stays' "$(hosts_for f $'Host only.example.org\n')" 'only.example.org '
+assert_eq 'host is case-insensitive' "$(hosts_for g $'HOST Box box.lan\n')" 'Box box.lan '
+
+test_summary

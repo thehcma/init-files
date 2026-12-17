@@ -3453,7 +3453,7 @@ function claude-brk-tech()
     )
 }
 
-# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d) and
+# Unique SSH destinations: Host aliases from ~/.ssh/config (+ config.d; a name followed by its own dotted form on one Host line is listed once) and
 # cleartext names from ~/.ssh/known_hosts[2]. Hashed known_hosts lines are skipped.
 function _init_ssh_hosts()
 {
@@ -3474,9 +3474,19 @@ function _init_ssh_hosts()
             # BSD/macOS awk: no IGNORECASE; skip pattern/negation tokens.
             awk '
                 tolower($1) == "host" {
+                    n = 0
                     for (i = 2; i <= NF; i++) {
                         if ($i ~ /[*?]/ || substr($i, 1, 1) == "!") continue
-                        print $i
+                        names[++n] = $i
+                    }
+                    # "Host hcf hcf.example.org": the long spelling of a short name on the same line is
+                    # the same machine, so offer one candidate. Unrelated aliases on a line all stay.
+                    for (i = 1; i <= n; i++) {
+                        dup = 0
+                        for (j = 1; j <= n; j++) {
+                            if (j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
+                        }
+                        if (!dup) print names[i]
                     }
                 }
             ' "${config_files[@]}"
