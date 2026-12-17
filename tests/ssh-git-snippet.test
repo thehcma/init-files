@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # provision's install_git_ssh_snippet: installs an ssh host snippet that lives in another git clone, read from
 # that clone's origin/main, into ~/.ssh/config.d/init-files-lan-hosts.conf. Hermetic: throwaway HOME and repos.
-# TOOL_EXPORTS is read by ssh_snippet_ssh_binaries, which is eval'd from provision_init_files, so shellcheck cannot see the use.
-# shellcheck disable=SC2034
+# The functions under test are eval'd from provision_init_files and call the stubs and read the variables defined here,
+# so shellcheck cannot see those uses (SC2034 unused variable, SC2317/SC2329 unreachable or never-invoked function).
+# shellcheck disable=SC2034,SC2317,SC2329
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -19,6 +20,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 TOOL_EXPORTS=()
+# The shared verifier that provision uses for recorded tool paths.
+# shellcheck disable=SC1091
+source "${root}/lib/tool_path"
 log() { printf 'LOG %s\n' "$*"; }
 init_files_warn() { printf 'WARNING: %s\n' "$*"; }
 ensure_ssh_config_include() { return 0; }
@@ -352,7 +356,7 @@ export INIT_FILES_SSH_SNIPPET_SRC
 # A PATH with the tools the function needs but no git.
 shim="${tmp}/shim"
 mkdir -p "$shim"
-for tool in mkdir mktemp tr cmp mv chmod rm ssh; do ln -sf "$(command -v "$tool")" "${shim}/${tool}"; done
+for tool in mkdir mktemp tr cmp mv chmod rm ssh realpath uname dirname wc; do ln -sf "$(command -v "$tool")" "${shim}/${tool}"; done
 real_git="$(command -v git)"
 out="$(PATH="$shim" install_git_ssh_snippet)"
 assert_contains 'no recorded git and none on PATH is reported' "$out" 'git is not installed'
@@ -371,8 +375,6 @@ tools_dir="${HOME}/.config/init-files"
 ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
 OSTYPE=linux-gnu
 _init_files_sanitize_host() { printf '%s' "$1"; }
-# Called by _init_files_migrate_bonjour_scoped_files (eval'd above), which shellcheck cannot see.
-# shellcheck disable=SC2317,SC2329
 hostname() { printf 'oldname\n'; }
 printf '%s\n' 'clone:ssh/hosts.conf' > "${tools_dir}/ssh-snippet-src.oldname"
 _init_files_migrate_bonjour_scoped_files > /dev/null
@@ -389,6 +391,49 @@ install_git_ssh_snippet > /dev/null
 out="$(PATH=/nonexistent install_git_ssh_snippet)"
 assert_contains 'git missing is reported as such' "$out" 'git is not installed'
 if [[ -f "$ssh_lan_snippet" ]]; then pass_case 'installed snippet left in place'; else fail_case 'snippet removed although git is missing'; fi
+
+printf '\n=== a recorded path must pass the shared verifier: a directory or relative path is ignored ===\n'
+new_home vf
+make_clone vf "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.vf:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+mkdir -p "${tmp}/adir"
+TOOL_EXPORTS=("init_tool_git=${tmp}/adir")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'a directory is not a recorded git' "$out" 'git is not installed'
+TOOL_EXPORTS=("init_tool_git=git")
+out="$(PATH="$shim" install_git_ssh_snippet)"
+assert_contains 'a relative recorded path is not used' "$out" 'git is not installed'
+TOOL_EXPORTS=("init_tool_ssh=${tmp}/adir")
+assert_eq 'a directory is not a recorded ssh' "$(PATH="$shim" ssh_snippet_ssh_binaries | grep -c "${tmp}/adir")" '0'
+TOOL_EXPORTS=()
+
+printf '\n=== identical content still repairs a loose mode ===\n'
+new_home md
+make_clone md "$good_snippet"
+INIT_FILES_SSH_SNIPPET_SRC="${tmp}/clone.md:ssh/hosts.conf"
+export INIT_FILES_SSH_SNIPPET_SRC
+install_git_ssh_snippet > /dev/null
+chmod 644 "$ssh_lan_snippet"
+out="$(install_git_ssh_snippet)"
+assert_contains 'identical content takes the OK path' "$out" 'OK'
+assert_eq 'the mode is back to 600' "$(find "$ssh_lan_snippet" -perm 600 | wc -l | tr -d ' ')" '1'
+
+printf '\n=== a rename retires the old host key'"'"'s installed snippet and keeps unrelated hosts ===\n'
+new_home rn
+init_files_host=newname
+tools_dir="${HOME}/.config/init-files"
+OSTYPE=linux-gnu
+_init_files_sanitize_host() { printf '%s' "$1"; }
+hostname() { printf 'oldname\n'; }
+mkdir -p "${HOME}/.ssh/config.d"
+printf '%s\n' 'clone:ssh/hosts.conf' > "${tools_dir}/ssh-snippet-src.oldname"
+printf 'Host a\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf"
+printf 'Host b\n' > "${HOME}/.ssh/config.d/init-files-lan-hosts.unrelated.conf"
+_init_files_migrate_bonjour_scoped_files > /dev/null
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.oldname.conf" ]]; then fail_case 'the old key snippet stays active'; else pass_case 'the old key snippet is retired'; fi
+if [[ -e "${HOME}/.ssh/config.d/init-files-lan-hosts.unrelated.conf" ]]; then pass_case 'an unrelated host snippet is kept'; else fail_case 'an unrelated host snippet was removed'; fi
+unset -f hostname
 
 printf '\n=== provision calls the step so that its failure cannot abort provisioning (set -e) ===\n'
 call_line="$(grep -n '^install_git_ssh_snippet' "${root}/provision_init_files" | grep -v '()' || true)"

@@ -103,6 +103,12 @@ _init_files_migrate_bonjour_scoped_files()
                 mv "$src" "$dest" 2>/dev/null || true
                 if [[ -e "$dest" ]]; then
                     log "Migrated ${prefix}.${local_host} -> ${prefix}.${init_files_host}"
+                    # The installed snippet is named after the host key too: retire the old one, or its host blocks
+                    # stay active (the Include glob loads it) after the source is withdrawn. The new key reinstalls.
+                    if [[ "$prefix" == ssh-snippet-src && -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" ]]; then
+                        rm -f "${HOME}/.ssh/config.d/init-files-lan-hosts.${local_host}.conf" 2>/dev/null || true
+                        log "Retired  ~/.ssh/config.d/init-files-lan-hosts.${local_host}.conf (host renamed to ${init_files_host})"
+                    fi
                 fi
             fi
         done
@@ -2452,7 +2458,8 @@ ssh_snippet_recorded_tool()
     local entry
 
     for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
-        if [[ "$entry" == "init_tool_${1}="* && -x "${entry#*=}" ]]; then
+        # A recorded path goes through the shared verifier (lib/tool_path), which also rejects directories and relative paths.
+        if [[ "$entry" == "init_tool_${1}="* ]] && init_files_verify_tool_path "${entry#*=}"; then
             printf '%s\n' "${entry#*=}"
             return 0
         fi
@@ -2487,7 +2494,9 @@ ssh_snippet_ssh_binaries()
     local -a cands=()
 
     for entry in "${TOOL_EXPORTS[@]+"${TOOL_EXPORTS[@]}"}"; do
-        [[ "$entry" == init_tool_ssh=* ]] && cands+=("${entry#init_tool_ssh=}")
+        if [[ "$entry" == init_tool_ssh=* ]] && init_files_verify_tool_path "${entry#init_tool_ssh=}"; then
+            cands+=("${entry#init_tool_ssh=}")
+        fi
     done
     cands+=("$(command -v ssh 2> /dev/null || true)" /usr/bin/ssh)
     for cand in "${cands[@]}"; do
@@ -2599,6 +2608,11 @@ install_git_ssh_snippet()
     }
     if [[ -f "$ssh_lan_snippet" ]] && cmp -s "$tmp" "$ssh_lan_snippet" 2> /dev/null; then
         rm -f "$tmp"
+        # Same content, but an earlier copy may have a looser mode: nothing else repairs it.
+        if ! chmod 600 "$ssh_lan_snippet" 2> /dev/null; then
+            init_files_warn "could not set mode 600 on ${ssh_lan_snippet/#$HOME/~}"
+            return 1
+        fi
         log "OK       ${ssh_lan_snippet/#$HOME/~}"
         return 0
     fi
