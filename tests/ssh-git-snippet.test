@@ -302,7 +302,7 @@ ssh_snippet_src_file="${tools_dir}/ssh-snippet-src.${init_files_host}"
 OSTYPE=linux-gnu
 _init_files_sanitize_host() { printf '%s' "$1"; }
 # Called by _init_files_migrate_bonjour_scoped_files (eval'd above), which shellcheck cannot see.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 hostname() { printf 'oldname\n'; }
 printf '%s\n' 'clone:ssh/hosts.conf' > "${tools_dir}/ssh-snippet-src.oldname"
 _init_files_migrate_bonjour_scoped_files > /dev/null
