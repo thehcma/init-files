@@ -1211,6 +1211,31 @@ if [[ -f "$pend" ]]; then echo '[PASS] the note is kept'; else echo '[FAIL] the 
 rm -f "$pend"
 rm -rf "${chrome_root}/Stuck21"
 
+# Neither the folder nor the Trash copy exists any more: the note stays and the run stops.
+python3 -I - "$chrome_root" <<'PYS'
+import json, sys
+p = sys.argv[1] + '/Local State'
+d = json.load(open(p))
+d['profile']['info_cache']['Lost22'] = {'name': 'Lost', 'user_name': 'lost22@corp.test'}
+json.dump(d, open(p, 'w'))
+PYS
+printf 'Lost22\t%s\n' "${home}/.Trash/Google Chrome Lost 1" > "$pend"
+run open crash@corp.test
+assert_exit_nonzero 'a delete whose folder is in neither place stops' "$rc"
+if [[ -f "$pend" ]]; then pass_case 'and keeps the note'; else fail_case 'and keeps the note'; fi
+rm -f "$pend"
+
+# Local State missing after an interrupted delete: the note stays until it is restored.
+mkdir -p "${home}/.Trash/Google Chrome Nols 1"
+cp "${chrome_root}/Local State" "${work}/Local State.keep"
+rm -f "${chrome_root}/Local State"
+printf 'Nols23\t%s\n' "${home}/.Trash/Google Chrome Nols 1" > "$pend"
+run open crash@corp.test
+assert_exit_nonzero 'a missing Local State stops the recovery' "$rc"
+if [[ -f "$pend" ]]; then pass_case 'and keeps the note (missing list)'; else fail_case 'and keeps the note (missing list)'; fi
+cp "${work}/Local State.keep" "${chrome_root}/Local State"
+rm -f "$pend"
+
 # A profile name with shell syntax in it is escaped for the quote context it completes in, so
 # choosing it never runs anything (review round 8).
 # shellcheck disable=SC2016  # the $( ) is the point: it must stay literal

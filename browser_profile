@@ -792,7 +792,9 @@ bp_recover_pending()
     fi
     # The list no longer names it: the edit was done, the Trash copy is meant to be there. An
     # unreadable list proves nothing, so then the note stays and the run stops.
-    if [[ -f "${bp_root}/Local State" ]]; then
+    if [[ ! -f "${bp_root}/Local State" ]]; then
+        init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State is missing; its folder is in the Trash (${dest}). Restore Local State, then run again"
+    else
         local listing
         if ! listing="$(bp_py list 2>/dev/null)"; then
             init_files_die "an earlier delete of ${dir} was interrupted and the ${bp_app} profile list cannot be read (${bp_root}/Local State); its folder is in the Trash (${dest}). Fix or restore Local State, then run again"
@@ -804,8 +806,12 @@ bp_recover_pending()
     fi
     # Not moved yet (the run died right after writing this note): nothing to do.
     if [[ ! -e "$dest" ]]; then
-        rm -f "$bp_pending"
-        return 0
+        if [[ -d "${bp_root}/${dir}" ]]; then
+            rm -f "$bp_pending"
+            return 0
+        fi
+        # Neither copy exists: the data was moved or removed since. Say so, keep the note.
+        init_files_die "an earlier delete of ${dir} was interrupted; neither ${bp_root}/${dir} nor the Trash copy (${dest}) exists. Restore the folder or delete the note ${bp_pending}, then run again"
     fi
     # Both exist: a browser start recreated the folder while the original is in the Trash. Which
     # one is wanted is the operator's call, so the note stays.
