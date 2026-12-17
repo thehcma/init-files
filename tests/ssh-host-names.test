@@ -71,4 +71,17 @@ COMPREPLY=()
 _init_ssh_folded_complete cssh '' ''
 assert_eq 'folded spellings are dropped, others kept' "${COMPREPLY[*]}" 'web db'
 
+printf '\n=== a name a negated line keeps stays; a hyphenated completer name is wrapped whole ===\n'
+assert_eq 'a negated line protects its alias from a fold elsewhere' "$(hosts_for m $'Host web web.example.org\nHost web.example.org !web\n')" 'web web.example.org '
+_fake-ssh:complete() { COMPREPLY=(web web.example.org); }
+complete -F _fake-ssh:complete ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cmsh
+spec="$(complete -p cmsh)"
+case "$spec" in *'-F _init_ssh_folded_complete cmsh'*) pass_case 'the hyphenated name is replaced whole' ;; *) fail_case "cmsh spec: ${spec}" ;; esac
+HOME="${tmp}/home.k"
+COMP_WORDS=(cmsh '')
+COMPREPLY=()
+_init_ssh_folded_complete cmsh '' ''
+assert_eq 'the original hyphenated completer still runs' "${COMPREPLY[*]}" 'web'
+
 test_summary

@@ -3489,7 +3489,8 @@ function _init_ssh_tagged()
                             # A negation can exclude a name from the block, so such a line is never folded.
                             if (!neg && j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
                         }
-                        print (dup ? "D " : "K ") names[i]
+                        # N = named on a line with a negation: kept even when another line folds it.
+                        print (neg ? "N " : (dup ? "D " : "K ")) names[i]
                     }
                 }
             ' "${config_files[@]}"
@@ -3523,8 +3524,9 @@ function _init_ssh_hosts()
         # K = candidate, D = a long spelling folded into a short name on a Host line: it is dropped from
         # the config names and from known_hosts too, so ssh to the long name does not bring it back.
         $1 == "D" { drop[$2] = 1; next }
+        $1 == "N" { prot[$2] = 1; keep[$2] = 1; next }
         $1 == "K" { keep[$2] = 1 }
-        END { for (h in keep) if (!(h in drop)) print h }
+        END { for (h in keep) if (!(h in drop) || (h in prot)) print h }
     ' | LC_ALL=C sort -u
 }
 
@@ -3532,7 +3534,7 @@ function _init_ssh_hosts()
 # read ~/.ssh/config themselves (bash-completion's _ssh, mosh's) and would otherwise offer both.
 function _init_ssh_folded_names()
 {
-    _init_ssh_tagged | awk '$1 == "D" { print $2 }' | LC_ALL=C sort -u
+    _init_ssh_tagged | awk '$1 == "D" { drop[$2] = 1 } $1 == "N" { prot[$2] = 1 } END { for (h in drop) if (!(h in prot)) print h }' | LC_ALL=C sort -u
 }
 
 # cssh/cesh/cmsh reuse the completer of ssh/mosh. This runs it (its name is kept in _init_ssh_orig_fn_<cmd>)
@@ -3563,11 +3565,12 @@ function _init_ssh_folded_complete()
 function _init_ssh_wrap_completion()
 {
     local line="$1" cmd="$2" fn
-    if [[ "$line" =~ -F[[:space:]]+([A-Za-z0-9_]+) ]]; then
+    if [[ "$line" =~ -F[[:space:]]+([^[:space:]]+) ]]; then
         fn="${BASH_REMATCH[1]}"
         printf -v "_init_ssh_orig_fn_${cmd//[^A-Za-z0-9_]/_}" '%s' "$fn"
         line="${line% *}"
-        eval "${line/-F ${fn}/-F _init_ssh_folded_complete} ${cmd}"
+        # The whole -F argument is replaced (quoted, so a name with glob characters matches literally).
+        eval "${line/"-F ${fn}"/-F _init_ssh_folded_complete} ${cmd}"
     else
         eval "${line% *} ${cmd}"
     fi
