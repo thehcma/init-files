@@ -777,6 +777,9 @@ assert_eq 'a revoked entry names its host too' "$(complete_ssh ssh_master start 
 mkdir -p "${home}/.ssh/inc dir"
 printf 'Host spaced_one\n' > "${home}/.ssh/inc dir/work.conf"
 printf 'Include "inc dir/work.conf"\nInclude inc\\ dir/none.conf\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+mkdir -p "${home}/.ssh/eq"; printf 'Host eq_one\n' > "${home}/.ssh/eq/w.conf"
+printf 'Include=eq/w.conf\nInclude = eq/w.conf\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+assert_eq 'Include=path (with the equals sign) is followed' "$(complete_ssh ssh_master start 'eq_')" 'eq_one'
 assert_eq 'a quoted Include path with a space is read whole' "$(complete_ssh ssh_master start 'spaced_')" 'spaced_one'
 # Many hosts: the completer makes one pass, not a quadratic one (5000 names, nothing matching).
 many="${home}/.ssh/many.conf"; : > "$many"
@@ -802,6 +805,20 @@ assert_contains 'without compopt a spaced name is escaped by the completer' "$fq
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/id o'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
 assert_eq 'without compopt a name inside a quote is left alone' "$fq_out" 'fc/id other|'
+touch "${work}/fc/dq\$USER"
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/dq'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+# shellcheck disable=SC2016  # the expected text has a literal $
+assert_eq 'without compopt a $ inside double quotes is escaped for the shell' "$fq_out" 'fc/dq\$USER|'
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE="ssh_master -i 'fc/dq"; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
+# shellcheck disable=SC2016  # the expected text has a literal $
+assert_eq 'a name with no apostrophe is untouched inside single quotes' "$fq_out" 'fc/dq$USER|'
+touch "${work}/fc/ap's"
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE="ssh_master -i 'fc/ap"; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' ${COMPREPLY[@]+"${COMPREPLY[@]}"} ))"
+assert_eq 'without compopt an apostrophe name inside single quotes is not offered (never offered wrong)' "$fq_out" '|'
+rm -f "${work}/fc/dq\$USER" "${work}/fc/ap's"
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
 compopt() { return 0; }
 
@@ -844,6 +861,7 @@ run_tool stop beta
 # COMPREPLY alone does not show what readline inserts (it replaces @user as one word, and needs the
 # filenames option to quote). A pty drives an interactive bash for each bash this host has.
 if command -v python3 > /dev/null 2>&1; then
+    # shellcheck disable=SC2016  # the typed lines and expected arguments contain a literal $
     for pty_bash in "$BASH" /bin/bash; do
         [[ -x "$pty_bash" ]] || continue
         # shellcheck disable=SC2016  # the single quotes are the script handed to the child shell
@@ -859,6 +877,12 @@ if command -v python3 > /dev/null 2>&1; then
         if (( BASH_VERSINFO[0] >= 4 )) && [[ "$pty_bash" != /bin/bash ]]; then
             assert_eq "${pty_label}: a directory inside an open quote keeps its slash (and no space)" "$(pty_run 'ssh_master start -i keys/"id_d<TAB>')" 'ARGS:[start][-i][keys/id_dir/]'
             assert_eq "${pty_label}: the same directory unquoted" "$(pty_run 'ssh_master start -i keys/id_d<TAB>x')" 'ARGS:[start][-i][keys/id_dir/x]'
+        fi
+        assert_eq "${pty_label}: a \$ in a file name inside double quotes stays literal" "$(pty_run 'ssh_master start -i keys/"id$US<TAB>')" 'ARGS:[start][-i][keys/id$USER]'
+        assert_eq "${pty_label}: a command substitution in a file name inside double quotes stays literal" "$(pty_run 'ssh_master start -i keys/"q$(<TAB>')" 'ARGS:[start][-i][keys/q$(echo hi)]'
+        assert_eq "${pty_label}: an escaped \$ outside quotes stays literal" "$(pty_run 'ssh_master start -i keys/id\$US<TAB>')" 'ARGS:[start][-i][keys/id$USER]'
+        if [[ "$pty_bash" != /bin/bash ]]; then
+            assert_eq "${pty_label}: an apostrophe in a file name inside single quotes is escaped" "$(pty_run "ssh_master start -i keys/'it<TAB>")" "ARGS:[start][-i][keys/it's]"
         fi
         assert_eq "${pty_label}: after && the current command completes" "$(pty_run 'true && ssh_master start al<TAB>')" 'ARGS:[start][alpha]'
     done

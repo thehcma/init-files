@@ -3478,8 +3478,9 @@ function _init_ssh_config_tree()
         for g in $pat; do IFS="$oldifs"; _init_ssh_config_tree "$g" $((depth + 1)); IFS=$'\n'; done
         IFS="$oldifs"
     done < <(awk '
-        tolower($1) == "include" {
-            line = $0; sub(/^[ \t]*[^ \t]+[ \t]+/, "", line)
+        tolower($0) ~ /^[ \t]*include([ \t]|=)/ {
+            # The keyword may be followed by blanks and/or one = before the first path.
+            line = $0; sub(/^[ \t]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][ \t]*=?[ \t]*/, "", line)
             tok = ""; q = ""; have = 0
             for (i = 1; i <= length(line); i++) {
                 c = substr(line, i, 1)
@@ -11817,7 +11818,19 @@ function _init_files_ssh_master_complete()
                     # longer shows: the slash is added here and the space suppressed (needs compopt; a shell
                     # without it, Bash 3.2, treats a directory like a file).
                     if (( nofn == 0 )) && [[ -d "$f" && -n "$keep" ]]; then fcand+="/"; hasdir=1; fi
-                    if (( nofn == 1 )) && [[ -z "$quote" ]]; then printf -v fcand '%q' "$fcand"; fi
+                    # The text goes back into the command line: escape it for the quote it is in.
+                    case "$quote" in
+                        '"')
+                            fcand="${fcand//\\/\\\\}"; fcand="${fcand//\"/\\\"}"
+                            fcand="${fcand//\$/\\\$}"; fcand="${fcand//\`/\\\`}"
+                            ;;
+                        "'")
+                            # Readline escapes an apostrophe itself (with compopt); Bash 3.2 cannot
+                            # be made to, so such a name is not offered rather than offered wrong.
+                            if (( nofn == 1 )) && [[ "$fcand" == *"'"* ]]; then continue; fi
+                            ;;
+                        *) if (( nofn == 1 )); then printf -v fcand '%q' "$fcand"; fi ;;
+                    esac
                     COMPREPLY+=("$fcand")
                 done < <(compgen -f -- "$cur")
                 if (( hasdir == 1 )); then compopt -o nospace 2>/dev/null || true; fi
