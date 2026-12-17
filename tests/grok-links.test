@@ -2,7 +2,7 @@
 # init_files_link_grok_config, refresh_grok_config, provision's
 # link_grok_config_to_overlay, and the deploy-drift check manage
 # ~/.grok/config.toml from the private overlay, in a throwaway HOME.
-# the stubs and overrides below are called indirectly (by the functions under test), so shellcheck sees them as unreachable.
+# The stubs and overrides below are called indirectly (by the functions under test), so shellcheck sees them as unreachable.
 # shellcheck disable=SC2317
 set -euo pipefail
 

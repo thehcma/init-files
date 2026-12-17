@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for pipx uv recovery: interpreter health + uninstall/install path.
-# the stubs and overrides below are called indirectly (by the functions under test), so shellcheck sees them as unreachable.
+# The stubs and overrides below are called indirectly (by the functions under test), so shellcheck sees them as unreachable.
 # shellcheck disable=SC2317
 set -euo pipefail
 
