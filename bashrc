@@ -3595,9 +3595,16 @@ function _init_ssh_host_complete()
 {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     [[ "$cur" == -* ]] && return 0
-    # Intentional word-split of hostnames into COMPREPLY.
-    # shellcheck disable=SC2207
-    COMPREPLY=( $(compgen -W "$(_init_ssh_hosts)" -- "$cur") )
+    local h
+    COMPREPLY=()
+    # Literal prefix match, one name per line. compgen -W would expand $(...) and `...` inside a Host
+    # name from an ssh config (now also from Include files) on Tab, before Enter; and what is offered
+    # becomes shell syntax on the command line, so a name with anything but host characters is not
+    # offered at all.
+    while IFS= read -r h; do
+        [[ "$h" =~ ^[A-Za-z0-9_][A-Za-z0-9._@:%+-]*$ ]] || continue
+        [[ "$h" == "$cur"* ]] && COMPREPLY+=("$h")
+    done < <(_init_ssh_hosts)
 }
 
 # Point cssh/cmsh/cesh at ssh/mosh completers when present; else use _init_ssh_hosts.
