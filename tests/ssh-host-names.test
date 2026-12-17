@@ -2,7 +2,7 @@
 # bashrc _init_ssh_hosts: a short Host name and its own dotted form on one Host line are one completion
 # candidate; unrelated aliases, patterns and known_hosts names behave as before. Hermetic: throwaway HOME.
 # The function is eval'd from bashrc, so shellcheck cannot see that it is used.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
