@@ -624,8 +624,9 @@ printf '%s\n' "$HOME/path/to/clone:ssh/hosts.conf" > ~/.config/init-files/ssh-sn
 
 - `provision_init_files` reads the file from the clone's **`origin/main`** (`git show`), so a dirty or unmerged working tree never reaches `~/.ssh`; run `git fetch` in the clone to pick up a merged change. It installs the file as `~/.ssh/config.d/init-files-lan-hosts.conf` (mode 600).
 - The name sorts after `init-files-hosts.conf`, so when both define a host the overlay's block wins (ssh uses the first value it finds).
-- A snippet that uses `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `Match exec` or `Include` is refused with a warning, and an unreadable source or a bad path is a warning, not a failure.
-- Nothing is configured by default: with no source set, provision does nothing for this.
+- Only plain connection directives are accepted: `Host`, `HostName`, `User`, `Port`, `IdentityFile`, `IdentitiesOnly`, `PubkeyAcceptedAlgorithms`, `ServerAliveInterval` and `ServerAliveCountMax` (any letter case, with a space or `=`). A snippet with any other directive (`ProxyCommand`, `LocalCommand`, `Match`, `Include`, `PKCS11Provider`, `SecurityKeyProvider` and so on, since ssh can run code from many of them) is refused whole, with a warning that names the directive.
+- When no snippet is installed on a run (nothing configured, the source is refused, missing on `origin/main` or no longer a clone), a copy installed earlier is removed so stale host blocks do not stay active. Without `git` on the host the run says so and leaves an installed copy alone.
+- Nothing is configured by default: with no source set, provision installs nothing.
 
 ### What lives where
 
