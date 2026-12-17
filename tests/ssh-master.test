@@ -826,6 +826,15 @@ assert_contains 'without compopt a spaced name is escaped by the completer' "$fq
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/id o'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
 assert_eq 'without compopt a name inside a quote is left alone' "$fq_out" 'fc/id other|'
+# A leading ~/ stays a tilde (so the shell expands it) while the rest of the name is escaped. HOME must be in
+# the environment the shell starts with for compgen's tilde expansion to see it, so a child shell runs it.
+# shellcheck disable=SC2016  # the script handed to the child shell is literal
+fq_out="$(HOME="$work" init_files_dir="$root" "$BASH" -c "$(declare -f _init_files_ssh_master_complete)"'
+compopt() { return 1; }
+cd /; COMP_LINE="ssh_master -i ~/fc/id"; COMP_POINT=${#COMP_LINE}; COMPREPLY=()
+_init_files_ssh_master_complete; printf "%s|" "${COMPREPLY[@]}"')"
+# shellcheck disable=SC2088  # the literal ~/ is the expected text
+assert_eq 'without compopt a ~/ prefix is kept for the shell and the name escaped' "$fq_out" '~/fc/id\ other|~/fc/id\ key|'
 touch "${work}/fc/dq\$USER"
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/dq'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
@@ -898,6 +907,13 @@ if command -v python3 > /dev/null 2>&1; then
         if (( BASH_VERSINFO[0] >= 4 )) && [[ "$pty_bash" != /bin/bash ]]; then
             assert_eq "${pty_label}: a directory inside an open quote keeps its slash (and no space)" "$(pty_run 'ssh_master start -i keys/"id_d<TAB>')" 'ARGS:[start][-i][keys/id_dir/]'
             assert_eq "${pty_label}: the same directory unquoted" "$(pty_run 'ssh_master start -i keys/id_d<TAB>x')" 'ARGS:[start][-i][keys/id_dir/x]'
+        fi
+        tilde_out="$(pty_run 'ssh_master start -i ~/.ssh/keys/id_b<TAB>')"
+        assert_contains "${pty_label}: a ~/ path completes to the expanded existing key" "$tilde_out" '/.ssh/keys/id_beta]'
+        assert_not_contains "${pty_label}: and the tilde is not left literal" "$tilde_out" '[~'
+        if (( BASH_VERSINFO[0] >= 4 )) && [[ "$pty_bash" != /bin/bash ]]; then
+            tilde_out="$(pty_run 'ssh_master start -i ~/.ssh/keys/"id_d<TAB>')"
+            assert_contains "${pty_label}: a directory under ~/ inside an open quote keeps its slash" "$tilde_out" '/.ssh/keys/id_dir/]'
         fi
         assert_eq "${pty_label}: a \$ in a file name inside double quotes stays literal" "$(pty_run 'ssh_master start -i keys/"id$US<TAB>')" 'ARGS:[start][-i][keys/id$USER]'
         assert_eq "${pty_label}: a command substitution in a file name inside double quotes stays literal" "$(pty_run 'ssh_master start -i keys/"q$(<TAB>')" 'ARGS:[start][-i][keys/q$(echo hi)]'

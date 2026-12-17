@@ -11816,7 +11816,7 @@ function _init_files_ssh_master_complete()
                 # Only what readline replaces is returned (not the part before an opening quote or
                 # a break char). Without compopt (Bash 3.2) the filenames option is unavailable, so
                 # an unquoted name is escaped here.
-                local f nofn=0 fcand hasdir=0
+                local f nofn=0 fcand hasdir=0 real
                 compopt -o filenames 2>/dev/null || nofn=1
                 while IFS= read -r f; do
                     [[ -n "$f" ]] || continue
@@ -11824,7 +11824,9 @@ function _init_files_ssh_master_complete()
                     # Readline looks for a directory by the text it replaces, which a cut name no
                     # longer shows: the slash is added here and the space suppressed (needs compopt; a shell
                     # without it, Bash 3.2, treats a directory like a file).
-                    if (( nofn == 0 )) && [[ -d "$f" && -n "$keep" ]]; then fcand+="/"; hasdir=1; fi
+                    # A leading ~/ is not expanded by [[ -d ]]: resolve it for the test only.
+                    real="$f"; if [[ "$f" == \~/* ]]; then real="${HOME}/${f#\~/}"; fi
+                    if (( nofn == 0 )) && [[ -d "$real" && -n "$keep" ]]; then fcand+="/"; hasdir=1; fi
                     # The text goes back into the command line: escape it for the quote it is in.
                     case "$quote" in
                         '"')
@@ -11836,7 +11838,16 @@ function _init_files_ssh_master_complete()
                             # be made to, so such a name is not offered rather than offered wrong.
                             if (( nofn == 1 )) && [[ "$fcand" == *"'"* ]]; then continue; fi
                             ;;
-                        *) if (( nofn == 1 )); then printf -v fcand '%q' "$fcand"; fi ;;
+                        *)
+                            # %q would also quote a leading ~/ and stop the shell expanding it: keep it.
+                            if (( nofn == 1 )); then
+                                if [[ "$fcand" == \~/* ]]; then
+                                    printf -v fcand '%q' "${fcand#\~/}"; fcand='~'"/${fcand}"
+                                else
+                                    printf -v fcand '%q' "$fcand"
+                                fi
+                            fi
+                            ;;
                     esac
                     COMPREPLY+=("$fcand")
                 done < <(compgen -f -- "$cur")
