@@ -1011,7 +1011,10 @@ bp_with_browser_closed()
     # and a browser that is back means nothing is changed. (A start after this check is the one
     # case a tool cannot rule out; the lock only covers launches through browser_profile.)
     if ! bp_require_known_processes_soft; then
-        init_files_die "could not tell whether ${bp_app} is running again; ${bp_app} was closed by this run and not reopened, and nothing was changed"
+        if [[ "$was_running" -eq 1 ]]; then
+            init_files_die "could not tell whether ${bp_app} is running again; ${bp_app} was closed by this run and not reopened, and nothing was changed"
+        fi
+        init_files_die "could not tell whether ${bp_app} is running; this run closed nothing and changed nothing"
     fi
     if bp_running; then
         init_files_warn "${bp_app} was started again (outside browser_profile) before the change was made; nothing was changed"
@@ -1022,8 +1025,8 @@ bp_with_browser_closed()
     [[ "$op" -eq 0 ]] || rc=2
     # An undo that failed leaves the profile list inconsistent: the browser stays closed (reopening
     # it would let it rewrite that list), and the caller says how to recover.
-    if [[ "$op" -eq 7 ]]; then
-        return 7
+    if [[ "$op" -eq 7 || "$op" -eq 9 ]]; then
+        return "$op"
     fi
     if [[ "$was_running" -eq 1 ]]; then
         local reopened=0
@@ -1235,7 +1238,7 @@ bp_do_delete()
                 # The Trash entry exists: the data may have moved, so the note stays and the
                 # browser stays closed until the folder is back (the next run finishes it).
                 init_files_warn "the move of ${bp_root}/${dir} to the Trash is unclear: ${dest} exists"
-                return 7
+                return 9
             fi
             [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
             init_files_warn "could not move ${bp_root}/${dir} to the Trash; nothing was changed"
@@ -1304,6 +1307,7 @@ bp_cmd_delete()
     bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
     case "$rc" in
         0) ;;
+        9) init_files_die "${dir}: moving its folder to the Trash was cut short; ${bp_app} was left closed. Both '${bp_root}/${dir}' and its Trash copy may exist and neither is known to be complete: compare them (the Trash path is above), keep the full one in '${bp_root}/${dir}', remove the other, delete the note '${bp_pending}', then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
             bp_ok "${bp_app} ${dir} \"${name}\" deleted (its folder is in the Trash)"

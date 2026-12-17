@@ -78,7 +78,7 @@ if [[ -n "\$dir" && "\$url" == *ServiceLogin* && -e "${work}/simulate-signin-lat
     # The account is recorded one second AFTER the launch returns (a slow browser), by a detached job.
     touch "${work}/signin-late-started"
     email="\$(python3 -I -c 'import sys,urllib.parse as u; print(u.unquote(sys.argv[1].split("Email=")[1]))' "\$url")"
-    ( sleep 1; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
+    ( sleep 0.5; python3 -I - "${chrome_root}" "\$dir" "\$email" <<'PY2'
 import json, os, sys
 root, d, email = sys.argv[1:4]
 p = os.path.join(root, 'Local State')
@@ -656,6 +656,8 @@ rc=0
 out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unclear@corp.test --yes 2>&1 < /dev/null)" || rc=$?
 assert_exit_nonzero 'an unclear move to the Trash fails the delete' "$rc"
 assert_contains 'and says the move is unclear' "$out" 'is unclear'
+assert_contains 'and the final message names both copies, not a put-back' "$out" 'cut short'
+assert_not_contains 'and does not tell the operator to move the Trash copy over the folder' "$out" 'Move it back from the Trash'
 if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept (unclear move)'; else fail_case 'and the recovery note is kept (unclear move)'; fi
 if [[ -d "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder was not touched'; else fail_case 'and the original folder was not touched'; fi
 rm -f "$pend24" "${work}/pystub/python3"; rm -rf "${chrome_root}/Profile 25" "${home}/.Trash/Google Chrome Profile 25 "*
@@ -1263,8 +1265,48 @@ python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/dst"
 if [[ "$mv_rc" -ne 0 && ! -e "${work}/mv/dst/src" && -d "${work}/mv/src/inner" ]]; then pass_case 'movenew refuses an existing destination instead of nesting into it'; else fail_case "movenew refuses an existing destination instead of nesting into it (exit ${mv_rc})"; fi
 mv_rc=0
 python3 -I -c "$mv_src" movenew "$chrome_root" "${work}/mv/src" "${work}/mv/free" >/dev/null 2>&1 || mv_rc=$?
-if [[ -d "${work}/mv/free/inner" && ! -e "${work}/mv/src" ]]; then pass_case 'and moves to a free destination'; else fail_case "and moves to a free destination (exit ${mv_rc})"; fi
+# renamex_np exists on macOS only: elsewhere movenew says "not supported here" (3) and moves nothing,
+# which is the case bp_move_new answers with its mv -n fallback.
+if [[ "$mv_rc" -eq 3 && ! -e "${work}/mv/free" ]]; then
+    pass_case 'and off macOS says "not supported" (3) without moving, for the mv -n fallback'
+elif [[ "$mv_rc" -eq 0 && -d "${work}/mv/free/inner" && ! -e "${work}/mv/src" ]]; then
+    pass_case 'and moves to a free destination'
+else
+    fail_case "and moves to a free destination (exit ${mv_rc})"
+fi
 rm -rf "${work}/mv"
+
+# The fallback: where movenew is "not supported" (3) the move is a check plus mv -n, and it still
+# refuses an existing destination. Run through bp_move_new with a python that always answers 3.
+bpmv="$(awk '/^bp_move_new\(\)$/,/^}$/' "$tool")"
+mkdir -p "${work}/fb/src/inner" "${work}/fb/dst"
+fb_run() { # src dst -> exit status of bp_move_new with movenew unsupported
+    # shellcheck disable=SC2329  # bp_py is called by the evaluated bp_move_new
+    ( bp_py() { return 3; }; eval "$bpmv"; bp_move_new "$1" "$2" )
+}
+fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/dst" || fb_rc=$?
+if [[ "$fb_rc" -ne 0 && -d "${work}/fb/src/inner" && ! -e "${work}/fb/dst/src" ]]; then pass_case 'the fallback refuses an existing destination'; else fail_case "the fallback refuses an existing destination (exit ${fb_rc})"; fi
+fb_rc=0; fb_run "${work}/fb/src" "${work}/fb/free" || fb_rc=$?
+if [[ "$fb_rc" -eq 0 && -d "${work}/fb/free/inner" && ! -e "${work}/fb/src" ]]; then pass_case 'and moves to a free destination'; else fail_case "and moves to a free destination via mv -n (exit ${fb_rc})"; fi
+rm -rf "${work}/fb"
+
+# An unattributable process appearing between the two looks, when this run closed nothing, does not
+# claim the browser was closed by this run.
+touch "${work}/pgrep-flip"
+cp "${stubs}/pgrep" "${work}/pgrep.keep2"
+cat > "${stubs}/pgrep" <<STUB
+#!/usr/bin/env bash
+# First call: nothing runs. Later calls: discovery fails.
+n=\$(cat "${work}/pgrep-n" 2>/dev/null || echo 0); n=\$((n + 1)); echo "\$n" > "${work}/pgrep-n"
+if [[ "\$n" -le 1 ]]; then exit 1; fi
+exit 2
+STUB
+chmod +x "${stubs}/pgrep"
+rm -f "${work}/pgrep-n" "${work}/running"
+run rename o.connor@corp.test 'Flip' --yes
+assert_exit_nonzero 'discovery failing after a first clean look stops the change' "$rc"
+assert_not_contains 'and does not claim it closed the browser' "$out" 'was closed by this run'
+cp "${work}/pgrep.keep2" "${stubs}/pgrep"; chmod +x "${stubs}/pgrep"; rm -f "${work}/pgrep-n" "${work}/pgrep-flip"
 
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
