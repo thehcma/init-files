@@ -161,7 +161,8 @@ bp_select_browser()
             bp_app="Google Chrome"
             bp_root="${HOME}/Library/Application Support/Google/Chrome"
             bp_signin_url_prefix="https://accounts.google.com/ServiceLogin?Email="
-            bp_main_pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
+            # Absolute, or started from Contents/MacOS as ./Google\ Chrome or by its bare name.
+            bp_main_pattern='^((/.*/Google Chrome\.app/Contents/MacOS/)|(\./))?Google Chrome( |$)'
             bp_settings_url="chrome://settings/manageProfile"
             bp_settings_steps="In the Chrome tab that opened, click the name field under \"Customize your Chrome profile\", type the new name and press Enter."
             ;;
@@ -169,7 +170,7 @@ bp_select_browser()
             bp_app="Microsoft Edge"
             bp_root="${HOME}/Library/Application Support/Microsoft Edge"
             bp_signin_url_prefix="https://login.microsoftonline.com/?login_hint="
-            bp_main_pattern='^/.*/Microsoft Edge\.app/Contents/MacOS/Microsoft Edge( |$)'
+            bp_main_pattern='^((/.*/Microsoft Edge\.app/Contents/MacOS/)|(\./))?Microsoft Edge( |$)'
             bp_settings_url="edge://settings/profiles"
             bp_settings_steps="In the Edge tab that opened, find this profile's card, choose Edit, type the new name and Save."
             ;;
@@ -457,7 +458,8 @@ elif mode == 'delete':
 
 elif mode == 'owns':
     # Is process PID (argv[3]) the instance on this data directory? True argument boundaries come
-    # from the kernel (KERN_PROCARGS2), not from `ps` text. Exit 0: this instance; 1: another data
+    # from the kernel (KERN_PROCARGS2), not from `ps` text, unless BROWSER_PROFILE_ARGV_DIR is set:
+    # a TEST HOOK that reads argv-<pid> files from that directory instead. Exit 0: this instance; 1: another data
     # directory; 2: cannot tell (arguments unreadable, a relative value, a directory that exists but
     # cannot be compared). The caller stops on 2: guessing either way could edit under a running
     # browser or signal an unrelated one.
@@ -713,7 +715,9 @@ bp_quit_browser()
         osascript -e "with timeout of ${wait_s} seconds" -e "tell application \"${bp_app}\" to quit" -e "end timeout" >/dev/null 2>&1 || true
         bp_wait_gone "$wait_s" && return 0
     fi
-    # BROWSER_PROFILE_KILL: the program that sends the signal (tests point it at a stub).
+    # BROWSER_PROFILE_KILL: the program that sends the signal (tests point it at a stub). Like
+    # BROWSER_PROFILE_ARGV_DIR (argument vectors read from files, see the `owns` mode) it is a TEST
+    # HOOK: leave both unset outside the test suite.
     local pid
     for pid in $(bp_pids); do
         "${BROWSER_PROFILE_KILL:-kill}" -TERM "$pid" >/dev/null 2>&1 || true
@@ -1104,7 +1108,7 @@ bp_guide_rename()
     bp_note "${bp_settings_steps}"
     bp_field "name" "$name"
     bp_step "Or close ${bp_app} (Cmd-Q) and run"
-    bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+    bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
     exit 6
 }
 
@@ -1124,7 +1128,7 @@ bp_rename_or_guide()
     if [[ "$rc" -eq 5 ]]; then
         bp_fd=2
         bp_step "Close ${bp_app} (Cmd-Q) and run"
-        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         exit 6
     fi
     if [[ "$rc" -eq 8 ]]; then
@@ -1147,6 +1151,7 @@ bp_cmd_rename()
             --edge) bp_select_browser edge ;;
             --yes) bp_assume_yes=1 ;;
             -h | --help) bp_usage; exit 0 ;;
+            --) shift; args+=("$@"); break ;;
             -*) init_files_die "rename: unknown option: $1" ;;
             *) args+=("$1") ;;
         esac
@@ -1219,7 +1224,7 @@ bp_cmd_new()
         fi
         bp_ok "Opened in ${bp_app}, not signed in"
         bp_step "Next: sign in there, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         return 0
     fi
 
@@ -1241,7 +1246,7 @@ bp_cmd_new()
         bp_fd=2
         bp_warn "No account signed in on ${dir} after ${wait_s}s"
         bp_step "Finish the sign-in, then name the profile"
-        bp_cmd "browser_profile --${bp_browser} rename $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
+        bp_cmd "browser_profile --${bp_browser} rename -- $(bp_q "${bp_root}/${dir}") $(bp_q "$name")"
         exit 4
     fi
     if [[ "$(printf '%s' "$signed" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]')" ]]; then
@@ -1249,7 +1254,7 @@ bp_cmd_new()
         bp_fd=2
         bp_warn "${dir} is signed in as ${signed}, not ${account}; not naming it"
         bp_step "Sign it out and in as ${account} in the browser, or remove the profile"
-        bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
+        bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
         exit 5
     fi
     bp_ok "Signed in as ${signed}"
@@ -1290,10 +1295,12 @@ bp_do_delete()
             return 1
         fi
         if ! { mkdir -p "$trash" && bp_move_new "${bp_root}/${dir}" "$dest"; }; then
-            if [[ -e "$dest" ]]; then
-                # The Trash entry exists: the data may have moved, so the note stays and the
-                # browser stays closed until the folder is back (the next run finishes it).
-                init_files_warn "the move of ${bp_root}/${dir} to the Trash is unclear: ${dest} exists"
+            if [[ -e "$dest" && ! -e "${bp_root}/${dir}" ]]; then
+                # The Trash entry exists and the profile folder is gone: the data may have moved,
+                # so the note stays and the browser stays closed until it is back (the next run
+                # finishes it). (An atomic rename never leaves a half copy, so an entry that
+                # exists while the folder is still in place is somebody else's: nothing moved.)
+                init_files_warn "the move of ${bp_root}/${dir} to the Trash is unclear: ${dest} exists and the folder is gone"
                 return 9
             fi
             [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
@@ -1333,6 +1340,7 @@ bp_cmd_delete()
             --edge) bp_select_browser edge ;;
             --yes) bp_assume_yes=1 ;;
             -h | --help) bp_usage; exit 0 ;;
+            --) shift; args+=("$@"); break ;;
             -*) init_files_die "delete: unknown option: $1" ;;
             *) args+=("$1") ;;
         esac
@@ -1375,13 +1383,13 @@ bp_cmd_delete()
             bp_fd=2
             bp_warn "Could not delete ${dir}: ${bp_app} is still running"
             bp_step "Close it (Cmd-Q), then run"
-            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
+            bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
             exit 6
             ;;
         5)
             bp_fd=2
             bp_step "Close ${bp_app} (Cmd-Q) and run"
-            bp_cmd "browser_profile --${bp_browser} delete $(bp_q "${bp_root}/${dir}")"
+            bp_cmd "browser_profile --${bp_browser} delete -- $(bp_q "${bp_root}/${dir}")"
             exit 6
             ;;
         8) init_files_die "${dir} was not deleted (see above) and ${bp_app} could not be reopened: start it yourself" ;;

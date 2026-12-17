@@ -299,7 +299,7 @@ assert_eq 'new reads as steps, labelled fields and a copyable command' "$out" "$
     '    name      ui @ corp' \
     '✓ Opened in Google Chrome, not signed in' \
     '▸ Next: sign in there, then name the profile' \
-    "    \$ browser_profile --chrome rename '${chrome_root}/ui-check@corp.test' 'ui @ corp'")"
+    "    \$ browser_profile --chrome rename -- '${chrome_root}/ui-check@corp.test' 'ui @ corp'")"
 assert_not_contains 'no colour without a terminal' "$out" $'\033['
 colour_out="$(CLICOLOR_FORCE=1 OSTYPE=darwin25 HOME="$home" PATH="${stubs}:${PATH}" "$tool" new ui-colour@corp.test --no-signin 2>&1)"
 assert_contains 'CLICOLOR_FORCE=1 colours it' "$colour_out" $'\033['
@@ -432,7 +432,7 @@ assert_contains 'list completes --accounts' "$reply" '--accounts'
 touch "${work}/running"
 : > "${work}/pgrep.log"
 run rename admin@corp.test "pg-check" --yes
-assert_contains 'running is judged by the main process path, not by a bare name' "$(cat "${work}/pgrep.log")" 'Contents/MacOS/Google Chrome'
+assert_contains 'running is judged by the main process (the bundle path, or its relative form)' "$(cat "${work}/pgrep.log")" 'Contents/MacOS/)|(\./))?Google Chrome'
 assert_not_contains 'never by pgrep -x, which also matches the background helpers' "$(cat "${work}/pgrep.log")" '-x'
 rm -f "${work}/running"
 
@@ -448,7 +448,7 @@ assert_contains 'it opens the browser profile settings on that profile' "$(cat "
     'open|-na|Google Chrome|--args|--profile-directory=Profile 3|chrome://settings/manageProfile'
 assert_contains 'it says what to click' "$out" 'Customize your Chrome profile'
 assert_contains 'it says how to retry, quoted so it pastes and runs' "$out" \
-    "browser_profile --chrome rename '${chrome_root}/Profile 3' never-applied"
+    "browser_profile --chrome rename -- '${chrome_root}/Profile 3' never-applied"
 run list
 assert_not_contains 'nothing was changed' "$out" 'never-applied'
 rm -f "${work}/stubborn"
@@ -648,6 +648,7 @@ cat > "${work}/pystub/python3" <<STUB
 #!/usr/bin/env bash
 if [[ "\$4" == movenew ]]; then
     mkdir -p "\$7"
+    rm -rf "\$6"
     exit 1
 fi
 exec "${real_python}" "\$@"
@@ -661,7 +662,7 @@ assert_contains 'and says the move is unclear' "$out" 'is unclear'
 assert_contains 'and the final message names both copies, not a put-back' "$out" 'cut short'
 assert_not_contains 'and does not tell the operator to move the Trash copy over the folder' "$out" 'Move it back from the Trash'
 if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept (unclear move)'; else fail_case 'and the recovery note is kept (unclear move)'; fi
-if [[ -d "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder was not touched'; else fail_case 'and the original folder was not touched'; fi
+if [[ ! -e "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder is gone (so the Trash copy is the data)'; else fail_case 'and the original folder is gone (so the Trash copy is the data)'; fi
 rm -f "$pend24" "${work}/pystub/python3"; rm -rf "${chrome_root}/Profile 25" "${home}/.Trash/Google Chrome Profile 25 "*
 
 # An earlier test replaced the osascript stub with one that always fails; put the logging one back.
@@ -683,7 +684,7 @@ touch "${work}/running"
 : > "${work}/pgrep.log"
 run rename o.connor@corp.test 'Twin 4' --yes
 assert_contains 'pgrep is scoped to this user' "$(cat "${work}/pgrep.log")" "-u $(id -u)"
-assert_contains 'and to the exact Chrome bundle' "$(cat "${work}/pgrep.log")" 'Google Chrome\.app/Contents/MacOS/Google Chrome'
+assert_contains 'and to the exact Chrome bundle' "$(cat "${work}/pgrep.log")" 'Google Chrome\.app/Contents/MacOS/'
 rm -f "${work}/running"
 pattern='^/.*/Google Chrome\.app/Contents/MacOS/Google Chrome( |$)'
 assert_eq 'the main process matches' "$(printf '%s\n' '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=x' | grep -cE "$pattern")" 1
@@ -1375,6 +1376,65 @@ add_profile 'Profile 32' 'Free' 'free@corp.test'
 ed_rc=0
 python3 -I -c "$ed_src" rename "$chrome_root" 'Profile 32' 'Free 2' '' > /dev/null 2>&1 || ed_rc=$?
 assert_eq 'with no expected account the rename still works' "$ed_rc" 0
+
+# The Trash entry appears from elsewhere while the profile folder is still in place: nothing moved.
+add_profile 'Profile 33' 'Elsewhere' 'elsewhere@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == movenew ]]; then
+    mkdir -p "\$7"
+    exit 1
+fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rm -f "$pend24"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete elsewhere@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a Trash entry made by someone else fails the delete' "$rc"
+assert_not_contains 'and is not reported as a cut-short move' "$out" 'cut short'
+if [[ -d "${chrome_root}/Profile 33" && ! -f "$pend24" ]]; then pass_case 'and the folder stays with no recovery note'; else fail_case 'and the folder stays with no recovery note'; fi
+rm -f "${work}/pystub/python3" "$pend24"; rm -rf "${chrome_root}/Profile 33" "${home}/.Trash/Google Chrome Profile 33 "*
+
+# The printed commands name the profile after "--", so a name that starts with a dash works in them.
+add_profile 'Profile 34' 'Dashed' 'dashed@corp.test'
+run rename --yes -- 'dashed@corp.test' '-dash-name'
+assert_exit_0 'rename accepts a "--" and a name that starts with a dash' "$rc"
+assert_contains 'and the name is applied' "$(cat "${chrome_root}/Local State")" '"name":"-dash-name"'
+run delete --yes -- 'dashed@corp.test'
+assert_exit_0 'delete accepts a "--" too' "$rc"
+
+# The quit wait is checked as text like --wait: huge, zero-padded, and non-numeric values are all
+# safe (a huge one is capped; it must not wrap to 0 and skip waiting).
+touch "${work}/running" "${work}/stubborn"
+for qw in 18446744073709551616 0000000000000000000002 abc; do
+    : > "${work}/open.log"
+    rc=0
+    out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT="$qw" HOME="$home" PATH="${stubs}:${PATH}" timeout 20 "$tool" rename o.connor@corp.test "QW-${qw: -2}" --yes 2>&1 < /dev/null)" || rc=$?
+    [[ "$qw" == 18446744073709551616 ]] && continue
+    assert_contains "BROWSER_PROFILE_QUIT_WAIT=${qw} still quits the browser" "$(cat "${work}/open.log")" 'kill|-TERM'
+done
+rm -f "${work}/running" "${work}/stubborn"
+
+# The main-process pattern (what pgrep -f is given) covers a browser started from Contents/MacOS by
+# a relative name, and still excludes helpers, other builds and a lookalike path.
+for br in chrome edge; do
+    case "$br" in chrome) app='Google Chrome' ;; edge) app='Microsoft Edge' ;; esac
+    pat="$(awk -v b="$br" '$0 ~ "^        " b "\\)$" {f=1} f && /bp_main_pattern=/ {sub(/^[^=]*=./,""); sub(/.$/,""); print; exit}' "$tool")"
+    while IFS='|' read -r want argv0; do
+        argv0="${argv0//APP/$app}"
+        if printf '%s\n' "$argv0" | grep -Eq "$pat"; then got=match; else got=no; fi
+        assert_eq "${br}: ${want} (${argv0})" "$got" "$([[ "$want" == match* ]] && echo match || echo no)"
+    done <<LIST
+match absolute|/Applications/APP.app/Contents/MacOS/APP
+match relative|./APP
+match bare name|APP
+match with arguments|/Applications/APP.app/Contents/MacOS/APP --x
+no helper|/Applications/APP.app/Contents/Frameworks/APP Helper.app/Contents/MacOS/APP Helper
+no other build|/Applications/APP Canary.app/Contents/MacOS/APP Canary
+no lookalike path|/tmp/x/APP
+LIST
+done
 
 # --- review round 12 ----------------------------------------------------------------------
 # Which instance a process belongs to is decided by the data directory it NAMES, compared whole.
