@@ -416,6 +416,13 @@ assert_eq 'an unspaced ; ends the command too' "$(complete_for 'ls;' chrome 'ren
 assert_eq 'an unspaced && ends the command too' "$(complete_for 'true&&chrome' open 'me.w')" 'Me.Work@corp.test'
 assert_eq 'a subshell paren ends nothing before it' "$(complete_for '(chrome' open 'me.w')" 'Me.Work@corp.test'
 assert_eq 'an escaped ; argument is not a separator' "$(complete_for chrome rename '\;' 'ad')" 'admin@corp.test'
+# Edge and Chrome have different accounts, so keeping `edge` as the command is what these check.
+edge_plain="$(complete_for edge open '')"
+assert_eq 'the plain edge line offers Edge accounts (the reference)' "$([[ -n "$edge_plain" && "$edge_plain" != "$(complete_for chrome open '')" ]] && echo yes || echo no)" yes
+assert_eq 'a 2>&1 redirection is not a separator' "$(complete_for edge '2>&1' open '')" "$edge_plain"
+assert_eq 'a >| redirection is not a separator' "$(complete_for edge '>|x' open '')" "$edge_plain"
+assert_eq 'a &> redirection is not a separator' "$(complete_for edge '&>out' open '')" "$edge_plain"
+assert_eq 'a bare > takes its target word out of the arguments' "$(complete_for edge '>' out.log open '')" "$edge_plain"
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
 assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
@@ -634,6 +641,42 @@ assert_contains 'and says another run took it' "$out" 'took the'
 assert_eq 'the lock taken since is put back with its holder' "$([[ -f "${lockdir}/pid" ]] && echo yes || echo no)" yes
 rm -f "${stubs}/mv"; [[ -f "${work}/mv.keep" ]] && cp "${work}/mv.keep" "${stubs}/mv"
 rm -rf "$lockdir"
+# An abandoned lock without a pid, replaced by a lock whose owner has not written its pid yet:
+# both read as empty, so only the directory identity tells them apart. The replacement is put back.
+mkdir -p "$lockdir"
+python3 -c 'import os,sys,time; t=time.time()-60; os.utime(sys.argv[1], (t, t))' "$lockdir"
+cat > "${stubs}/mv" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == "${lockdir}" ]]; then
+    rm -rf "${lockdir}"; mkdir "${lockdir}"
+fi
+exec /bin/mv "\$@"
+STUB
+chmod +x "${stubs}/mv"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a no-pid lock replaced before the move is not deleted' "$rc"
+assert_eq 'and the replacement directory is back in place' "$([[ -d "$lockdir" ]] && echo yes || echo no)" yes
+rm -f "${stubs}/mv"; [[ -f "${work}/mv.keep" ]] && cp "${work}/mv.keep" "${stubs}/mv"
+rm -rf "$lockdir" "${lockdir}.reclaim"
+# When the exclusive put-back itself fails, the reclaim guard stays as a barrier.
+cat > "${stubs}/mv" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == "${lockdir}" ]]; then
+    rm -rf "${lockdir}"; mkdir "${lockdir}"; printf '%s %s\n' "$(host_key)" "\$\$" > "${lockdir}/pid"
+    /bin/mv "\$@"; rc=\$?
+    mkdir -p "${lockdir}"   # a newer run holds the path again, so the put-back cannot land
+    exit \$rc
+fi
+exec /bin/mv "\$@"
+STUB
+chmod +x "${stubs}/mv"
+mkdir -p "$lockdir"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a failed put-back stops the run' "$rc"
+assert_eq 'and leaves the reclaim guard as a barrier' "$([[ -d "${lockdir}.reclaim" ]] && echo yes || echo no)" yes
+rm -f "${stubs}/mv"; [[ -f "${work}/mv.keep" ]] && cp "${work}/mv.keep" "${stubs}/mv"
+rm -rf "$lockdir" "${lockdir}.reclaim" "${lockdir}".stale.*
 # A run that takes the lock and finishes leaves none behind (nothing here removes it by hand).
 run rename 'Twin 2' 'Twin 3' --yes
 assert_exit_0 'a run with no other holder succeeds' "$rc"

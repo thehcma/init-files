@@ -1930,7 +1930,8 @@ function _init_files_browser_profile_complete()
                 started=0
                 lastbreak=0
             fi
-        elif [[ -z "$q" && ( "$c" == ';' || "$c" == '&' || "$c" == '|' || "$c" == '(' || "$c" == ')' ) ]]; then
+        elif [[ -z "$q" && ( "$c" == ';' || "$c" == '&' || "$c" == '|' || "$c" == '(' || "$c" == ')' ) ]] \
+            && ! { [[ "$c" == '&' || "$c" == '|' ]] && [[ "${line:i-1:1}" == '>' || "${line:i-1:1}" == '<' || "${line:i+1:1}" == '>' ]] && ((i > 0)); }; then
             # An unquoted, unescaped control operator ends the simple command, whether or not blanks
             # surround it (`ls; chrome`, `(chrome`). It becomes a marker word no typed word can equal
             # (an escaped one never gets here: the backslash branch above takes it).
@@ -1967,6 +1968,11 @@ function _init_files_browser_profile_complete()
             --chrome) browser=chrome; other=edge ;;
             --edge) browser=edge; other=chrome ;;
             --name | --wait) i=$((i + 1)) ;;
+            # A redirection is not an argument: `2>&1`, `>file`; a bare operator (`>`, `2>>`) takes
+            # the next word as its target.
+            [0-9]*'>&'* | '>&'* | '>|'* | '&>'*) ;;
+            [0-9]*[\<\>] | [\<\>] | [0-9]*'>>' | '>>' | '<<' | [0-9]*'<<') i=$((i + 1)) ;;
+            [0-9]*[\<\>]* | [\<\>]*) ;;
             -*) ;;
             *) pos+=("$w") ;;
         esac

@@ -929,11 +929,14 @@ bp_lock()
         # a lock taken since), and this run gives up.
         local moved_host="" moved=""
         { read -r moved_host moved < "${stale}/pid"; } 2>/dev/null || true
-        if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" ) ]]; then
+        # The inode matters when the lock seen had no pid (both fields empty): a replacement lock
+        # whose owner has not written its pid yet reads the same.
+        if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" || "$(bp_inode "$stale")" != "$ino_before" ) ]]; then
             # An exclusive rename (never into a directory that exists again): a plain mv would nest
             # the lock inside a newer one. If it cannot be put back it is left where it is.
             if ! bp_move_new "$stale" "$dir"; then
-                rmdir "$guard" 2>/dev/null || true
+                # The guard stays: with it in place a normal acquisition waits instead of taking a
+                # new lock while the displaced owner may still be running.
                 init_files_die "another browser_profile took the ${bp_app} profile lock while it was being reclaimed; ${stale} holds that run's lock record, remove it once no run is active"
             fi
             rmdir "$guard" 2>/dev/null || true
