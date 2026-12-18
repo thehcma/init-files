@@ -1992,8 +1992,12 @@ function _init_files_browser_profile_complete()
         add-search)
             if [[ "$cur" == -* ]]; then
                 list='--all --opensearch --name --url --suggest-url --keyword --yes --chrome --edge'
-            elif [[ "$prev" != --* && ${#pos[@]} -eq 1 ]]; then
-                _init_files_browser_profile_reply "$script" "--$browser" list --complete
+            elif [[ ${#pos[@]} -eq 1 && " ${words[*]} " != *' --all '* ]]; then
+                # PROFILE, unless --all was given or the word before is an option that takes a value.
+                case "$prev" in
+                    --name | --url | --suggest-url | --keyword | --opensearch) ;;
+                    *) _init_files_browser_profile_reply "$script" "--$browser" list --complete ;;
+                esac
             fi
             ;;
         open)

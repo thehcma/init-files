@@ -1613,11 +1613,13 @@ for q in '"' "'" ''; do
     if [[ ! -e "${work}/PWNED" ]]; then pass_case "and nothing ran in the [${q}] context"; else fail_case "and nothing ran in the [${q}] context"; fi
 done
 
-assert_contains 'add-search completes its options' "$(complete_for edge add-search -- | tr '\n' ' ')" '--opensearch'
 # --- add-search: a keyword engine in every profile's Web Data ---------------------------------
 rm -f "${work}/running" "${work}/other-pid"
 # Earlier sections rename / delete Edge profiles: start from a known list again.
 write_state "$edge_root" 'Default|Edge Home|me.work@corp.test'
+assert_contains 'add-search completes its options' "$(complete_for edge add-search '--o' | tr '\n' ' ')" '--opensearch'
+assert_contains 'add-search still offers profiles after a flag without a value' "$(complete_for edge add-search --yes '' | tr '\n' ' ')" 'me.work@corp.test'
+assert_eq 'add-search offers no profile after --all' "$(complete_for edge add-search --all '')" ''
 wd="${edge_root}/Default/Web Data"
 rm -f "$wd" "${wd}.init-files.bak"
 python3 -I - "$wd" <<'PY'
@@ -1636,9 +1638,11 @@ assert_eq 'a backup of Web Data is kept' "$([[ -f "${wd}.init-files.bak" ]] && e
 run --edge add-search --all --name Bunnify --url 'http://127.0.0.1:8000/search/?q={searchTerms}' --suggest-url 'http://127.0.0.1:8000/s?q={searchTerms}' --keyword b --yes
 assert_exit_0 'a second run succeeds' "$rc"
 assert_contains 'and says it is up to date' "$out" 'already up to date'
+assert_eq 'a no-op run leaves the undo copy alone (it still lacks the row)' "$(sqlite3 "${wd}.init-files.bak" "select count(*) from keywords where keyword='b'")" '0'
 assert_eq 'and adds no second row' "$(kwq "select count(*) from keywords where keyword='b'")" '1'
 run --edge add-search Default --name Bunnify2 --url 'http://h/?q={searchTerms}' --keyword b --yes
 assert_exit_0 'a changed URL updates the row' "$rc"
+assert_eq 'the undo copy then holds the row as it was before the update' "$(sqlite3 "${wd}.init-files.bak" "select short_name from keywords where keyword='b'")" 'Bunnify'
 assert_eq 'the row now has the new name' "$(kwq "select short_name from keywords where keyword='b'")" 'Bunnify2'
 run --edge add-search Default --name Evil --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
 assert_exit_nonzero 'a built-in keyword is refused' "$rc"

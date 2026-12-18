@@ -479,16 +479,25 @@ elif mode == 'addsearch':
     if not os.path.isfile(wd):
         sys.exit(1)
     bak = wd + '.init-files.bak'
-    bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(wd), prefix='.bpbak.')
-    try:
+    def backup(con):
+        # Just before a real write, never on a no-op or refusal (a second run would otherwise replace the
+        # undo copy with the already-edited file). SQLite's backup API reads the committed state
+        # including a leftover -wal, which a plain copy of `Web Data` would miss. Private from the
+        # first byte, swapped in whole.
+        bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(wd), prefix='.bpbak.')
         os.fchmod(bfd, 0o600)
-        with os.fdopen(bfd, 'wb') as dst, open(wd, 'rb') as src:
-            dst.write(src.read())
-        os.replace(btmp, bak)
-    except BaseException:
-        if os.path.exists(btmp):
-            os.unlink(btmp)
-        raise
+        os.close(bfd)
+        try:
+            dst = sqlite3.connect(btmp)
+            try:
+                con.backup(dst)
+            finally:
+                dst.close()
+            os.replace(btmp, bak)
+        except BaseException:
+            if os.path.exists(btmp):
+                os.unlink(btmp)
+            raise
     con = sqlite3.connect(wd, timeout=5)
     try:
         cols = [r[1] for r in con.execute('PRAGMA table_info(keywords)')]
@@ -505,6 +514,7 @@ elif mode == 'addsearch':
                 sys.exit(11)
             if (rname, rurl, rsug) == (name, url, suggest):
                 sys.exit(10)
+            backup(con)
             con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=? WHERE id=?',
                         (name, url, suggest, now, rid))
         else:
@@ -515,6 +525,7 @@ elif mode == 'addsearch':
                     'prepopulate_id': 0, 'created_by_policy': 0, 'last_modified': now,
                     'sync_guid': str(uuid.uuid4()), 'alternate_urls': '[]'}
             use = [c for c in cols if c in vals]
+            backup(con)
             con.execute('INSERT INTO keywords (%s) VALUES (%s)' % (','.join(use), ','.join('?' * len(use))),
                         [vals[c] for c in use])
         con.commit()
