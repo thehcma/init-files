@@ -1045,6 +1045,7 @@ if command -v python3 > /dev/null 2>&1; then
     mkm gamma; killm "$sock_c"
     python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sock_c"
     rmstub="${work}/rmstub"; mkdir -p "$rmstub"
+    # shellcheck disable=SC2016  # the stub program is written out as is
     printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *.sock ]] && exit 1; done\nexec /bin/rm "$@"\n' > "${rmstub}/rm"; chmod +x "${rmstub}/rm"
     nr_out="$(env PATH="${rmstub}:${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 < /dev/null)" || true
     assert_not_contains 'an unlink failure is not reported as cleaned up' "$nr_out" 'cleaned up the leftover socket for gamma'
