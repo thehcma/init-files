@@ -834,8 +834,10 @@ fq_out="$(HOME="$work" init_files_dir="$root" "$BASH" -c "$(declare -f _init_fil
 compopt() { return 1; }
 cd /; COMP_LINE="ssh_master -i ~/fc/id"; COMP_POINT=${#COMP_LINE}; COMPREPLY=()
 _init_files_ssh_master_complete; printf "%s|" "${COMPREPLY[@]}"')"
+# compgen's order differs between systems: compare the sorted names.
+fq_out="$(printf '%s\n' "$fq_out" | tr '|' '\n' | sed '/^$/d' | LC_ALL=C sort | tr '\n' '|')"
 # shellcheck disable=SC2088  # the literal ~/ is the expected text
-assert_eq 'without compopt a ~/ prefix is kept for the shell and the name escaped' "$fq_out" '~/fc/id\ other|~/fc/id\ key|'
+assert_eq 'without compopt a ~/ prefix is kept for the shell and the name escaped' "$fq_out" '~/fc/id\ key|~/fc/id\ other|'
 touch "${work}/fc/dq\$USER"
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i "fc/dq'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
