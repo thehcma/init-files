@@ -63,10 +63,10 @@ chmod +x "${stubs}/gh" "${stubs}/git"
 
 run() # mode [VAR=value]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
 {
-    : > "$log"
+    : > "$log"; rm -rf "${tmpdir:?}/home"
     set +e
-    env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" ${2:+"$2"} \
-        bash -c 'eval "$(sed -n "/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch origin main' _ "${root}/bashrc" \
+    env HOME="${tmpdir}/home" PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" ${2:+"$2"} \
+        bash -c 'eval "$(sed -n "/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch origin main' _ "${root}/bashrc" \
         > "${tmpdir}/out" 2> "${tmpdir}/err"
     run_rc=$?
     set -e
@@ -79,7 +79,7 @@ assert_contains 'it was tried with the header first' "$(sed -n 1p "$log")" 'hdr=
 assert_contains 'and again without it' "$(sed -n 2p "$log")" 'hdr=no'
 assert_eq 'exactly two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
 assert_contains 'stdout of the working attempt is kept' "$(cat "${tmpdir}/out")" 'stub-out'
-assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token was rejected"
+assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token did not work"
 assert_contains 'and names the login command' "$(cat "${tmpdir}/err")" 'gh auth login'
 assert_not_contains 'the 401 of the first attempt is not shown' "$(cat "${tmpdir}/err")" 'error: 401'
 assert_not_contains 'the retry carries no Authorization header' "$(sed -n 2p "$log")" 'Authorization'
@@ -96,7 +96,7 @@ ttyfile="${tmpdir}/tty"
 : > "$ttyfile"
 run public INIT_FILES_TTY="$ttyfile"
 assert_contains 'with a terminal the warning is written there' "$(cat "$ttyfile")" 'gh auth login'
-assert_not_contains 'and not on stderr (callers discard it on success)' "$(cat "${tmpdir}/err")" "was rejected"
+assert_not_contains 'and not on stderr (callers discard it on success)' "$(cat "${tmpdir}/err")" "did not work"
 
 printf '\n=== a rejected token on a private remote ===\n'
 run private
@@ -104,7 +104,7 @@ assert_eq 'the command still fails' "$run_rc" 128
 assert_eq 'it was retried once' "$(wc -l < "$log" | tr -d ' ')" 2
 assert_contains 'the original (auth) failure is reported' "$(cat "${tmpdir}/err")" 'Authentication failed'
 assert_not_contains 'not the retry'"'"'s not-found' "$(cat "${tmpdir}/err")" 'not found'
-assert_not_contains 'and no "token rejected, public worked" warning' "$(cat "${tmpdir}/err")" "was rejected"
+assert_not_contains 'and no "token rejected, public worked" warning' "$(cat "${tmpdir}/err")" "did not work"
 
 printf '\n=== a good token, a network error, no token ===\n'
 run valid
@@ -120,10 +120,15 @@ assert_eq 'with no token there is a single plain attempt' "$(wc -l < "$log" | tr
 assert_contains 'and it carries no header' "$(sed -n 1p "$log")" 'hdr=no'
 assert_eq 'and succeeds on the public remote' "$run_rc" 0
 
-printf '\n=== the warning is printed once per shell ===\n'
-: > "$log"
+printf '\n=== the warning is limited, also through command substitution (how the callers run it) ===\n'
+rm -rf "${tmpdir:?}/home"; : > "$log"
 # shellcheck disable=SC2016  # expands in the child
-twice="$(env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c 'eval "$(sed -n "/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch a; _init_files_git_https git fetch b' _ "${root}/bashrc" 2>&1 >/dev/null)"
-assert_eq 'the second rejected call in one shell does not warn again' "$(printf '%s\n' "$twice" | grep -c "was rejected" || true)" 1
+child='eval "$(sed -n "/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")"; a="$(_init_files_git_https git fetch a 2>&1)"; b="$(_init_files_git_https git fetch b 2>&1)"; printf "%s\n--\n%s\n" "$a" "$b"'
+twice="$(env HOME="${tmpdir}/home" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
+assert_eq 'two rejected calls (each in a command substitution) warn once' "$(printf '%s\n' "$twice" | grep -c "did not work" || true)" 1
+assert_not_contains 'an unopenable terminal leaves no bash redirection error' "$twice" 'no-such-dir'
+assert_not_contains 'nor a "Device not configured" line' "$twice" 'not configured'
+twice="$(env HOME="${tmpdir}/home" INIT_FILES_TTY=/dev/null PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
+assert_eq 'a recent stamp keeps a later shell quiet as well' "$(printf '%s\n' "$twice" | grep -c "did not work" || true)" 0
 
 test_summary

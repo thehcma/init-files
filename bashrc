@@ -14312,6 +14312,26 @@ _init_files_is_github_https_host()
 }
 
 
+# One warning when gh's saved token failed a fetch that then worked without credentials. At most once every
+# six hours (a stamp file, because callers run this in command substitutions: a shell variable set there
+# never reaches the parent), on the terminal when there is one (callers discard stderr of a call that
+# succeeded), else on stderr. The token may be expired, revoked or not authorised for the org (SSO).
+_init_files_warn_gh_token_unusable()
+{
+    local state stamp msg tty_target="${INIT_FILES_TTY:-/dev/tty}"
+    state="${init_files_state_dir:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files}"
+    stamp="${state}/gh-token-unusable-warned"
+    if [[ -e "$stamp" && -z "$(find "$stamp" -mmin +360 2>/dev/null)" ]]; then
+        return 0
+    fi
+    mkdir -p "$state" 2>/dev/null && : > "$stamp" 2>/dev/null || true
+    msg="init-files: gh's saved token did not work for this fetch (rejected, expired, or not authorised for the org, e.g. SSO), but the public remote needed no credentials.
+  Private remotes (the config overlay) will still fail: check  gh auth status  and run  gh auth login  (or  gh auth refresh -h github.com)."
+    # The redirect error of an unopenable terminal is silenced by the outer group (bash reports it before an inner 2>/dev/null applies).
+    { printf '%s\n' "$msg" > "$tty_target"; } 2> /dev/null || printf '%s\n' "$msg" >&2
+    return 0
+}
+
 # HTTPS git via gh token header — never prompt for Username.
 # A rejected token (401/403: gh keeps printing a stored token after `gh auth status` marked it invalid) must
 # not block a public remote: the same command is retried once with no credentials. If that works the
@@ -14355,17 +14375,7 @@ _init_files_git_https()
                         # git's own output of the call that worked (From …, ref updates) is kept.
                         cat "$retry_file" >&2
                         rm -f "$retry_file" "$err_file"
-                        if [[ -z "${_init_files_gh_token_rejected_warned:-}" ]]; then
-                            _init_files_gh_token_rejected_warned=1
-                            # The terminal when there is one: callers often discard stderr of a call that succeeded.
-                            {
-                                echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials."
-                                echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)."
-                            } > "${INIT_FILES_TTY:-/dev/tty}" 2> /dev/null || {
-                                echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials." >&2
-                                echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)." >&2
-                            }
-                        fi
+                        _init_files_warn_gh_token_unusable
                         return 0
                     fi
                     rm -f "$retry_file"
