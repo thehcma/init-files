@@ -120,9 +120,9 @@ ssh_master_known_sockets()
 # a socket, and only in a directory that is yours alone). Not for a socket whose start is under way.
 ssh_master_forget_down() # sock
 {
-    rm -f "${1}.target"
-    # A socket that cannot be unlinked is reported, not hidden: its record is gone, so nothing else finds it.
+    # The socket first: its record is what finds it again, so a socket that cannot be unlinked keeps the record.
     if [[ -S "$1" && ! -L "$1" ]]; then rm -f "$1" || return 1; fi
+    rm -f "${1}.target"
     return 0
 }
 
@@ -131,9 +131,21 @@ ssh_master_forget_down() # sock
 # the master is down. 0 = down (nothing listening: the socket is gone or refuses), 1 = up, 2 = cannot tell.
 ssh_master_confirmed_down() # sock target
 {
-    local err
+    local errf pid wd rc=0 err
+    errf="$(mktemp "${TMPDIR:-/tmp}/ssh-master-probe.XXXXXX")" || return 2
+    # A socket whose master accepts the connection but never answers would block the check for good, and the
+    # cleanup runs before every host command: the check gets a deadline (SSH_MASTER_PROBE_TIMEOUT seconds).
     # shellcheck disable=SC2029  # -O check runs no remote command; $2 is only the destination
-    if err="$(ssh -F /dev/null -S "$1" -O check -- "${2:-master}" 2>&1 > /dev/null)"; then return 1; fi
+    ssh -F /dev/null -S "$1" -O check -- "${2:-master}" > /dev/null 2> "$errf" &
+    pid=$!
+    ( sleep "${SSH_MASTER_PROBE_TIMEOUT:-5}"; kill "$pid" ) > /dev/null 2>&1 &
+    wd=$!
+    wait "$pid" 2> /dev/null || rc=$?
+    kill "$wd" > /dev/null 2>&1 || true
+    wait "$wd" > /dev/null 2>&1 || true
+    err="$(cat "$errf" 2> /dev/null)"
+    rm -f "$errf"
+    if (( rc == 0 )); then return 1; fi
     case "$err" in
         *"Control socket connect"*"No such file or directory"* | *"Control socket connect"*"Connection refused"*) return 0 ;;
     esac
@@ -146,16 +158,27 @@ ssh_master_confirmed_down() # sock target
 # 3 = left in place (it could not be shown to be down, or the socket could not be removed).
 ssh_master_forget_if_down() # sock target port
 {
-    local sock="$1" rc=0
-    mkdir "${sock}.lock" 2> /dev/null || return 2
+    local sock="$1" rc=0 c=0
+    # Only a socket this machine named (cm-<scope key>@HOST): on a home shared over NFS a custom path may be
+    # the live socket of another machine, which looks dead from here and must not be removed.
+    [[ "${sock##*/}" == "cm-${ssh_master_host_key}@"* ]] || return 3
+    # Probe outside the lock: a healthy master (the usual case) never contends with a start.
+    ssh_master_confirmed_down "$sock" "$2" || c=$?
+    case "$c" in 1) return 1 ;; 0) ;; *) return 3 ;; esac
+    if ! mkdir "${sock}.lock" 2> /dev/null; then
+        # Held by a start (2), or the directory is read-only / full (cannot tell, 3).
+        if [[ -d "${sock}.lock" ]]; then return 2; fi
+        return 3
+    fi
     # Registered for the EXIT trap, so an interrupt during the probe does not leave a lock that would block
     # every later start on this socket.
     # shellcheck disable=SC2034  # read by ssh_master_cleanup (lib/ssh_master), the EXIT trap
     ssh_master_lock="${sock}.lock"
-    ssh_master_confirmed_down "$sock" "$2" || rc=$?
-    case "$rc" in
+    c=0
+    ssh_master_confirmed_down "$sock" "$2" || c=$?
+    case "$c" in
         0) ssh_master_forget_down "$sock" || rc=3 ;;
-        1) ;;
+        1) rc=1 ;;
         *) rc=3 ;;
     esac
     rmdir "${sock}.lock" 2> /dev/null || true
@@ -172,6 +195,8 @@ ssh_master_prune_down() # skip-socket
     local sock rec
     while IFS= read -r sock; do
         [[ -n "$sock" && "$sock" != "${1:-}" ]] || continue
+        # The same socket through a symlinked directory is still the host asked about.
+        if [[ -n "${1:-}" && "${sock##*/}" == "${1##*/}" && "${sock%/*}" -ef "${1%/*}" ]]; then continue; fi
         ssh_master_socket_trusted "$sock" || continue
         rec="$(ssh_master_target_get "$sock")"
         ssh_master_record_ok "$rec" || continue
@@ -194,7 +219,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local forget_rc=0 batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
+    local list_c=0 forget_rc=0 batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -294,8 +319,12 @@ ssh_master_main()
                     continue
                 fi
                 ssh_master_split_record "$rec"
-                if ssh_master_up "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
+                list_c=0
+                ssh_master_confirmed_down "$sock" "$ssh_master_rec_target" || list_c=$?
+                if (( list_c == 1 )); then
                     printf 'up    %s  %s\n' "$rec" "$sock"
+                elif (( list_c != 0 )); then
+                    printf 'down  %s  %s  (kept: not confirmed down)\n' "$rec" "$sock"
                 else
                     # Down: reported once, and the leftover is removed (under the start lock, after a
                     # second probe) so it is not listed again. A start under way, or a master that came
@@ -305,7 +334,7 @@ ssh_master_main()
                     case "$forget_rc" in
                         0) printf 'down  %s  %s  (leftover removed)\n' "$rec" "$sock" ;;
                         1) printf 'up    %s  %s\n' "$rec" "$sock" ;;
-                        3) printf 'down  %s  %s  (kept: not confirmed down, or not removable)\n' "$rec" "$sock" ;;
+                        3) printf 'down  %s  %s  (kept: not confirmed down, not removable, or not a socket of this machine)\n' "$rec" "$sock" ;;
                         *) printf 'start %s  %s\n' "$rec" "$sock" ;;
                     esac
                 fi
@@ -364,7 +393,11 @@ ssh_master_main()
 
     # Any command that names a host also clears away the masters found down (not for --print, which
     # changes nothing): the leftover sockets of a past session would otherwise pile up.
-    if (( print_only == 0 )); then ssh_master_prune_down "$socket"; fi
+    if (( print_only == 0 )); then
+        # A refused socket is refused before anything else is touched.
+        ssh_master_require_trusted_socket "$socket"
+        ssh_master_prune_down "$socket"
+    fi
 
     # A mux client ignores the destination it is given and rides whatever master owns the socket, so
     # the recorded destination is the only guard against acting on the wrong host. A socket that

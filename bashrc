@@ -11921,7 +11921,7 @@ function cssh_master()
         # finds exactly that key in the agent.
         if [[ -z "$key" && -n "$like" ]]; then
             # Nothing found: ssh_master refuses --like itself, so no passphrase is asked for a key it would not use.
-            key="$(init_files_ssh_key_for_host "$(command -v ssh 2> /dev/null)" "$like" 2> /dev/null || true)"
+            key="$(init_files_ssh_key_for_host "$(type -P ssh 2> /dev/null)" "$like" 2> /dev/null || true)"
         fi
         if [[ -n "$key" ]]; then
             # cache_ssh would quietly use another key when this one is missing: only a key it can use is cached.

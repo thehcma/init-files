@@ -59,6 +59,7 @@ fi
 if [[ "\$args" == *" -O check "* ]]; then
     if [[ -f "${work}/termprobe" && "\$sock" == *gamma* ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
     if [[ -f "${work}/badconfig" && "\$args" != *" -F /dev/null "* ]]; then echo "/x/config: line 1: Bad configuration option: badconfigoption" >&2; exit 255; fi
+    if [[ -f "${work}/hangprobe" && "\$sock" == *gamma* ]]; then exec sleep 30; fi
     if [[ -f "${work}/oddfail" && "\$sock" == *gamma* ]]; then echo "some other failure" >&2; exit 255; fi
     if [[ -f "\$m" ]]; then exit 0; fi
     echo "Control socket connect(\$sock): Connection refused" >&2; exit 255
@@ -1038,6 +1039,53 @@ assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.so
 run_tool list; out="$run_out"
 assert_contains 'list says it was kept' "$out" '(kept: not confirmed down'
 rm -f "${work}/oddfail"; killm "$sock_c"; run_tool stop gamma; run_tool stop delta
+# A master that accepts the connection but never answers must not block every other command: the probe has a deadline
+# and the record stays.
+mkm gamma; killm "$sock_c"
+: > "${work}/hangprobe"
+t0=$SECONDS
+hang_out="$(env SSH_MASTER_PROBE_TIMEOUT=1 PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 < /dev/null)" || true
+rm -f "${work}/hangprobe"
+if (( SECONDS - t0 < 20 )); then pass_case 'a hung probe is cut off by the deadline'; else fail_case 'a hung probe is cut off by the deadline'; fi
+assert_not_contains 'a hung master is not taken for a dead one' "$hang_out" 'cleaned up the leftover socket for gamma'
+assert_contains 'and its record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool stop gamma
+# A healthy master never takes the lock a start uses, so a start of it is not refused during another command's cleanup.
+mkm delta
+mkdir "${sock_d}.lock"
+run_tool list; out="$run_out"
+assert_contains 'a live master with its lock held is listed up (the probe is outside the lock)' "$out" 'up    delta:'
+rmdir "${sock_d}.lock"; run_tool stop delta
+# A read-only socket directory: the lock cannot be created, which is not "a start is running".
+mkm gamma; killm "$sock_c"
+chmod 500 "${home}/.ssh"
+run_tool list; out="$run_out"
+chmod 700 "${home}/.ssh"
+assert_not_contains 'an unwritable directory is not reported as a start under way' "$out" 'start gamma'
+assert_contains 'it says the leftover was kept' "$out" '(kept:'
+assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool stop gamma
+# A custom socket path may be the live socket of another machine on a shared home: only this machine's own names are removed.
+custom="${home}/.ssh/custom-gamma.sock"
+run_tool start --socket "$custom" gamma; killm "$custom"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a custom socket is not cleaned up' "$out" 'custom-gamma'
+assert_contains 'its record stays' "$(ls "${custom}.target" 2>&1)" 'custom-gamma.sock.target'
+rm -f "${custom}.target"; : > "${home}/.config/init-files/.keep" 2> /dev/null || true
+# The host asked about is still left alone when reached through a symlinked directory.
+mkm gamma; killm "$sock_c"
+ln -s "${home}/.ssh" "${home}/sshlink"
+run_tool status --socket "${home}/sshlink/cm-${hkey}@gamma.sock" gamma; out="$run_out"
+assert_not_contains 'the selected master is not cleaned up by its own command (symlinked directory)' "$out" 'cleaned up the leftover socket for gamma'
+rm -f "${home}/sshlink"; killm "$sock_c"; run_tool stop gamma
+# A refused --socket is refused before any other master is touched.
+mkm gamma; killm "$sock_c"
+badd="${work}/badperm"; mkdir -p "$badd"; chmod 777 "$badd"
+run_tool status --socket "${badd}/x.sock" alpha; out="$run_out"
+chmod 700 "$badd"
+assert_not_contains 'an untrusted --socket cleans nothing before it is refused' "$out" 'cleaned up'
+assert_contains 'and the record of the other master stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+killm "$sock_c"; run_tool stop gamma
 # --print changes nothing, so it cleans nothing; a start in progress (lock held) is skipped; the host asked about is
 # left to its own handling (a dead record there is reported, not silently dropped).
 mkm gamma; killm "$sock_c"
