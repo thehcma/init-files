@@ -1862,6 +1862,11 @@ function _init_files_browser_profile_reply()
     # Escaped one character at a time: pattern substitution treats quotes, backslashes and & in the
     # replacement differently across Bash 3.2, 4.x compat levels and 5.2+, so it is not used here.
     local sq="'" bs=$'\\' dq='"' dollar='$' bt='`' ch out i
+    # Completion runs the same script, so it gets the same verified recorded python3 as a command.
+    local py=""
+    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+        py="$init_tool_python3"
+    fi
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         line="${line:${#keep}}"
@@ -1890,7 +1895,7 @@ function _init_files_browser_profile_reply()
                 ;;
             *) COMPREPLY+=("$(printf '%q' "$line")") ;;
         esac
-    done < <("$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
+    done < <(BROWSER_PROFILE_PYTHON3="$py" "$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
 }
 
 # Completion for browser_profile / chrome / edge: the actions first, then (after open / rename /
@@ -1899,7 +1904,7 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}"
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}" sepmark=$'\001'
     local -a words=() pos=()
     local list=""
 
@@ -1925,6 +1930,15 @@ function _init_files_browser_profile_complete()
                 started=0
                 lastbreak=0
             fi
+        elif [[ -z "$q" && ( "$c" == ';' || "$c" == '&' || "$c" == '|' || "$c" == '(' || "$c" == ')' ) ]]; then
+            # An unquoted, unescaped control operator ends the simple command, whether or not blanks
+            # surround it (`ls; chrome`, `(chrome`). It becomes a marker word no typed word can equal
+            # (an escaped one never gets here: the backslash branch above takes it).
+            [[ "$started" -eq 1 ]] && words+=("$cur")
+            words+=("$sepmark")
+            cur=""
+            started=0
+            lastbreak=0
         else
             [[ "$c" == '"' || "$c" == "'" ]] && q="$c"
             cur+="$c"
@@ -1937,15 +1951,12 @@ function _init_files_browser_profile_complete()
         fi
     done
     # Only the current simple command matters: after `true && edge open me<TAB>` the command is
-    # `edge`, not COMP_WORDS[0]. Words are split on blanks, so a separator is a word of its own;
-    # an escaped or quoted one (Work\;Team, ';') keeps its escape or quote and never equals it.
+    # `edge`, not COMP_WORDS[0]. The words after the last control-operator marker are kept.
     for ((i = ${#words[@]} - 1; i >= 0; i--)); do
-        case "${words[i]}" in
-            '&&' | '||' | ';' | '|' | '&' | '|&' | ';;' | '(' | '{')
-                words=("${words[@]:i+1}")
-                break
-                ;;
-        esac
+        if [[ "${words[i]}" == "$sepmark" ]]; then
+            words=("${words[@]:i+1}")
+            break
+        fi
     done
     [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
     [[ ${#words[@]} -gt 0 ]] && cmd="${words[0]}"

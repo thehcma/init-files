@@ -367,9 +367,13 @@ chmod +x "${work}/recorded/python3"
 init_tool_python3="${work}/recorded/python3" browser_profile --chrome list > /dev/null 2>&1 || true
 assert_contains 'the recorded python3 is the interpreter the script runs' "$(cat "${work}/py.log")" 'recorded-python'
 : > "${work}/py.log"
-init_tool_python3="${work}/recorded/missing" browser_profile --chrome list > /dev/null 2>&1 || true
-assert_eq 'an unverifiable recorded python3 is not used' "$(cat "${work}/py.log")" ''
-
+# A file that exists but is not executable fails the shared verifier; if it were passed through
+# anyway the (logging) wrapper would be run, or the run would fail. `list` must still work (PATH python3).
+cp "${work}/recorded/python3" "${work}/recorded/notexec"; chmod -x "${work}/recorded/notexec"
+rc=0
+init_tool_python3="${work}/recorded/notexec" browser_profile --chrome list > "${work}/list.out" 2>&1 || rc=$?
+assert_eq 'an unverifiable recorded python3 is not used (the PATH one still works)' "$rc" 0
+assert_eq 'and its wrapper never ran' "$(cat "${work}/py.log")" ''
 # Runs the completer as if the line were the words given, the last being the one under the cursor.
 complete_for()
 {
@@ -395,6 +399,11 @@ complete_for()
     printf '%s\n' "${COMPREPLY[@]:-}"
 }
 
+# Completion goes through the same recorded interpreter.
+: > "${work}/py.log"
+init_tool_python3="${work}/recorded/python3" complete_for chrome open '' > /dev/null 2>&1 || true
+assert_contains 'completion runs the recorded python3 too' "$(cat "${work}/py.log")" 'recorded-python'
+
 assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
 # Only the current simple command counts: a separator starts a fresh command line.
 assert_eq 'after && the command is the one that follows' \
@@ -403,6 +412,10 @@ assert_eq 'after ; the first word completes the actions' \
     "$(complete_for ls ';' chrome 'ren')" 'rename'
 assert_eq 'a || pipeline stage does not inherit the earlier words' \
     "$(complete_for chrome delete admin@corp.test '||' chrome open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'an unspaced ; ends the command too' "$(complete_for 'ls;' chrome 'ren')" 'rename'
+assert_eq 'an unspaced && ends the command too' "$(complete_for 'true&&chrome' open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'a subshell paren ends nothing before it' "$(complete_for '(chrome' open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'an escaped ; argument is not a separator' "$(complete_for chrome rename '\;' 'ad')" 'admin@corp.test'
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
 assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
@@ -595,6 +608,13 @@ assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc
 assert_contains 'and says so' "$out" 'reclaiming'
 rmdir "${lockdir}.reclaim"
 rm -rf "$lockdir"
+# A reclaim under way owns the lock path: a run that finds no lock but a fresh guard waits, it does not take one.
+rm -rf "$lockdir"; mkdir -p "${lockdir}.reclaim"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a fresh reclaim guard holds back a normal acquisition' "$rc"
+assert_contains 'and says a reclaim is under way' "$out" 'reclaiming'
+assert_eq 'no lock was taken meanwhile' "$([[ -e "$lockdir" ]] && echo yes || echo no)" no
+rmdir "${lockdir}.reclaim"
 # The reclaimer's move can land on a lock that a third run took after the check: it is put back.
 cp "${stubs}/mv" "${work}/mv.keep" 2>/dev/null || true
 cat > "${stubs}/mv" <<STUB
@@ -1136,9 +1156,9 @@ assert_not_contains 'the browser was not reopened' "$(cat "${work}/open.log")" '
 rm -rf "${chrome_root}/Profile 18"
 rm -f "${work}/running"
 
-# Completion: an escaped break character stays inside the word; an unescaped one ends it.
+# Completion: an escaped break character stays inside the word; an unescaped ; ends the command.
 add_profile 'Profile 19' 'Work;Team' ''
-assert_eq 'an unescaped ; is a word break: only the tail is offered' "$(complete_for chrome open 'Work;T')" 'Team'
+assert_eq 'an unescaped ; starts a new command: no profile is offered for its first word' "$(complete_for chrome open 'Work;T')" ''
 assert_eq 'an escaped ; is part of the word: the whole name is offered, escaped' "$(complete_for chrome open 'Work\;T')" 'Work\;Team'
 assert_eq 'an email after the @ is offered without it (readline keeps the @)' "$(complete_for chrome open 'Me.Work@c')" 'corp.test'
 

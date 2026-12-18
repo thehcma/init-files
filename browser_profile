@@ -878,6 +878,10 @@ bp_lock()
     local state="${HOME}/.local/state/init-files" holder holder_host dir stale guard
     mkdir -p "$state"
     dir="${state}/browser-profile.${bp_browser}.lock"
+    # A reclaim in progress owns the lock path: a fresh lock taken now could be the one it moves.
+    if [[ -d "${dir}.reclaim" ]] && (($(date +%s) - $(bp_mtime "${dir}.reclaim") <= 30)); then
+        init_files_die "another browser_profile is reclaiming the ${bp_app} profile lock; try again"
+    fi
     if ! mkdir "$dir" 2>/dev/null; then
         holder_host="" holder=""
         { read -r holder_host holder < "${dir}/pid"; } 2>/dev/null || true
@@ -926,7 +930,12 @@ bp_lock()
         local moved_host="" moved=""
         { read -r moved_host moved < "${stale}/pid"; } 2>/dev/null || true
         if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" ) ]]; then
-            mv -n "$stale" "$dir" 2>/dev/null || true
+            # An exclusive rename (never into a directory that exists again): a plain mv would nest
+            # the lock inside a newer one. If it cannot be put back it is left where it is.
+            if ! bp_move_new "$stale" "$dir"; then
+                rmdir "$guard" 2>/dev/null || true
+                init_files_die "another browser_profile took the ${bp_app} profile lock while it was being reclaimed; ${stale} holds that run's lock record, remove it once no run is active"
+            fi
             rmdir "$guard" 2>/dev/null || true
             init_files_die "another browser_profile took the ${bp_app} profile lock just now; wait for it to finish"
         fi
