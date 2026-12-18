@@ -71,7 +71,7 @@ Tracked content is shared. Host-specific absolute tool paths are **generated on 
 | `tests/*.test` | Bash unit tests (repository-helpers layout). Run via `bash tests/<name>.test` or CI. |
 | `tests/lib/test-assert` | Shared `[PASS]`/`[FAIL]` helpers for tests. |
 | `.github/ci/list-shell-files` | All git-tracked files minus an exclusion list (docs/data/ssh/vim/python/…); shared by bash-n / shellcheck. |
-| `.github/ci/bash-n` / `.github/ci/shellcheck` | Local + CI entrypoints (`shellcheck -S info`); same file set. |
+| `.github/ci/bash-n` / `.github/ci/shellcheck` | Local + CI entrypoints (`shellcheck -S info`); same file set. `shellcheck` installs the pinned, checksum-verified binary via `.github/ci/ci-shellcheck` (verbatim copy of the repository-helpers canonical file; CI no longer uses the distro package), so CI, `scripts/check` and `pre-pr-checks` run one version. |
 | `scripts/check` | Local pre-PR runner: bash-n + shellcheck + `tests/*.test` (repository-helpers consumer pattern). |
 | `.github/workflows/ci.yml` | Guard + `.github/ci/bash-n` / `.github/ci/shellcheck` / `tests/*.test`. |
 | `.cursor/rules/no-sh-extension.mdc` | Always-on: no `.sh` suffix on tracked bash scripts. |

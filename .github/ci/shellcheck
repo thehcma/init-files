@@ -6,6 +6,14 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 
+# The pinned, checksum-verified shellcheck comes from ci-shellcheck (a verbatim copy of the
+# repository-helpers canonical file, sync via its scripts/github-repo-lint). Its own file set
+# is helpers' layout (scripts/, tests/), so only its installer is used; the inventory below is
+# this repo's. CI and pre-pr-checks both go through here, so they cannot diverge.
+# shellcheck disable=SC1091
+source "$root/.github/ci/ci-shellcheck"
+ci_shellcheck_ensure
+
 mapfile -t files < <(bash .github/ci/list-shell-files)
 if [[ ${#files[@]} -eq 0 ]]; then
   exit 0
