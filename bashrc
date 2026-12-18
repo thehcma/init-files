@@ -11916,6 +11916,14 @@ function cssh_master()
         esac
     done
     if [[ "$action" == start && $print_only -eq 0 ]]; then
+        # --like: the key ssh_master itself will pick for that host (the same lookup), so a --batch start
+        # finds exactly that key in the agent.
+        if [[ -z "$key" && -n "$like" ]]; then
+            key="$(init_files_ssh_key_for_host "$(command -v ssh 2> /dev/null)" "$like" 2> /dev/null || true)"
+            if [[ -z "$key" ]]; then
+                init_files_cache_ssh_for_host "$like" || return $?
+            fi
+        fi
         if [[ -n "$key" ]]; then
             # cache_ssh would quietly use another key when this one is missing: only a key it can use is cached.
             if ! init_files_ssh_key_usable "$key"; then
@@ -11923,9 +11931,7 @@ function cssh_master()
                 return 1
             fi
             cache_ssh -c "$key" 2> /dev/null || cache_ssh "$key" || return $?
-        elif [[ -n "$like" ]]; then
-            init_files_cache_ssh_for_host "$like" || return $?
-        elif [[ -n "$host" ]]; then
+        elif [[ -z "$like" && -n "$host" ]]; then
             init_files_cache_ssh_for_host "$host" || return $?
         fi
     fi

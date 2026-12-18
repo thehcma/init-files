@@ -132,12 +132,18 @@ ssh_master_forget_if_down() # sock target port
 {
     local sock="$1" rc=0
     mkdir "${sock}.lock" 2> /dev/null || return 2
+    # Registered for the EXIT trap, so an interrupt during the probe does not leave a lock that would block
+    # every later start on this socket.
+    # shellcheck disable=SC2034  # read by ssh_master_cleanup (lib/ssh_master), the EXIT trap
+    ssh_master_lock="${sock}.lock"
     if ssh_master_up "$sock" "$2" "$3"; then
         rc=1
     else
         ssh_master_forget_down "$sock"
     fi
     rmdir "${sock}.lock" 2> /dev/null || true
+    # shellcheck disable=SC2034  # see above
+    ssh_master_lock=""
     return "$rc"
 }
 
@@ -154,7 +160,8 @@ ssh_master_prune_down() # skip-socket
         ssh_master_record_ok "$rec" || continue
         ssh_master_split_record "$rec"
         if ssh_master_forget_if_down "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
-            init_files_log "cleaned up the leftover socket for ${rec} (${sock})"
+            # stderr: a command's own output (run, status) must stay clean.
+            printf 'ssh_master: cleaned up the leftover socket for %s (%s)\n' "$rec" "$sock" >&2
         fi
     done < <(ssh_master_known_sockets)
     return 0

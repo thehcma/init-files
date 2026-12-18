@@ -56,7 +56,10 @@ if [[ "\$args" == *" -G "* ]]; then
     printf 'port %s\\nidentityfile %s\\n' "\$(cat "${work}/cfgport" 2> /dev/null || echo 22)" "${key}"
     exit 0
 fi
-if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
+if [[ "\$args" == *" -O check "* ]]; then
+    if [[ -f "${work}/termprobe" && "\$sock" == *gamma* ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
+    [[ -f "\$m" ]]; exit
+fi
 if [[ "\$args" == *" -O exit "* ]]; then
     if [[ -f "${work}/exitfail" ]]; then exit 1; fi
     rm -f "\$m"
@@ -701,6 +704,7 @@ init_files_dir="$root"
 # Outside a completion compopt always fails; a stub that works stands in for it (the fallback for
 # a shell without compopt is tested separately below).
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 0; }
 export PATH="${stubs}:${PATH}"
 cfg_home="${home}"
@@ -860,6 +864,7 @@ fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_L
 assert_contains 'an unquoted file name is not cut' "$fq_out" 'fc/id key'
 # Without compopt (Bash 3.2) readline cannot be told to quote file names, so the completer does.
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 1; }
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
@@ -871,6 +876,7 @@ assert_eq 'without compopt a name inside a quote is left alone' "$fq_out" 'fc/id
 # the environment the shell starts with for compgen's tilde expansion to see it, so a child shell runs it.
 # shellcheck disable=SC2016  # the script handed to the child shell is literal
 fq_out="$(HOME="$work" init_files_dir="$root" "$BASH" -c "$(declare -f _init_files_ssh_master_complete)"'
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 1; }
 cd /; COMP_LINE="ssh_master -i ~/fc/id"; COMP_POINT=${#COMP_LINE}; COMPREPLY=()
 _init_files_ssh_master_complete; printf "%s|" "${COMPREPLY[@]}"')"
@@ -893,6 +899,7 @@ fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_L
 assert_eq 'without compopt an apostrophe name inside single quotes is not offered (never offered wrong)' "$fq_out" '|'
 rm -f "${work}/fc/dq\$USER" "${work}/fc/ap's"
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 0; }
 
 # Order: a recorded master comes before an alphabetically earlier config host.
@@ -989,6 +996,19 @@ if [[ -e "${sock_c}.target" || -e "${sock_d}.target" ]]; then fail_case 'the rec
 assert_not_contains 'they are no longer offered as recorded masters' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'gamma'
 assert_contains 'the live master is untouched' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'alpha'
 if [[ -e "${sock_c}.lock" || -e "${sock_d}.lock" ]]; then fail_case 'the cleanup releases the lock it took'; else pass_case 'the cleanup releases the lock it took'; fi
+# The cleanup note is on stderr, so a command's own output stays clean.
+mkm gamma; killm "$sock_c"
+cl_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2> /dev/null < /dev/null)" || true
+assert_not_contains 'the cleanup line is not on stdout' "$cl_out" 'cleaned up'
+cl_err="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 > /dev/null < /dev/null)" || true
+assert_eq 'and a second run has nothing left to clean' "$cl_err" ''
+# An interrupt during the probe does not leave the lock behind (it would block every later start).
+mkm gamma
+: > "${work}/termprobe"
+env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha > /dev/null 2>&1 < /dev/null || true
+rm -f "${work}/termprobe"
+if [[ -e "${sock_c}.lock" ]]; then fail_case 'an interrupt during the cleanup probe releases the lock'; rmdir "${sock_c}.lock"; else pass_case 'an interrupt during the cleanup probe releases the lock'; fi
+killm "$sock_c"; run_tool stop gamma
 # list: down ones are reported once (and removed), a second list does not show them.
 mkm gamma; killm "$sock_c"
 run_tool list; out="$run_out"
@@ -1033,13 +1053,18 @@ ssh_master() { printf 'ssh_master %s\n' "$*" >> "$wlog"; return 0; }
 wrap() { : > "$wlog"; cssh_master "$@" || true; tr '\n' ';' < "$wlog"; }
 assert_eq 'start caches the key for the host, then runs ssh_master' "$(wrap start alpha)" 'for_host alpha;ssh_master start alpha;'
 assert_eq 'options and their values are not taken for the host' "$(wrap -S /x/s.sock -p 22 start user@alpha --batch)" 'for_host user@alpha;ssh_master -S /x/s.sock -p 22 start user@alpha --batch;'
+# shellcheck disable=SC2317  # called by the evaluated cssh_master
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 init_files_ssh_key_usable() { [[ "$1" != /missing/* ]]; }
 assert_eq 'with -i the named key is cached (check first)' "$(wrap start alpha -i /k/id)" 'cache_ssh -c /k/id;ssh_master start alpha -i /k/id;'
 : > "$wlog"; rc=0; err="$(cssh_master start alpha -i /missing/key 2>&1)" || rc=$?
 assert_eq 'an unusable -i key stops the start' "$rc" '1'
 assert_contains 'and says which key' "$err" '/missing/key'
 assert_eq 'and nothing is cached or run' "$(tr '\n' ';' < "$wlog")" ''
-assert_eq 'with --like the other host decides' "$(wrap start alpha --like beta)" 'for_host beta;ssh_master start alpha --like beta;'
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+init_files_ssh_key_for_host() { if [[ "$2" == beta ]]; then printf '%s\n' /k/like_key; fi; }
+assert_eq 'with --like the key ssh_master will select for that host is cached' "$(wrap start alpha --like beta)" 'cache_ssh -c /k/like_key;ssh_master start alpha --like beta;'
+assert_eq 'and when no key is found for it the host helper decides' "$(wrap start alpha --like zeta)" 'for_host zeta;ssh_master start alpha --like zeta;'
 assert_eq 'stop does not cache anything' "$(wrap stop alpha)" 'ssh_master stop alpha;'
 assert_eq 'run does not cache anything' "$(wrap run alpha uname)" 'ssh_master run alpha uname;'
 assert_eq 'connect does not cache anything' "$(wrap connect alpha)" 'ssh_master connect alpha;'
@@ -1049,7 +1074,7 @@ assert_eq '--help does not cache anything' "$(wrap --help)" 'ssh_master --help;'
 : > "$wlog"; rc=0; CACHE_RC=1 cssh_master start alpha || rc=$?
 assert_eq 'a failed key cache stops the start' "$rc" '1'
 assert_not_contains 'and ssh_master is not run' "$(cat "$wlog")" 'ssh_master'
-unset -f init_files_cache_ssh_for_host cache_ssh ssh_master wrap init_files_ssh_key_usable
+unset -f init_files_cache_ssh_for_host cache_ssh ssh_master wrap init_files_ssh_key_usable init_files_ssh_key_for_host
 if grep -qE 'complete .*cssh_master' "${root}/bashrc"; then pass_case 'cssh_master has the ssh_master completion'; else fail_case 'cssh_master has the ssh_master completion'; fi
 
 # --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
