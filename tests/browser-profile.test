@@ -582,6 +582,25 @@ assert_exit_nonzero 'a reclaim already under way blocks a second reclaimer' "$rc
 assert_contains 'and says so' "$out" 'reclaiming'
 rmdir "${lockdir}.reclaim"
 rm -rf "$lockdir"
+# The reclaimer's move can land on a lock that a third run took after the check: it is put back.
+cp "${stubs}/mv" "${work}/mv.keep" 2>/dev/null || true
+cat > "${stubs}/mv" <<STUB
+#!/usr/bin/env bash
+# Before the reclaimer's move, a third run replaces the dead lock with a live one.
+if [[ "\$1" == "${lockdir}" ]]; then
+    rm -rf "${lockdir}"; mkdir "${lockdir}"; printf '%s %s\n' "$(host_key)" "\$\$" > "${lockdir}/pid"
+fi
+exec /bin/mv "\$@"
+STUB
+chmod +x "${stubs}/mv"
+mkdir -p "$lockdir"
+printf '%s %s\n' "$(host_key)" 999999 > "${lockdir}/pid"
+run rename 'Twin 2' 'Twin 3' --yes
+assert_exit_nonzero 'a reclaimer that moved a lock taken since stops' "$rc"
+assert_contains 'and says another run took it' "$out" 'took the'
+assert_eq 'the lock taken since is put back with its holder' "$([[ -f "${lockdir}/pid" ]] && echo yes || echo no)" yes
+rm -f "${stubs}/mv"; [[ -f "${work}/mv.keep" ]] && cp "${work}/mv.keep" "${stubs}/mv"
+rm -rf "$lockdir"
 # A run that takes the lock and finishes leaves none behind (nothing here removes it by hand).
 run rename 'Twin 2' 'Twin 3' --yes
 assert_exit_0 'a run with no other holder succeeds' "$rc"
