@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# _init_files_git_https: a rejected gh token (401/403) must not block a public remote. The command is
+# retried once with no credentials; if that works the command succeeds with one warning, and if not
+# the original failure is reported (so the reauth diagnosis still applies). Issue #33.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+stubs="${tmpdir}/stubs"
+mkdir -p "$stubs"
+log="${tmpdir}/git.log"
+
+# gh: prints a token (or nothing when GH_STUB_NO_TOKEN is set).
+cat > "${stubs}/gh" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == auth && "${2:-}" == token ]]; then
+    [[ -n "${GH_STUB_NO_TOKEN:-}" ]] || printf 'ghp_stubtoken\n'
+    exit 0
+fi
+exit 0
+EOF
+# git: logs whether the Authorization header was present. GIT_STUB_MODE picks the behaviour:
+#   public    - the remote is public: with a header GitHub answers 401 (the token is bad), without it works
+#   private   - the remote is private: 401 with the header, 404 without
+#   valid     - always works
+#   network   - fails with a non-auth error whatever the headers
+cat > "${stubs}/git" << 'EOF'
+#!/usr/bin/env bash
+hdr=no
+if [[ "${*}" == *"remote get-url"* ]]; then [[ -f "${GIT_STUB_LOG}.cred" ]] && echo "https://user:tok@github.com/x/y.git" || echo "https://github.com/x/y.git"; exit 0; fi
+for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
+reset=no; for a in "$@"; do [[ "$a" == http.extraHeader= ]] && reset=yes; done
+printf 'git hdr=%s reset=%s askpass=%s %s\n' "$hdr" "$reset" "${GIT_ASKPASS:-none}" "$*" >> "${GIT_STUB_LOG}"
+case "${GIT_STUB_MODE:-valid}" in
+    valid) echo "stub-out"; exit 0 ;;
+    public)
+        if [[ "$hdr" == yes ]]; then
+            # What git prints with the helper cleared and prompts off after a 401 (or the 401 itself).
+            if [[ -f "${GIT_STUB_LOG}.401" ]]; then echo "fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 401" >&2
+            elif [[ -f "${GIT_STUB_LOG}.pw" ]]; then echo "fatal: unable to get password from user" >&2
+            else echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2; fi
+            exit 128
+        fi
+        echo "From https://github.com/x/y" >&2; echo "stub-out"; exit 0 ;;
+    private)
+        if [[ "$hdr" == yes ]]; then echo "remote: Invalid username or password." >&2; echo "fatal: Authentication failed for 'https://github.com/x/y.git/'" >&2; exit 128; fi
+        echo "fatal: repository 'https://github.com/x/y.git/' not found" >&2; exit 128 ;;
+    network) echo "fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host: github.com" >&2; exit 128 ;;
+esac
+EOF
+chmod +x "${stubs}/gh" "${stubs}/git"
+
+# The functions are loaded from bashrc inside a fresh bash, so no warning flag or stamp carries over. The state
+# directory is set explicitly: an exported XDG_STATE_HOME or init_files_state_dir would take precedence over HOME.
+# shellcheck disable=SC2016  # the single-quoted program is meant to expand in the child
+loadfns='eval "$(sed -n "/^_init_files_git_url_has_credentials()\$/,/^}\$/p;/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
+statedir="${tmpdir}/state"
+marker="${statedir}/init-files/gh-anon-fallback.testhost"
+child_env() # extra VAR=value...; the common environment of every child
+{
+    env -u init_files_state_dir -u GH_TOKEN -u GITHUB_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS -u INIT_FILES_GIT_NO_ANON init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
+        PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" "$@"
+}
+
+run() # mode [VAR=value] [git args...]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
+{
+    local mode="$1" extra="${2:-}" gitargs="${3:-fetch origin main}"
+    : > "$log"; rm -rf "${tmpdir:?}/state"
+    set +e
+    child_env GIT_STUB_MODE="$mode" ${extra:+"$extra"} \
+        bash -c "${loadfns} _init_files_git_https git ${gitargs}" _ "${root}/bashrc" \
+        > "${tmpdir}/out" 2> "${tmpdir}/err"
+    run_rc=$?
+    set -e
+}
+
+printf '\n=== a rejected token on a public remote ===\n'
+run public
+assert_eq 'the command succeeds' "$run_rc" 0
+assert_contains 'it was tried with the header first' "$(sed -n 1p "$log")" 'hdr=yes'
+assert_contains 'and again without it' "$(sed -n 2p "$log")" 'hdr=no'
+assert_eq 'exactly two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
+assert_contains 'stdout of the working attempt is kept' "$(cat "${tmpdir}/out")" 'stub-out'
+assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token did not work"
+assert_contains 'and names the login command' "$(cat "${tmpdir}/err")" 'gh auth login'
+assert_not_contains 'the rejected first attempt'"'"'s own error is not shown' "$(cat "${tmpdir}/err")" 'could not read Username'
+assert_not_contains 'the retry carries no Authorization header' "$(sed -n 2p "$log")" 'Authorization'
+assert_contains 'and resets any header the clone config sets' "$(sed -n 2p "$log")" 'reset=yes'
+assert_contains 'git output of the retry that worked is kept' "$(cat "${tmpdir}/err")" 'From https://github.com/x/y'
+
+printf '\n=== the same, when git reports the 401 itself, and the warning goes to the terminal ===\n'
+: > "${log}.401"
+run public
+assert_eq 'a plain 401 message also triggers the retry' "$run_rc" 0
+assert_eq 'in two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
+rm -f "${log}.401"
+ttyfile="${tmpdir}/tty"
+: > "$ttyfile"
+run public INIT_FILES_TTY="$ttyfile"
+assert_contains 'with a terminal the warning is written there' "$(cat "$ttyfile")" 'gh auth login'
+assert_not_contains 'and not on stderr (callers discard it on success)' "$(cat "${tmpdir}/err")" "did not work"
+
+printf '\n=== a rejected token on a private remote ===\n'
+run private
+assert_eq 'the command still fails' "$run_rc" 128
+assert_eq 'it was retried once' "$(wc -l < "$log" | tr -d ' ')" 2
+assert_contains 'the original (auth) failure is reported' "$(cat "${tmpdir}/err")" 'Authentication failed'
+assert_not_contains 'not the retry'"'"'s not-found' "$(cat "${tmpdir}/err")" 'not found'
+assert_not_contains 'and no "token rejected, public worked" warning' "$(cat "${tmpdir}/err")" "did not work"
+
+printf '\n=== a good token, a network error, no token ===\n'
+run valid
+assert_eq 'a valid token works in one attempt' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and succeeds' "$run_rc" 0
+assert_eq 'with no warning' "$(cat "${tmpdir}/err")" ''
+run network
+assert_eq 'a network error is not retried without credentials' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and still fails' "$run_rc" 128
+assert_contains 'with its own message' "$(cat "${tmpdir}/err")" 'Could not resolve host'
+run public GH_STUB_NO_TOKEN=1
+assert_eq 'with no token there is a single plain attempt' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_contains 'and it carries no header' "$(sed -n 1p "$log")" 'hdr=no'
+assert_eq 'and succeeds on the public remote' "$run_rc" 0
+
+: > "${log}.pw"
+run public
+assert_eq 'git saying "unable to get password" also triggers the retry' "$(wc -l < "$log" | tr -d ' ')" 2
+rm -f "${log}.pw"
+
+printf '\n=== writes are never retried anonymously; a diagnostic probe sees the failure itself ===\n'
+run public "" 'push origin HEAD'
+assert_eq 'a push with a rejected token fails' "$run_rc" 128
+assert_eq 'and is attempted once only' "$(wc -l < "$log" | tr -d ' ')" 1
+run public "" '-C /x ls-remote origin'
+assert_eq 'a read with leading options is still retried (ls-remote)' "$(wc -l < "$log" | tr -d ' ')" 2
+run public INIT_FILES_GIT_NO_ANON=1 'ls-remote origin'
+assert_eq 'INIT_FILES_GIT_NO_ANON=1 turns the retry off (diagnostic probes)' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and the probe fails like the original' "$run_rc" 128
+
+printf '\n=== a URL with credentials in it is not anonymous ===\n'
+run public "" 'clone https://user:tok@github.com/x/y.git'
+assert_eq 'a clone URL with credentials is not retried anonymously' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and the original failure is returned' "$run_rc" 128
+: > "${log}.cred"
+run public "" '-C /x fetch origin'
+assert_eq 'nor is a clone whose origin URL carries credentials' "$(grep -c '^git hdr' "$log")" 1
+rm -f "${log}.cred"
+run public "" '-C /x fetch origin'
+assert_eq 'a plain origin URL is retried as before' "$(grep -c '^git hdr' "$log")" 2
+
+printf '\n=== the retry cannot be answered by an askpass program; the last success is marked anonymous ===\n'
+run public
+assert_contains 'the retry runs with GIT_ASKPASS=false' "$(sed -n 2p "$log")" 'askpass=false'
+assert_contains 'the first attempt is untouched' "$(sed -n 1p "$log")" 'askpass=none'
+if [[ -e "$marker" ]]; then pass_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; else fail_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; fi
+child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "$marker" ]]; then fail_case 'an authenticated success clears the marker'; else pass_case 'an authenticated success clears the marker'; fi
+# shellcheck disable=SC2016
+recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; _init_files_gh_active_account() { echo someone; }; _init_files_gh_account_stamp_path() { echo "$ACCT_FILE"; }; _init_files_record_gh_account lbl'
+: > "$marker" 2> /dev/null || { mkdir -p "${marker%/*}"; : > "$marker"; }
+child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'with the marker set the gh account is not recorded'; else pass_case 'with the marker set the gh account is not recorded'; fi
+rm -f "$marker"
+child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'without it the account is recorded as before' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
+
+printf '\n=== the warning: limited per host, counted only when it reached the terminal, wording for an exported token ===\n'
+rm -rf "${tmpdir:?}/state"; : > "$log"
+ttyfile="${tmpdir}/tty"; : > "$ttyfile"
+# shellcheck disable=SC2016  # expands in the child
+child="${loadfns} a=\"\$(_init_files_git_https git fetch a 2>&1)\"; b=\"\$(_init_files_git_https git fetch b 2>&1)\"; printf '%s\n--\n%s\n' \"\$a\" \"\$b\""
+child_env INIT_FILES_TTY="$ttyfile" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'two rejected calls (each in a command substitution) warn once on the terminal' "$(grep -c 'did not work' "$ttyfile" || true)" 1
+: > "$ttyfile"
+child_env INIT_FILES_TTY="$ttyfile" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'a later shell within the interval stays quiet' "$(grep -c 'did not work' "$ttyfile" || true)" 0
+rm -rf "${tmpdir:?}/state"
+twice="$(child_env GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
+assert_eq 'without a terminal the warning goes to stderr every time (nothing is stamped as delivered)' "$(printf '%s\n' "$twice" | grep -c 'did not work' || true)" 2
+assert_not_contains 'an unopenable terminal leaves no bash redirection error' "$twice" 'no-such-dir'
+assert_not_contains 'nor a "Device not configured" line' "$twice" 'not configured'
+rm -rf "${tmpdir:?}/state"; : > "$ttyfile"
+child_env INIT_FILES_TTY="$ttyfile" GH_TOKEN=ghp_override GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'with an exported GH_TOKEN the advice is to unset it' "$(cat "$ttyfile")" 'unset the exported GH_TOKEN'
+assert_not_contains 'and the token itself is never printed' "$(cat "$ttyfile")" 'ghp_override'
+
+test_summary
