@@ -11894,6 +11894,39 @@ function ssh_master()
     "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master" "$@"
 }
 
+# Like ssh_master, as cssh is like ssh: before a start it makes sure the key for the destination is in
+# ssh-agent (cache_ssh: prompts for the passphrase once, then the agent holds it), so the master opens
+# without asking again. Every other action, --print and --help go straight to ssh_master, and scripts
+# keep using ssh_master (which never prompts for a cached key).
+function cssh_master()
+{
+    local action="" host="" like="" key="" skip="" print_only=0 w
+    for w in "$@"; do
+        if [[ -n "$skip" ]]; then
+            case "$skip" in -i | --identity) key="$w" ;; --like) like="$w" ;; esac
+            skip=""
+            continue
+        fi
+        case "$w" in
+            -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip="$w" ;;
+            --print) print_only=1 ;;
+            -h | --help) print_only=1 ;;
+            -*) ;;
+            *) if [[ -z "$action" ]]; then action="$w"; elif [[ -z "$host" ]]; then host="$w"; fi ;;
+        esac
+    done
+    if [[ "$action" == start && $print_only -eq 0 ]]; then
+        if [[ -n "$key" ]]; then
+            cache_ssh -c "$key" 2> /dev/null || cache_ssh "$key" || return $?
+        elif [[ -n "$like" ]]; then
+            init_files_cache_ssh_for_host "$like" || return $?
+        elif [[ -n "$host" ]]; then
+            init_files_cache_ssh_for_host "$host" || return $?
+        fi
+    fi
+    ssh_master "$@"
+}
+
 # Completion for ssh_master: the actions first, then (after one that takes a HOST) the destinations,
 # those with a recorded master (not probed) first for stop / status / run / connect / socket, then
 # the ssh config and known_hosts names. Options after a dash. Bash 3.2-safe. The typed line is split
@@ -14796,8 +14829,8 @@ if [[ $- == *i* ]]; then
     fi
     # nosort keeps the masters-first order. Newer Bash has it (checked here on 5.3; the changelog
     # puts it at 4.4); Bash 3.2 rejects the option and gets the plain registration (sorted).
-    complete -o nosort -F _init_files_ssh_master_complete ssh_master 2>/dev/null ||
-        complete -F _init_files_ssh_master_complete ssh_master
+    complete -o nosort -F _init_files_ssh_master_complete ssh_master cssh_master 2>/dev/null ||
+        complete -F _init_files_ssh_master_complete ssh_master cssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi
