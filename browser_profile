@@ -479,25 +479,21 @@ elif mode == 'addsearch':
     if not os.path.isfile(wd):
         sys.exit(1)
     bak = wd + '.init-files.bak'
+    staged = []
     def backup(con):
-        # Just before a real write, never on a no-op or refusal (a second run would otherwise replace the
-        # undo copy with the already-edited file). SQLite's backup API reads the committed state
-        # including a leftover -wal, which a plain copy of `Web Data` would miss. Private from the
-        # first byte, swapped in whole.
+        # Snapshot just before a real write (never on a no-op or refusal), staged in a private temp
+        # file and only moved onto the undo copy once the edit has committed: a failed write leaves the
+        # previous undo copy alone. SQLite's backup API includes a leftover -wal, which a plain copy
+        # of `Web Data` would miss.
         bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(wd), prefix='.bpbak.')
+        staged.append(btmp)
         os.fchmod(bfd, 0o600)
         os.close(bfd)
+        dst = sqlite3.connect(btmp)
         try:
-            dst = sqlite3.connect(btmp)
-            try:
-                con.backup(dst)
-            finally:
-                dst.close()
-            os.replace(btmp, bak)
-        except BaseException:
-            if os.path.exists(btmp):
-                os.unlink(btmp)
-            raise
+            con.backup(dst)
+        finally:
+            dst.close()
     con = sqlite3.connect(wd, timeout=5)
     try:
         cols = [r[1] for r in con.execute('PRAGMA table_info(keywords)')]
@@ -507,19 +503,25 @@ elif mode == 'addsearch':
         now = int((time.time() + 11644473600) * 1000000)
         # keyword is not unique in the table: judge every row that carries it, so a custom row never
         # hides a built-in or policy one (that keyword is then left alone).
-        rows = con.execute(
-            'SELECT id, short_name, url, COALESCE(suggest_url, \'\'), prepopulate_id, created_by_policy '
-            'FROM keywords WHERE keyword = ?', (kw,)).fetchall()
+        # Built-in, policy-owned and starter-pack rows are never touched; a POST engine keeps its POST
+        # parameters unless they are cleared, so they are compared and cleared too.
+        guard = [c for c in ('prepopulate_id', 'created_by_policy', 'enforced_by_policy',
+                             'featured_by_policy', 'starter_pack_id') if c in cols]
+        post = [c for c in ('search_url_post_params', 'suggest_url_post_params') if c in cols]
+        sel = ['id', 'short_name', 'url', "COALESCE(suggest_url, '')"]
+        sel += ['COALESCE(%s, 0)' % c for c in guard] + ["COALESCE(%s, '')" % c for c in post]
+        rows = con.execute('SELECT %s FROM keywords WHERE keyword = ?' % ', '.join(sel), (kw,)).fetchall()
         if rows:
-            if any(r[4] or r[5] for r in rows):
+            if any(any(r[4:4 + len(guard)]) for r in rows):
                 sys.exit(11)
-            stale = [r[0] for r in rows if (r[1], r[2], r[3]) != (name, url, suggest)]
+            stale = [r[0] for r in rows
+                     if (r[1], r[2], r[3]) != (name, url, suggest) or any(r[4 + len(guard):])]
             if not stale:
                 sys.exit(10)
             backup(con)
             for rid in stale:
-                con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=? WHERE id=?',
-                            (name, url, suggest, now, rid))
+                con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=?%s WHERE id=?'
+                            % ''.join(', %s=\'\'' % c for c in post), (name, url, suggest, now, rid))
         else:
             nid = (con.execute('SELECT MAX(id) FROM keywords').fetchone()[0] or 0) + 1
             vals = {'id': nid, 'short_name': name, 'keyword': kw, 'favicon_url': '', 'url': url,
@@ -532,8 +534,14 @@ elif mode == 'addsearch':
             con.execute('INSERT INTO keywords (%s) VALUES (%s)' % (','.join(use), ','.join('?' * len(use))),
                         [vals[c] for c in use])
         con.commit()
+        if staged:
+            os.replace(staged[0], bak)
+            staged.clear()
     finally:
         con.close()
+        for t in staged:
+            if os.path.exists(t):
+                os.unlink(t)
 
 elif mode == 'opensearch':
     # Read an OpenSearch description (file argv[3]) and print NAME, SEARCH-URL, SUGGEST-URL, one per
@@ -1567,7 +1575,7 @@ bp_cmd_add_search()
     case "$rc" in
         0) ;;
         3) init_files_die "nothing changed: pass --yes to close ${bp_app} and edit its profiles" ;;
-        4) bp_warn "${bp_app} could not be reopened: start it yourself" ;;
+        4) bp_ok "${bp_add_changed} profile(s) changed"; init_files_die "but ${bp_app} could not be reopened: start it yourself" ;;
         *) init_files_die "add-search did not complete (code ${rc}; see above); ${bp_app} was reopened if it had been running" ;;
     esac
     bp_ok "done: ${bp_add_changed} profile(s) changed. Type \"${keyword} \" in the address bar; make it the default in the browser's search settings if you want"
