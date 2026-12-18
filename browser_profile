@@ -931,7 +931,10 @@ bp_lock()
         { read -r moved_host moved < "${stale}/pid"; } 2>/dev/null || true
         # The inode matters when the lock seen had no pid (both fields empty): a replacement lock
         # whose owner has not written its pid yet reads the same.
-        if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" || "$(bp_inode "$stale")" != "$ino_before" ) ]]; then
+        # An inode number can be handed out again at once by the next mkdir, so for a lock that had
+        # no pid the age counts too: one that has not sat for the abandonment threshold is a new lock.
+        if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" || "$(bp_inode "$stale")" != "$ino_before" \
+            || ( -z "$moved" && $(($(date +%s) - $(bp_mtime "$stale"))) -lt 10 ) ) ]]; then
             # An exclusive rename (never into a directory that exists again): a plain mv would nest
             # the lock inside a newer one. If it cannot be put back it is left where it is.
             if ! bp_move_new "$stale" "$dir"; then
