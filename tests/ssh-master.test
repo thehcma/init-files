@@ -1053,7 +1053,6 @@ ssh_master() { printf 'ssh_master %s\n' "$*" >> "$wlog"; return 0; }
 wrap() { : > "$wlog"; cssh_master "$@" || true; tr '\n' ';' < "$wlog"; }
 assert_eq 'start caches the key for the host, then runs ssh_master' "$(wrap start alpha)" 'for_host alpha;ssh_master start alpha;'
 assert_eq 'options and their values are not taken for the host' "$(wrap -S /x/s.sock -p 22 start user@alpha --batch)" 'for_host user@alpha;ssh_master -S /x/s.sock -p 22 start user@alpha --batch;'
-# shellcheck disable=SC2317  # called by the evaluated cssh_master
 # shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 init_files_ssh_key_usable() { [[ "$1" != /missing/* ]]; }
 assert_eq 'with -i the named key is cached (check first)' "$(wrap start alpha -i /k/id)" 'cache_ssh -c /k/id;ssh_master start alpha -i /k/id;'
@@ -1064,7 +1063,7 @@ assert_eq 'and nothing is cached or run' "$(tr '\n' ';' < "$wlog")" ''
 # shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 init_files_ssh_key_for_host() { if [[ "$2" == beta ]]; then printf '%s\n' /k/like_key; fi; }
 assert_eq 'with --like the key ssh_master will select for that host is cached' "$(wrap start alpha --like beta)" 'cache_ssh -c /k/like_key;ssh_master start alpha --like beta;'
-assert_eq 'and when no key is found for it the host helper decides' "$(wrap start alpha --like zeta)" 'for_host zeta;ssh_master start alpha --like zeta;'
+assert_eq 'and when no key is found for it nothing is cached (ssh_master refuses --like itself)' "$(wrap start alpha --like zeta)" 'ssh_master start alpha --like zeta;'
 assert_eq 'stop does not cache anything' "$(wrap stop alpha)" 'ssh_master stop alpha;'
 assert_eq 'run does not cache anything' "$(wrap run alpha uname)" 'ssh_master run alpha uname;'
 assert_eq 'connect does not cache anything' "$(wrap connect alpha)" 'ssh_master connect alpha;'

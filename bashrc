@@ -11919,10 +11919,8 @@ function cssh_master()
         # --like: the key ssh_master itself will pick for that host (the same lookup), so a --batch start
         # finds exactly that key in the agent.
         if [[ -z "$key" && -n "$like" ]]; then
+            # Nothing found: ssh_master refuses --like itself, so no passphrase is asked for a key it would not use.
             key="$(init_files_ssh_key_for_host "$(command -v ssh 2> /dev/null)" "$like" 2> /dev/null || true)"
-            if [[ -z "$key" ]]; then
-                init_files_cache_ssh_for_host "$like" || return $?
-            fi
         fi
         if [[ -n "$key" ]]; then
             # cache_ssh would quietly use another key when this one is missing: only a key it can use is cached.
