@@ -6948,7 +6948,11 @@ function init_files_doctor()
     if declare -F _init_files_gh_state_path > /dev/null 2>&1 \
         && declare -F _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host \
         && [[ -e "$(_init_files_gh_state_path gh-anon-fallback)" ]]; then
-        _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback (token rejected, expired or not authorised); private remotes will fail: gh auth status; gh auth login"
+        if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+            _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback; private remotes will fail: unset the exported GH_TOKEN / GITHUB_TOKEN (it overrides gh's saved login) or replace it"
+        else
+            _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback (token rejected, expired or not authorised); private remotes will fail: gh auth status; gh auth login"
+        fi
     fi
 
     # 5b) macOS Local Network grant (cesh / cmsh depend on it)
@@ -14444,6 +14448,24 @@ _init_files_git_url_has_credentials()
     return 1
 }
 
+# True when the git command line targets github.com (a URL argument, or the origin URL of a -C clone). Only such
+# calls say anything about gh's token, so only they touch the anonymous-fallback marker.
+_init_files_git_targets_github()
+{
+    local git_bin="$1" dir="" prev="" a url
+    shift
+    for a in "$@"; do
+        [[ "$prev" == -C ]] && dir="$a"
+        [[ "$a" =~ ^https?://([^/@]+@)?github\.com[/:] ]] && return 0
+        prev="$a"
+    done
+    if [[ -n "$dir" ]]; then
+        url="$("$git_bin" -C "$dir" remote get-url origin 2> /dev/null || true)"
+        [[ "$url" =~ ^https?://([^/@]+@)?github\.com[/:] ]] && return 0
+    fi
+    return 1
+}
+
 # One warning when gh's saved token failed a fetch that then worked without credentials. At most once every
 # six hours per host, counted from a stamp file written only when the warning reached the terminal (callers
 # run this in command substitutions and discard stderr of a call that succeeded, so stderr alone proves
@@ -14481,7 +14503,8 @@ _init_files_warn_gh_token_unusable()
 _init_files_git_https()
 {
     local git_bin="$1"
-    local token gh_bin basic err_file retry_file rc=0 retry_rc=0
+    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0
+    _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
@@ -14504,7 +14527,8 @@ _init_files_git_https()
                 "$@" 2>"$err_file" || rc=$?
             if ((rc == 0)); then
                 cat "$err_file" >&2
-                rm -f "$err_file" "$(_init_files_gh_state_path gh-anon-fallback)"
+                rm -f "$err_file"
+                if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)"; fi
                 _init_files_git_result auth
                 return 0
             fi
@@ -14525,8 +14549,10 @@ _init_files_git_https()
                         cat "$retry_file" >&2
                         rm -f "$retry_file" "$err_file"
                         # Marks the last success as anonymous: callers must not record gh's (unusable) active account for this remote.
-                        retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
-                        if mkdir -p "${retry_file%/*}" 2> /dev/null; then : > "$retry_file" 2> /dev/null || true; fi
+                        if [[ $gh_target -eq 1 ]]; then
+                            retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
+                            if mkdir -p "${retry_file%/*}" 2> /dev/null; then : > "$retry_file" 2> /dev/null || true; fi
+                        fi
                         _init_files_git_result anon
                         _init_files_warn_gh_token_unusable
                         return 0
@@ -14540,7 +14566,7 @@ _init_files_git_https()
         fi
     fi
     # No gh token: nothing about a rejected one is left to report.
-    rm -f "$(_init_files_gh_state_path gh-anon-fallback)" 2> /dev/null || true
+    if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)" 2> /dev/null || true; fi
     GIT_TERMINAL_PROMPT=0 "$git_bin" "$@"
     return $?
 }
