@@ -56,7 +56,14 @@ if [[ "\$args" == *" -G "* ]]; then
     printf 'port %s\\nidentityfile %s\\n' "\$(cat "${work}/cfgport" 2> /dev/null || echo 22)" "${key}"
     exit 0
 fi
-if [[ "\$args" == *" -O check "* ]]; then [[ -f "\$m" ]]; exit; fi
+if [[ "\$args" == *" -O check "* ]]; then
+    if [[ -f "${work}/termprobe" && "\$sock" == *gamma* && -d "\${sock}.lock" ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
+    if [[ -f "${work}/badconfig" && "\$args" != *" -F /dev/null "* ]]; then echo "/x/config: line 1: Bad configuration option: badconfigoption" >&2; exit 255; fi
+    if [[ -f "${work}/hangprobe" && "\$sock" == *gamma* ]]; then exec sleep 30; fi
+    if [[ -f "${work}/oddfail" && "\$sock" == *gamma* ]]; then echo "some other failure" >&2; exit 255; fi
+    if [[ -f "\$m" ]]; then exit 0; fi
+    echo "Control socket connect(\$sock): Connection refused" >&2; exit 255
+fi
 if [[ "\$args" == *" -O exit "* ]]; then
     if [[ -f "${work}/exitfail" ]]; then exit 1; fi
     rm -f "\$m"
@@ -701,6 +708,7 @@ init_files_dir="$root"
 # Outside a completion compopt always fails; a stub that works stands in for it (the fallback for
 # a shell without compopt is tested separately below).
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 0; }
 export PATH="${stubs}:${PATH}"
 cfg_home="${home}"
@@ -860,6 +868,7 @@ fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_L
 assert_contains 'an unquoted file name is not cut' "$fq_out" 'fc/id key'
 # Without compopt (Bash 3.2) readline cannot be told to quote file names, so the completer does.
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 1; }
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose; compopt is called by the completer
 fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_LINE='ssh_master -i fc/id'; COMP_POINT=${#COMP_LINE}; COMPREPLY=(); _init_files_ssh_master_complete; printf '%s|' "${COMPREPLY[@]}" ))"
@@ -871,6 +880,7 @@ assert_eq 'without compopt a name inside a quote is left alone' "$fq_out" 'fc/id
 # the environment the shell starts with for compgen's tilde expansion to see it, so a child shell runs it.
 # shellcheck disable=SC2016  # the script handed to the child shell is literal
 fq_out="$(HOME="$work" init_files_dir="$root" "$BASH" -c "$(declare -f _init_files_ssh_master_complete)"'
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 1; }
 cd /; COMP_LINE="ssh_master -i ~/fc/id"; COMP_POINT=${#COMP_LINE}; COMPREPLY=()
 _init_files_ssh_master_complete; printf "%s|" "${COMPREPLY[@]}"')"
@@ -893,6 +903,7 @@ fq_out="$(cd "$work" && ( export HOME="$cfg_home"; unset XDG_CONFIG_HOME; COMP_L
 assert_eq 'without compopt an apostrophe name inside single quotes is not offered (never offered wrong)' "$fq_out" '|'
 rm -f "${work}/fc/dq\$USER" "${work}/fc/ap's"
 # shellcheck disable=SC2329  # HOME is set in the subshell on purpose; compopt is called by the completer
+# shellcheck disable=SC2317  # called by the evaluated completer
 compopt() { return 0; }
 
 # Order: a recorded master comes before an alphabetically earlier config host.
@@ -969,6 +980,201 @@ if command -v python3 > /dev/null 2>&1; then
 else
     pass_case 'no python3: the real-readline checks are skipped'
 fi
+
+# --- leftover sockets found down are cleaned up -------------------------------------------------------
+# A master that died leaves its record (and maybe its socket file). Any command naming a host clears the
+# others away; list reports them once and removes them; --print, a live master and a start under way are
+# left alone.
+mkm() { run_tool start "$1"; assert_exit_0 "master $1 started for the cleanup tests" "$last_status"; }
+killm() { rm -f "${work}/m.$(printf '%s' "$1" | tr '/' '_')"; }
+sock_c="${home}/.ssh/cm-${hkey}@gamma.sock"; sock_d="${home}/.ssh/cm-${hkey}@delta.sock"
+run_tool stop alpha; run_tool stop beta
+mkm gamma; mkm delta; mkm alpha
+killm "$sock_c"; killm "$sock_d"
+assert_contains 'a down master still has its record before any command runs' "$(ls "${sock_c}.target" 2>&1)" "gamma.sock.target"
+run_tool status alpha; out="$run_out"
+assert_exit_0 'status of a live host still succeeds' "$last_status"
+assert_contains 'the command says it cleaned up the first leftover' "$out" "cleaned up the leftover socket for gamma"
+assert_contains 'and the second' "$out" "cleaned up the leftover socket for delta"
+if [[ -e "${sock_c}.target" || -e "${sock_d}.target" ]]; then fail_case 'the records of the down masters are removed'; else pass_case 'the records of the down masters are removed'; fi
+assert_not_contains 'they are no longer offered as recorded masters' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'gamma'
+assert_contains 'the live master is untouched' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'alpha'
+if [[ -e "${sock_c}.lock" || -e "${sock_d}.lock" ]]; then fail_case 'the cleanup releases the lock it took'; else pass_case 'the cleanup releases the lock it took'; fi
+# The cleanup note is on stderr, so a command's own output stays clean.
+mkm gamma; killm "$sock_c"
+cl_out="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2> /dev/null < /dev/null)" || true
+assert_not_contains 'the cleanup line is not on stdout' "$cl_out" 'cleaned up'
+cl_err="$(env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 > /dev/null < /dev/null)" || true
+assert_eq 'and a second run has nothing left to clean' "$cl_err" ''
+# An interrupt during the probe does not leave the lock behind (it would block every later start).
+mkm gamma
+: > "${work}/termprobe"
+env PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha > /dev/null 2>&1 < /dev/null || true
+rm -f "${work}/termprobe"
+if [[ -e "${sock_c}.lock" ]]; then fail_case 'an interrupt during the cleanup probe releases the lock'; rmdir "${sock_c}.lock"; else pass_case 'an interrupt during the cleanup probe releases the lock'; fi
+killm "$sock_c"; run_tool stop gamma
+# list: down ones are reported once (and removed), a second list does not show them.
+mkm gamma; killm "$sock_c"
+run_tool list; out="$run_out"
+assert_contains 'list reports the dead master as down' "$out" 'down  gamma:'
+assert_contains 'and says its leftover was removed' "$out" '(leftover removed)'
+run_tool list; out="$run_out"
+assert_not_contains 'a second list no longer shows it' "$out" 'gamma'
+assert_contains 'but still shows the live one' "$out" 'up    alpha:'
+# A config error makes `ssh -O check` fail before it reaches the socket: that is not proof the master is down,
+# so nothing is removed (the cleanup probe ignores the ssh configuration).
+mkm gamma; mkm delta; killm "$sock_c"
+: > "${work}/badconfig"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a config error does not clean up the master that is really down either way' "$out" 'cleaned up the leftover socket for delta'
+assert_contains 'the live master keeps its record through a config error' "$(ls "${sock_d}.target" 2>&1)" 'delta.sock.target'
+assert_contains 'the down one is still cleaned (the probe ignores the config)' "$out" 'cleaned up the leftover socket for gamma'
+rm -f "${work}/badconfig"
+# A failure that is not "nothing listening" cannot show the master is down: kept.
+mkm gamma
+: > "${work}/oddfail"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'an unrecognised probe failure is not taken for down' "$out" 'cleaned up the leftover socket for gamma'
+assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool list; out="$run_out"
+assert_contains 'list says it was kept' "$out" '(kept: not confirmed down'
+rm -f "${work}/oddfail"; killm "$sock_c"; run_tool stop gamma; run_tool stop delta
+# A real (closed) Unix socket left behind: the socket and the record both go. And when the socket cannot be unlinked the
+# record stays, so the next command finds it again.
+if command -v python3 > /dev/null 2>&1; then
+    mkm gamma; killm "$sock_c"
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sock_c"
+    rmstub="${work}/rmstub"; mkdir -p "$rmstub"
+    # shellcheck disable=SC2016  # the stub program is written out as is
+    printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *.sock ]] && exit 1; done\nexec /bin/rm "$@"\n' > "${rmstub}/rm"; chmod +x "${rmstub}/rm"
+    nr_out="$(env PATH="${rmstub}:${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 < /dev/null)" || true
+    assert_not_contains 'an unlink failure is not reported as cleaned up' "$nr_out" 'cleaned up the leftover socket for gamma'
+    assert_contains 'the socket is still there' "$([[ -S "$sock_c" ]] && echo yes || echo no)" 'yes'
+    assert_contains 'and so is its record' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+    run_tool status alpha; out="$run_out"
+    assert_contains 'with the unlink working again the dead socket is cleaned up' "$out" 'cleaned up the leftover socket for gamma'
+    assert_eq 'the socket file is gone' "$([[ -e "$sock_c" ]] && echo yes || echo no)" 'no'
+    if [[ -e "${sock_c}.target" ]]; then fail_case 'and so is the record'; else pass_case 'and so is the record'; fi
+fi
+# The probe timer does not outlive the command (its sleep would run the full timeout, once per command).
+mkm gamma; killm "$sock_c"
+env SSH_MASTER_PROBE_TIMEOUT=4242 PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha > /dev/null 2>&1 < /dev/null || true
+if pgrep -f 'sleep 4242' > /dev/null 2>&1; then fail_case 'no probe timer is left running'; pkill -f 'sleep 4242' || true; else pass_case 'no probe timer is left running'; fi
+run_tool stop gamma
+# A custom --socket named like a default (cm-<key>@x.sock) elsewhere is still not removed.
+cdir="${work}/customdir"; mkdir -p "$cdir"; chmod 700 "$cdir"
+csock="${cdir}/cm-${hkey}@gamma.sock"
+run_tool start --socket "$csock" gamma; killm "$csock"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a custom socket named like a default is not cleaned up' "$out" "cm-${hkey}@gamma.sock"
+rm -f "${csock}.target"
+# A master that accepts the connection but never answers must not block every other command: the probe has a deadline
+# and the record stays.
+mkm gamma; killm "$sock_c"
+: > "${work}/hangprobe"
+t0=$SECONDS
+hang_out="$(env SSH_MASTER_PROBE_TIMEOUT=1 PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 < /dev/null)" || true
+rm -f "${work}/hangprobe"
+if (( SECONDS - t0 < 20 )); then pass_case 'a hung probe is cut off by the deadline'; else fail_case 'a hung probe is cut off by the deadline'; fi
+assert_not_contains 'a hung master is not taken for a dead one' "$hang_out" 'cleaned up the leftover socket for gamma'
+assert_contains 'and its record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool stop gamma
+# A healthy master never takes the lock a start uses, so a start of it is not refused during another command's cleanup.
+mkm delta
+mkdir "${sock_d}.lock"
+run_tool list; out="$run_out"
+assert_contains 'a live master with its lock held is listed up (the probe is outside the lock)' "$out" 'up    delta:'
+rmdir "${sock_d}.lock"; run_tool stop delta
+# A read-only socket directory: the lock cannot be created, which is not "a start is running".
+mkm gamma; killm "$sock_c"
+chmod 500 "${home}/.ssh"
+run_tool list; out="$run_out"
+chmod 700 "${home}/.ssh"
+assert_not_contains 'an unwritable directory is not reported as a start under way' "$out" 'start gamma'
+assert_contains 'it says the leftover was kept' "$out" '(kept:'
+assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool stop gamma
+# A custom socket path may be the live socket of another machine on a shared home: only this machine's own names are removed.
+custom="${home}/.ssh/custom-gamma.sock"
+run_tool start --socket "$custom" gamma; killm "$custom"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a custom socket is not cleaned up' "$out" 'custom-gamma'
+assert_contains 'its record stays' "$(ls "${custom}.target" 2>&1)" 'custom-gamma.sock.target'
+rm -f "${custom}.target"; : > "${home}/.config/init-files/.keep" 2> /dev/null || true
+# The host asked about is still left alone when reached through a symlinked directory.
+mkm gamma; killm "$sock_c"
+ln -s "${home}/.ssh" "${home}/sshlink"
+run_tool status --socket "${home}/sshlink/cm-${hkey}@gamma.sock" gamma; out="$run_out"
+assert_not_contains 'the selected master is not cleaned up by its own command (symlinked directory)' "$out" 'cleaned up the leftover socket for gamma'
+rm -f "${home}/sshlink"; killm "$sock_c"; run_tool stop gamma
+# A refused --socket is refused before any other master is touched.
+mkm gamma; killm "$sock_c"
+badd="${work}/badperm"; mkdir -p "$badd"; chmod 777 "$badd"
+run_tool status --socket "${badd}/x.sock" alpha; out="$run_out"
+chmod 700 "$badd"
+assert_not_contains 'an untrusted --socket cleans nothing before it is refused' "$out" 'cleaned up'
+assert_contains 'and the record of the other master stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+killm "$sock_c"; run_tool stop gamma
+# --print changes nothing, so it cleans nothing; a start in progress (lock held) is skipped; the host asked about is
+# left to its own handling (a dead record there is reported, not silently dropped).
+mkm gamma; killm "$sock_c"
+run_tool start --print alpha; out="$run_out"
+assert_not_contains '--print does not clean up' "$out" 'cleaned up'
+assert_contains 'and the record is still there' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+mkdir "${sock_c}.lock"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a start under way (lock held) is not cleaned up' "$out" 'cleaned up'
+rmdir "${sock_c}.lock"
+run_tool status gamma; out="$run_out"
+assert_not_contains 'the host the command is about is not cleaned up behind its back' "$out" 'cleaned up the leftover socket for gamma'
+assert_contains 'it is reported down by the status itself' "$out" 'down'
+run_tool stop gamma; run_tool stop alpha; run_tool stop delta
+# list with a start under way (lock held) shows the master as starting and keeps its record.
+mkm gamma; killm "$sock_c"; mkdir "${sock_c}.lock"
+run_tool list; out="$run_out"
+assert_contains 'list shows a master whose start holds the lock as start, not down' "$out" 'start gamma:'
+assert_contains 'and keeps its record' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+rmdir "${sock_c}.lock"; run_tool stop gamma
+
+# --- cssh_master: the cache-aware wrapper (cssh : ssh as cssh_master : ssh_master) ------------------------
+# Before a start it loads the destination's key into ssh-agent; nothing else does. The helpers are stubs
+# that record what they were asked, and ssh_master itself is a recording stub too.
+eval "$(awk '/^function cssh_master\(\)/,/^}$/' "${root}/bashrc")"
+wlog="${work}/cssh_master.log"
+# shellcheck disable=SC2329,SC2317  # the stubs below are called by the evaluated cssh_master
+init_files_cache_ssh_for_host() { printf 'for_host %s\n' "$1" >> "$wlog"; return "${CACHE_RC:-0}"; }
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+cache_ssh() { printf 'cache_ssh %s\n' "$*" >> "$wlog"; return "${CACHE_SSH_RC:-0}"; }
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+ssh_master() { printf 'ssh_master %s\n' "$*" >> "$wlog"; return 0; }
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+wrap() { : > "$wlog"; cssh_master "$@" || true; tr '\n' ';' < "$wlog"; }
+assert_eq 'start caches the key for the host, then runs ssh_master' "$(wrap start alpha)" 'for_host alpha;ssh_master start alpha;'
+assert_eq 'options and their values are not taken for the host' "$(wrap -S /x/s.sock -p 22 start user@alpha --batch)" 'for_host user@alpha;ssh_master -S /x/s.sock -p 22 start user@alpha --batch;'
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+init_files_ssh_key_usable() { [[ "$1" != /missing/* ]]; }
+assert_eq 'with -i the named key is cached (check first)' "$(wrap start alpha -i /k/id)" 'cache_ssh -c /k/id;ssh_master start alpha -i /k/id;'
+: > "$wlog"; rc=0; err="$(cssh_master start alpha -i /missing/key 2>&1)" || rc=$?
+assert_eq 'an unusable -i key stops the start' "$rc" '1'
+assert_contains 'and says which key' "$err" '/missing/key'
+assert_eq 'and nothing is cached or run' "$(tr '\n' ';' < "$wlog")" ''
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
+init_files_ssh_key_for_host() { if [[ "$2" == beta ]]; then printf '%s\n' /k/like_key; fi; }
+assert_eq 'with --like the key ssh_master will select for that host is cached' "$(wrap start alpha --like beta)" 'cache_ssh -c /k/like_key;ssh_master start alpha --like beta;'
+assert_eq 'and when no key is found for it nothing is cached (ssh_master refuses --like itself)' "$(wrap start alpha --like zeta)" 'ssh_master start alpha --like zeta;'
+assert_eq 'a trailing -i with no value does not fall back to the host key cache' "$(wrap start alpha -i)" 'ssh_master start alpha -i;'
+assert_eq 'a trailing --like with no value does not either' "$(wrap start alpha --like)" 'ssh_master start alpha --like;'
+assert_eq 'stop does not cache anything' "$(wrap stop alpha)" 'ssh_master stop alpha;'
+assert_eq 'run does not cache anything' "$(wrap run alpha uname)" 'ssh_master run alpha uname;'
+assert_eq 'connect does not cache anything' "$(wrap connect alpha)" 'ssh_master connect alpha;'
+assert_eq '--print does not cache anything' "$(wrap start --print alpha)" 'ssh_master start --print alpha;'
+assert_eq '-n (the short print) does not cache anything either' "$(wrap start -n alpha)" 'ssh_master start -n alpha;'
+assert_eq '--help does not cache anything' "$(wrap --help)" 'ssh_master --help;'
+: > "$wlog"; rc=0; CACHE_RC=1 cssh_master start alpha || rc=$?
+assert_eq 'a failed key cache stops the start' "$rc" '1'
+assert_not_contains 'and ssh_master is not run' "$(cat "$wlog")" 'ssh_master'
+unset -f init_files_cache_ssh_for_host cache_ssh ssh_master wrap init_files_ssh_key_usable init_files_ssh_key_for_host
+if grep -qE 'complete .*cssh_master' "${root}/bashrc"; then pass_case 'cssh_master has the ssh_master completion'; else fail_case 'cssh_master has the ssh_master completion'; fi
 
 # --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
 for f in phone_tunnel ssh_phone_via_tunnel lib/phone_tunnel ssh_master; do
