@@ -198,6 +198,13 @@ bp_python=""
 bp_find_python()
 {
     [[ -n "$bp_python" ]] && return 0
+    # The launcher (bashrc) hands over the host's recorded python3 (init_tool_python3) it verified;
+    # it is checked again here with the shared verifier. Run directly, the PATH one is used.
+    if [[ -n "${BROWSER_PROFILE_PYTHON3:-}" ]] && . "${bp_script_dir}/lib/tool_path" 2>/dev/null \
+        && init_files_verify_tool_path "$BROWSER_PROFILE_PYTHON3"; then
+        bp_python="$BROWSER_PROFILE_PYTHON3"
+        return 0
+    fi
     bp_python="$(command -v python3 2>/dev/null || true)"
     [[ -n "$bp_python" ]] || init_files_die "python3 not found (needed to read the browser's profile list)"
 }
@@ -807,8 +814,12 @@ bp_move_new()
 # True when a main process of this bundle belongs to another data directory.
 bp_other_instance_running()
 {
-    local all mine
-    all="$(bp_main_pids | wc -l | tr -d ' ')"
+    local all mine out rc=0
+    # A pgrep that fails (exit 2+) is not "no other instance": the answer decides whether an
+    # app-wide AppleScript quit is safe, so an unknown owner counts as another instance.
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    ((rc > 1)) && return 0
+    all="$(printf '%s' "$out" | grep -c . || true)"
     mine="$(bp_pids | wc -l | tr -d ' ')"
     [[ "$all" -gt "$mine" ]]
 }
@@ -895,18 +906,24 @@ bp_quit_browser()
     bp_wait_gone "$wait_s"
 }
 
-# Percent-encodes the characters that can occur in an email.
+# Percent-encodes everything but the unreserved characters, one UTF-8 byte at a time: the
+# subshell's C locale makes ${s:i:1} and printf '%d' work on bytes, so a non-ASCII address is not
+# cut into characters and mangled.
 bp_urlencode()
 {
-    local s="$1" out="" c i
-    for ((i = 0; i < ${#s}; i++)); do
-        c="${s:i:1}"
-        case "$c" in
-            [A-Za-z0-9._~-]) out+="$c" ;;
-            *) out+="$(printf '%%%02X' "'$c")" ;;
-        esac
-    done
-    printf '%s' "$out"
+    (
+        LC_ALL=C
+        s="$1"
+        out=""
+        for ((i = 0; i < ${#s}; i++)); do
+            c="${s:i:1}"
+            case "$c" in
+                [A-Za-z0-9._~-]) out+="$c" ;;
+                *) out+="$(printf '%%%02X' "'$c")" ;;
+            esac
+        done
+        printf '%s' "$out"
+    )
 }
 
 # Resolves QUERY to one profile directory on stdout, or dies with what is ambiguous / missing.
@@ -992,6 +1009,10 @@ bp_lock()
     local state="${HOME}/.local/state/init-files" holder holder_host dir stale guard
     mkdir -p "$state"
     dir="${state}/browser-profile.${bp_browser}.lock"
+    # A reclaim in progress owns the lock path: a fresh lock taken now could be the one it moves.
+    if [[ -d "${dir}.reclaim" ]] && (($(date +%s) - $(bp_mtime "${dir}.reclaim") <= 30)); then
+        init_files_die "another browser_profile is reclaiming the ${bp_app} profile lock; try again"
+    fi
     if ! mkdir "$dir" 2>/dev/null; then
         holder_host="" holder=""
         { read -r holder_host holder < "${dir}/pid"; } 2>/dev/null || true
@@ -1033,6 +1054,28 @@ bp_lock()
         fi
         stale="${dir}.stale.$$"
         mv "$dir" "$stale" 2>/dev/null || true
+        # The inode check above and the move are two steps: the holder may have released and a third
+        # run taken a fresh lock in between, and then the directory moved is that run's live lock.
+        # What was moved is looked at again; one that is not the lock seen is put back (never over
+        # a lock taken since), and this run gives up.
+        local moved_host="" moved=""
+        { read -r moved_host moved < "${stale}/pid"; } 2>/dev/null || true
+        # The inode matters when the lock seen had no pid (both fields empty): a replacement lock
+        # whose owner has not written its pid yet reads the same.
+        # An inode number can be handed out again at once by the next mkdir, so for a lock that had
+        # no pid the age counts too: one that has not sat for the abandonment threshold is a new lock.
+        if [[ -d "$stale" && ( "$moved_host" != "$holder_host" || "$moved" != "$holder" || "$(bp_inode "$stale")" != "$ino_before" \
+            || ( -z "$moved" && $(($(date +%s) - $(bp_mtime "$stale"))) -lt 10 ) ) ]]; then
+            # An exclusive rename (never into a directory that exists again): a plain mv would nest
+            # the lock inside a newer one. If it cannot be put back it is left where it is.
+            if ! bp_move_new "$stale" "$dir"; then
+                # The guard stays: with it in place a normal acquisition waits instead of taking a
+                # new lock while the displaced owner may still be running.
+                init_files_die "another browser_profile took the ${bp_app} profile lock while it was being reclaimed; ${stale} holds that run's lock record, remove it once no run is active"
+            fi
+            rmdir "$guard" 2>/dev/null || true
+            init_files_die "another browser_profile took the ${bp_app} profile lock just now; wait for it to finish"
+        fi
         rm -f "${stale}/pid"
         rmdir "$stale" 2>/dev/null || true
         if ! mkdir "$dir" 2>/dev/null; then
