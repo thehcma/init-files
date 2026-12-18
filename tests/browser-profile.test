@@ -1662,6 +1662,32 @@ XML
 run --edge add-search Default --opensearch "file://${work}/os.xml" --yes
 assert_exit_0 '--opensearch reads name and URLs from the description' "$rc"
 assert_eq 'the keyword defaults to the lower-cased first word of the name' "$(kwq "select short_name||'|'||url||'|'||suggest_url from keywords where keyword='fromxml'")" 'Fromxml|http://h/search/?q={searchTerms}|http://h/sug/?q={searchTerms}'
+cat > "${work}/os-post.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Postonly</ShortName>
+  <Url type="text/html" method="POST" template="http://h/search/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-post.xml" --yes
+assert_exit_nonzero 'a POST-only description is rejected' "$rc"
+assert_eq 'and nothing is added for it' "$(kwq "select count(*) from keywords where keyword='postonly'")" '0'
+cat > "${work}/os-mixed.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Mixed</ShortName>
+  <Url type="text/html" method="post" template="http://h/post/?q={searchTerms}"/>
+  <Url type="text/html" template="http://h/get/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-mixed.xml" --yes
+assert_exit_0 'a POST entry before a GET one is skipped' "$rc"
+assert_eq 'and the GET endpoint is stored' "$(kwq "select url from keywords where keyword='mixed'")" 'http://h/get/?q={searchTerms}'
+# keyword is not unique: a custom row next to a built-in one must not be updated.
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
+run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
+assert_exit_nonzero 'a keyword shared with a built-in row is refused' "$rc"
+assert_eq 'and the custom duplicate is untouched' "$(kwq "select short_name from keywords where id=90")" 'Custom dup'
 touch "${work}/running"
 argv 4242 '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
 run --edge add-search Default --name Z --url 'http://h/?q={searchTerms}'

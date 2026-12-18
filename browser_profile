@@ -505,18 +505,21 @@ elif mode == 'addsearch':
             sys.exit(1)
         # Chromium time: microseconds since 1601-01-01.
         now = int((time.time() + 11644473600) * 1000000)
-        row = con.execute(
+        # keyword is not unique in the table: judge every row that carries it, so a custom row never
+        # hides a built-in or policy one (that keyword is then left alone).
+        rows = con.execute(
             'SELECT id, short_name, url, COALESCE(suggest_url, \'\'), prepopulate_id, created_by_policy '
-            'FROM keywords WHERE keyword = ?', (kw,)).fetchone()
-        if row:
-            rid, rname, rurl, rsug, rpre, rpol = row
-            if rpre or rpol:
+            'FROM keywords WHERE keyword = ?', (kw,)).fetchall()
+        if rows:
+            if any(r[4] or r[5] for r in rows):
                 sys.exit(11)
-            if (rname, rurl, rsug) == (name, url, suggest):
+            stale = [r[0] for r in rows if (r[1], r[2], r[3]) != (name, url, suggest)]
+            if not stale:
                 sys.exit(10)
             backup(con)
-            con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=? WHERE id=?',
-                        (name, url, suggest, now, rid))
+            for rid in stale:
+                con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=? WHERE id=?',
+                            (name, url, suggest, now, rid))
         else:
             nid = (con.execute('SELECT MAX(id) FROM keywords').fetchone()[0] or 0) + 1
             vals = {'id': nid, 'short_name': name, 'keyword': kw, 'favicon_url': '', 'url': url,
@@ -534,7 +537,7 @@ elif mode == 'addsearch':
 
 elif mode == 'opensearch':
     # Read an OpenSearch description (file argv[3]) and print NAME, SEARCH-URL, SUGGEST-URL, one per
-    # line, with {searchTerms} as the placeholder. Exit 1 when it holds no text/html search URL.
+    # line, with {searchTerms} as the placeholder. Exit 1 when it holds no text/html GET search URL.
     import xml.etree.ElementTree as ET
     try:
         tree = ET.parse(sys.argv[3]).getroot()
@@ -548,6 +551,10 @@ elif mode == 'opensearch':
             nm = (el.text or '').strip()
         elif local(el.tag) == 'Url':
             t, tpl = el.get('type', ''), el.get('template', '')
+            # Only GET entries: the database row has no POST parameters, so a POST entry would
+            # silently become a GET search that fails.
+            if el.get('method', 'get').lower() != 'get':
+                continue
             if t == 'text/html' and not su:
                 su = tpl
             elif t == 'application/x-suggestions+json' and not sg:
@@ -1520,7 +1527,7 @@ bp_cmd_add_search()
         [[ -z "$name$url$suggest" ]] || init_files_die "add-search: --opensearch replaces --name / --url / --suggest-url"
         command -v curl > /dev/null 2>&1 || init_files_die "add-search: curl not found (needed for --opensearch)"
         tmp="$(mktemp)"
-        if ! curl -fsS --max-time 10 -o "$tmp" "$osurl"; then
+        if ! curl -fsSL --max-redirs 5 --max-time 10 -o "$tmp" "$osurl"; then
             rm -f "$tmp"
             init_files_die "add-search: could not fetch ${osurl}"
         fi
