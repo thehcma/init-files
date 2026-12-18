@@ -9041,7 +9041,8 @@ _init_files_describe_remote_check_failure()
     if type _init_files_is_github_https_host > /dev/null 2>&1 \
         && _init_files_is_github_https_host; then
         is_https=1
-        if fetch_error="$(_init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
+        # No anonymous fallback in the probe: after a failed write (push) the authentication failure itself is what is diagnosed.
+        if fetch_error="$(INIT_FILES_GIT_NO_ANON=1 _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
             printf '  Cause: the remote is reachable now; retry the update check.\n' >&2
             return 0
         else
@@ -14239,6 +14240,8 @@ _init_files_record_gh_account()
     local label="${1:-}" path dir account
 
     [[ -n "$label" ]] || return 0
+    # The last HTTPS success was anonymous (gh's token was rejected): the active account did not reach this remote.
+    [[ ! -e "$(_init_files_gh_state_path gh-anon-fallback)" ]] || return 0
     account="$(_init_files_gh_active_account 2>/dev/null || true)"
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
@@ -14312,23 +14315,58 @@ _init_files_is_github_https_host()
 }
 
 
+# Per-host state file NAME.<host key> under the init-files state dir (an NFS-shared home must not let one
+# host's state stand for another's; the key is the same one _init_files_gh_account_stamp_path uses).
+_init_files_gh_state_path()
+{
+    local state host
+    state="${init_files_state_dir:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files}"
+    host="${init_files_host:-$(_init_files_sanitize_host "$(_init_files_raw_host_label)" 2>/dev/null || hostname -s 2>/dev/null || echo host)}"
+    printf '%s/%s.%s' "$state" "${1:?}" "$host"
+}
+
+# The git subcommand of an argument list (skipping -C DIR, -c KEY=VAL and other leading options).
+_init_files_git_subcommand()
+{
+    while (($# > 0)); do
+        case "$1" in
+            -C | -c) shift 2 || return 1 ;;
+            -*) shift ;;
+            *)
+                printf '%s\n' "$1"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 # One warning when gh's saved token failed a fetch that then worked without credentials. At most once every
-# six hours (a stamp file, because callers run this in command substitutions: a shell variable set there
-# never reaches the parent), on the terminal when there is one (callers discard stderr of a call that
-# succeeded), else on stderr. The token may be expired, revoked or not authorised for the org (SSO).
+# six hours per host, counted from a stamp file written only when the warning reached the terminal (callers
+# run this in command substitutions and discard stderr of a call that succeeded, so stderr alone proves
+# nothing and a shell variable never reaches the parent). No terminal: stderr, and no stamp, so the next
+# interactive run still says it. The token may be expired, revoked or not authorised for the org (SSO), or
+# an exported GH_TOKEN / GITHUB_TOKEN that `gh auth login` does not replace.
 _init_files_warn_gh_token_unusable()
 {
-    local state stamp msg tty_target="${INIT_FILES_TTY:-/dev/tty}"
-    state="${init_files_state_dir:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files}"
-    stamp="${state}/gh-token-unusable-warned"
+    local stamp msg fix tty_target="${INIT_FILES_TTY:-/dev/tty}"
+    stamp="$(_init_files_gh_state_path gh-token-unusable-warned)"
     if [[ -e "$stamp" && -z "$(find "$stamp" -mmin +360 2>/dev/null)" ]]; then
         return 0
     fi
-    mkdir -p "$state" 2>/dev/null && : > "$stamp" 2>/dev/null || true
+    if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+        fix="unset the exported GH_TOKEN / GITHUB_TOKEN (it overrides gh's saved login) or replace it"
+    else
+        fix="check  gh auth status  and run  gh auth login  (or  gh auth refresh -h github.com)"
+    fi
     msg="init-files: gh's saved token did not work for this fetch (rejected, expired, or not authorised for the org, e.g. SSO), but the public remote needed no credentials.
-  Private remotes (the config overlay) will still fail: check  gh auth status  and run  gh auth login  (or  gh auth refresh -h github.com)."
+  Private remotes (the config overlay) will still fail: ${fix}."
     # The redirect error of an unopenable terminal is silenced by the outer group (bash reports it before an inner 2>/dev/null applies).
-    { printf '%s\n' "$msg" > "$tty_target"; } 2> /dev/null || printf '%s\n' "$msg" >&2
+    if { printf '%s\n' "$msg" > "$tty_target"; } 2> /dev/null; then
+        mkdir -p "${stamp%/*}" 2> /dev/null && : > "$stamp" 2> /dev/null || true
+    else
+        printf '%s\n' "$msg" >&2
+    fi
     return 0
 }
 
@@ -14363,18 +14401,27 @@ _init_files_git_https()
                 "$@" 2>"$err_file" || rc=$?
             if ((rc == 0)); then
                 cat "$err_file" >&2
-                rm -f "$err_file"
+                rm -f "$err_file" "$(_init_files_gh_state_path gh-anon-fallback)"
                 return 0
             fi
-            if grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied|could not read Username|terminal prompts disabled' "$err_file"; then
+            # Reads only: a push or any write must not be retried anonymously, and a diagnostic probe
+            # (INIT_FILES_GIT_NO_ANON=1) must see the authentication failure itself.
+            if [[ -z "${INIT_FILES_GIT_NO_ANON:-}" ]] \
+                && case "$(_init_files_git_subcommand "$@")" in fetch | ls-remote | clone | pull) true ;; *) false ;; esac \
+                && grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied|could not read (Username|Password)|unable to get password|terminal prompts disabled' "$err_file"; then
                 retry_file="$(mktemp 2>/dev/null || true)"
                 if [[ -n "$retry_file" ]]; then
-                    # An empty http.extraHeader resets any Authorization header the clone's own config carries.
-                    GIT_TERMINAL_PROMPT=0 "$git_bin" -c credential.helper= -c http.extraHeader= "$@" 2>"$retry_file" || retry_rc=$?
+                    # An empty http.extraHeader resets any Authorization header the clone's own config carries;
+                    # GIT_ASKPASS=false because GIT_TERMINAL_PROMPT=0 does not stop askpass programs, and a
+                    # remote that only an askpass credential opens is not a public one.
+                    GIT_ASKPASS=false SSH_ASKPASS=false GIT_TERMINAL_PROMPT=0 "$git_bin" -c credential.helper= -c http.extraHeader= "$@" 2>"$retry_file" || retry_rc=$?
                     if ((retry_rc == 0)); then
                         # git's own output of the call that worked (From …, ref updates) is kept.
                         cat "$retry_file" >&2
                         rm -f "$retry_file" "$err_file"
+                        # Marks the last success as anonymous: callers must not record gh's (unusable) active account for this remote.
+                        retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
+                        mkdir -p "${retry_file%/*}" 2> /dev/null && : > "$retry_file" 2> /dev/null || true
                         _init_files_warn_gh_token_unusable
                         return 0
                     fi

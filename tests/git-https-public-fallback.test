@@ -39,13 +39,14 @@ cat > "${stubs}/git" << 'EOF'
 hdr=no
 for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
 reset=no; for a in "$@"; do [[ "$a" == http.extraHeader= ]] && reset=yes; done
-printf 'git hdr=%s reset=%s %s\n' "$hdr" "$reset" "$*" >> "${GIT_STUB_LOG}"
+printf 'git hdr=%s reset=%s askpass=%s %s\n' "$hdr" "$reset" "${GIT_ASKPASS:-none}" "$*" >> "${GIT_STUB_LOG}"
 case "${GIT_STUB_MODE:-valid}" in
     valid) echo "stub-out"; exit 0 ;;
     public)
         if [[ "$hdr" == yes ]]; then
             # What git prints with the helper cleared and prompts off after a 401 (or the 401 itself).
             if [[ -f "${GIT_STUB_LOG}.401" ]]; then echo "fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 401" >&2
+            elif [[ -f "${GIT_STUB_LOG}.pw" ]]; then echo "fatal: unable to get password from user" >&2
             else echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2; fi
             exit 128
         fi
@@ -58,15 +59,25 @@ esac
 EOF
 chmod +x "${stubs}/gh" "${stubs}/git"
 
-# The function is loaded from bashrc inside a fresh bash, so the once-per-shell warning flag starts unset.
+# The functions are loaded from bashrc inside a fresh bash, so no warning flag or stamp carries over. The state
+# directory is set explicitly: an exported XDG_STATE_HOME or init_files_state_dir would take precedence over HOME.
 # shellcheck disable=SC2016  # the single-quoted program is meant to expand in the child
-
-run() # mode [VAR=value]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
+loadfns='eval "$(sed -n "/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
+statedir="${tmpdir}/state"
+marker="${statedir}/init-files/gh-anon-fallback.testhost"
+child_env() # extra VAR=value...; the common environment of every child
 {
-    : > "$log"; rm -rf "${tmpdir:?}/home"
+    env -u init_files_state_dir -u GH_TOKEN -u GITHUB_TOKEN init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
+        PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" "$@"
+}
+
+run() # mode [VAR=value] [git args...]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
+{
+    local mode="$1" extra="${2:-}" gitargs="${3:-fetch origin main}"
+    : > "$log"; rm -rf "${tmpdir:?}/state"
     set +e
-    env HOME="${tmpdir}/home" PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" ${2:+"$2"} \
-        bash -c 'eval "$(sed -n "/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch origin main' _ "${root}/bashrc" \
+    child_env GIT_STUB_MODE="$mode" ${extra:+"$extra"} \
+        bash -c "${loadfns} _init_files_git_https git ${gitargs}" _ "${root}/bashrc" \
         > "${tmpdir}/out" 2> "${tmpdir}/err"
     run_rc=$?
     set -e
@@ -120,15 +131,55 @@ assert_eq 'with no token there is a single plain attempt' "$(wc -l < "$log" | tr
 assert_contains 'and it carries no header' "$(sed -n 1p "$log")" 'hdr=no'
 assert_eq 'and succeeds on the public remote' "$run_rc" 0
 
-printf '\n=== the warning is limited, also through command substitution (how the callers run it) ===\n'
-rm -rf "${tmpdir:?}/home"; : > "$log"
+: > "${log}.pw"
+run public
+assert_eq 'git saying "unable to get password" also triggers the retry' "$(wc -l < "$log" | tr -d ' ')" 2
+rm -f "${log}.pw"
+
+printf '\n=== writes are never retried anonymously; a diagnostic probe sees the failure itself ===\n'
+run public "" 'push origin HEAD'
+assert_eq 'a push with a rejected token fails' "$run_rc" 128
+assert_eq 'and is attempted once only' "$(wc -l < "$log" | tr -d ' ')" 1
+run public "" '-C /x ls-remote origin'
+assert_eq 'a read with leading options is still retried (ls-remote)' "$(wc -l < "$log" | tr -d ' ')" 2
+run public INIT_FILES_GIT_NO_ANON=1 'ls-remote origin'
+assert_eq 'INIT_FILES_GIT_NO_ANON=1 turns the retry off (diagnostic probes)' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and the probe fails like the original' "$run_rc" 128
+
+printf '\n=== the retry cannot be answered by an askpass program; the last success is marked anonymous ===\n'
+run public
+assert_contains 'the retry runs with GIT_ASKPASS=false' "$(sed -n 2p "$log")" 'askpass=false'
+assert_contains 'the first attempt is untouched' "$(sed -n 1p "$log")" 'askpass=none'
+if [[ -e "$marker" ]]; then pass_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; else fail_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; fi
+child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "$marker" ]]; then fail_case 'an authenticated success clears the marker'; else pass_case 'an authenticated success clears the marker'; fi
+# shellcheck disable=SC2016
+recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; _init_files_gh_active_account() { echo someone; }; _init_files_gh_account_stamp_path() { echo "$ACCT_FILE"; }; _init_files_record_gh_account lbl'
+: > "$marker" 2> /dev/null || { mkdir -p "${marker%/*}"; : > "$marker"; }
+child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'with the marker set the gh account is not recorded'; else pass_case 'with the marker set the gh account is not recorded'; fi
+rm -f "$marker"
+child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'without it the account is recorded as before' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
+
+printf '\n=== the warning: limited per host, counted only when it reached the terminal, wording for an exported token ===\n'
+rm -rf "${tmpdir:?}/state"; : > "$log"
+ttyfile="${tmpdir}/tty"; : > "$ttyfile"
 # shellcheck disable=SC2016  # expands in the child
-child='eval "$(sed -n "/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")"; a="$(_init_files_git_https git fetch a 2>&1)"; b="$(_init_files_git_https git fetch b 2>&1)"; printf "%s\n--\n%s\n" "$a" "$b"'
-twice="$(env HOME="${tmpdir}/home" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
-assert_eq 'two rejected calls (each in a command substitution) warn once' "$(printf '%s\n' "$twice" | grep -c "did not work" || true)" 1
+child="${loadfns} a=\"\$(_init_files_git_https git fetch a 2>&1)\"; b=\"\$(_init_files_git_https git fetch b 2>&1)\"; printf '%s\n--\n%s\n' \"\$a\" \"\$b\""
+child_env INIT_FILES_TTY="$ttyfile" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'two rejected calls (each in a command substitution) warn once on the terminal' "$(grep -c 'did not work' "$ttyfile" || true)" 1
+: > "$ttyfile"
+child_env INIT_FILES_TTY="$ttyfile" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'a later shell within the interval stays quiet' "$(grep -c 'did not work' "$ttyfile" || true)" 0
+rm -rf "${tmpdir:?}/state"
+twice="$(child_env GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
+assert_eq 'without a terminal the warning goes to stderr every time (nothing is stamped as delivered)' "$(printf '%s\n' "$twice" | grep -c 'did not work' || true)" 2
 assert_not_contains 'an unopenable terminal leaves no bash redirection error' "$twice" 'no-such-dir'
 assert_not_contains 'nor a "Device not configured" line' "$twice" 'not configured'
-twice="$(env HOME="${tmpdir}/home" INIT_FILES_TTY=/dev/null PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" 2>&1)"
-assert_eq 'a recent stamp keeps a later shell quiet as well' "$(printf '%s\n' "$twice" | grep -c "did not work" || true)" 0
+rm -rf "${tmpdir:?}/state"; : > "$ttyfile"
+child_env INIT_FILES_TTY="$ttyfile" GH_TOKEN=ghp_override GIT_STUB_MODE=public bash -c "$child" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'with an exported GH_TOKEN the advice is to unset it' "$(cat "$ttyfile")" 'unset the exported GH_TOKEN'
+assert_not_contains 'and the token itself is never printed' "$(cat "$ttyfile")" 'ghp_override'
 
 test_summary
