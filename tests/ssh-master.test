@@ -58,7 +58,10 @@ if [[ "\$args" == *" -G "* ]]; then
 fi
 if [[ "\$args" == *" -O check "* ]]; then
     if [[ -f "${work}/termprobe" && "\$sock" == *gamma* ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
-    [[ -f "\$m" ]]; exit
+    if [[ -f "${work}/badconfig" && "\$args" != *" -F /dev/null "* ]]; then echo "/x/config: line 1: Bad configuration option: badconfigoption" >&2; exit 255; fi
+    if [[ -f "${work}/oddfail" && "\$sock" == *gamma* ]]; then echo "some other failure" >&2; exit 255; fi
+    if [[ -f "\$m" ]]; then exit 0; fi
+    echo "Control socket connect(\$sock): Connection refused" >&2; exit 255
 fi
 if [[ "\$args" == *" -O exit "* ]]; then
     if [[ -f "${work}/exitfail" ]]; then exit 1; fi
@@ -1017,6 +1020,24 @@ assert_contains 'and says its leftover was removed' "$out" '(leftover removed)'
 run_tool list; out="$run_out"
 assert_not_contains 'a second list no longer shows it' "$out" 'gamma'
 assert_contains 'but still shows the live one' "$out" 'up    alpha:'
+# A config error makes `ssh -O check` fail before it reaches the socket: that is not proof the master is down,
+# so nothing is removed (the cleanup probe ignores the ssh configuration).
+mkm gamma; mkm delta; killm "$sock_c"
+: > "${work}/badconfig"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a config error does not clean up the master that is really down either way' "$out" 'cleaned up the leftover socket for delta'
+assert_contains 'the live master keeps its record through a config error' "$(ls "${sock_d}.target" 2>&1)" 'delta.sock.target'
+assert_contains 'the down one is still cleaned (the probe ignores the config)' "$out" 'cleaned up the leftover socket for gamma'
+rm -f "${work}/badconfig"
+# A failure that is not "nothing listening" cannot show the master is down: kept.
+mkm gamma
+: > "${work}/oddfail"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'an unrecognised probe failure is not taken for down' "$out" 'cleaned up the leftover socket for gamma'
+assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool list; out="$run_out"
+assert_contains 'list says it was kept' "$out" '(kept: not confirmed down'
+rm -f "${work}/oddfail"; killm "$sock_c"; run_tool stop gamma; run_tool stop delta
 # --print changes nothing, so it cleans nothing; a start in progress (lock held) is skipped; the host asked about is
 # left to its own handling (a dead record there is reported, not silently dropped).
 mkm gamma; killm "$sock_c"
@@ -1064,6 +1085,8 @@ assert_eq 'and nothing is cached or run' "$(tr '\n' ';' < "$wlog")" ''
 init_files_ssh_key_for_host() { if [[ "$2" == beta ]]; then printf '%s\n' /k/like_key; fi; }
 assert_eq 'with --like the key ssh_master will select for that host is cached' "$(wrap start alpha --like beta)" 'cache_ssh -c /k/like_key;ssh_master start alpha --like beta;'
 assert_eq 'and when no key is found for it nothing is cached (ssh_master refuses --like itself)' "$(wrap start alpha --like zeta)" 'ssh_master start alpha --like zeta;'
+assert_eq 'a trailing -i with no value does not fall back to the host key cache' "$(wrap start alpha -i)" 'ssh_master start alpha -i;'
+assert_eq 'a trailing --like with no value does not either' "$(wrap start alpha --like)" 'ssh_master start alpha --like;'
 assert_eq 'stop does not cache anything' "$(wrap stop alpha)" 'ssh_master stop alpha;'
 assert_eq 'run does not cache anything' "$(wrap run alpha uname)" 'ssh_master run alpha uname;'
 assert_eq 'connect does not cache anything' "$(wrap connect alpha)" 'ssh_master connect alpha;'

@@ -121,13 +121,29 @@ ssh_master_known_sockets()
 ssh_master_forget_down() # sock
 {
     rm -f "${1}.target"
-    if [[ -S "$1" && ! -L "$1" ]]; then rm -f "$1"; fi
+    # A socket that cannot be unlinked is reported, not hidden: its record is gone, so nothing else finds it.
+    if [[ -S "$1" && ! -L "$1" ]]; then rm -f "$1" || return 1; fi
     return 0
+}
+
+# Is the master behind SOCK certainly not running? The check ignores the ssh configuration (-F /dev/null):
+# a config error elsewhere makes `ssh -O check` fail before it reaches the socket, and that is not proof
+# the master is down. 0 = down (nothing listening: the socket is gone or refuses), 1 = up, 2 = cannot tell.
+ssh_master_confirmed_down() # sock target
+{
+    local err
+    # shellcheck disable=SC2029  # -O check runs no remote command; $2 is only the destination
+    if err="$(ssh -F /dev/null -S "$1" -O check -- "${2:-master}" 2>&1 > /dev/null)"; then return 1; fi
+    case "$err" in
+        *"Control socket connect"*"No such file or directory"* | *"Control socket connect"*"Connection refused"*) return 0 ;;
+    esac
+    return 2
 }
 
 # Remove SOCK's record and dead socket only if no master is up behind it, holding the lock a start takes
 # (mkdir is atomic) across the probe and the deletion, so a start cannot bring a master up in between and
-# have its new record removed. 0 = removed, 1 = a master is up after all, 2 = a start holds the lock.
+# have its new record removed. 0 = removed, 1 = a master is up after all, 2 = a start holds the lock,
+# 3 = left in place (it could not be shown to be down, or the socket could not be removed).
 ssh_master_forget_if_down() # sock target port
 {
     local sock="$1" rc=0
@@ -136,11 +152,12 @@ ssh_master_forget_if_down() # sock target port
     # every later start on this socket.
     # shellcheck disable=SC2034  # read by ssh_master_cleanup (lib/ssh_master), the EXIT trap
     ssh_master_lock="${sock}.lock"
-    if ssh_master_up "$sock" "$2" "$3"; then
-        rc=1
-    else
-        ssh_master_forget_down "$sock"
-    fi
+    ssh_master_confirmed_down "$sock" "$2" || rc=$?
+    case "$rc" in
+        0) ssh_master_forget_down "$sock" || rc=3 ;;
+        1) ;;
+        *) rc=3 ;;
+    esac
     rmdir "${sock}.lock" 2> /dev/null || true
     # shellcheck disable=SC2034  # see above
     ssh_master_lock=""
@@ -288,6 +305,7 @@ ssh_master_main()
                     case "$forget_rc" in
                         0) printf 'down  %s  %s  (leftover removed)\n' "$rec" "$sock" ;;
                         1) printf 'up    %s  %s\n' "$rec" "$sock" ;;
+                        3) printf 'down  %s  %s  (kept: not confirmed down, or not removable)\n' "$rec" "$sock" ;;
                         *) printf 'start %s  %s\n' "$rec" "$sock" ;;
                     esac
                 fi

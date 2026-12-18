@@ -11900,7 +11900,7 @@ function ssh_master()
 # keep using ssh_master (which never prompts for a cached key).
 function cssh_master()
 {
-    local action="" host="" like="" key="" skip="" print_only=0 w
+    local action="" host="" like="" key="" skip="" print_only=0 keyflag=0 w
     for w in "$@"; do
         if [[ -n "$skip" ]]; then
             case "$skip" in -i | --identity) key="$w" ;; --like) like="$w" ;; esac
@@ -11908,7 +11908,8 @@ function cssh_master()
             continue
         fi
         case "$w" in
-            -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip="$w" ;;
+            -i | --identity | --like) skip="$w"; keyflag=1 ;;
+            -S | --socket | -p | --port | -t | --persist) skip="$w" ;;
             -n | --print) print_only=1 ;;
             -h | --help) print_only=1 ;;
             -*) ;;
@@ -11929,7 +11930,7 @@ function cssh_master()
                 return 1
             fi
             cache_ssh -c "$key" 2> /dev/null || cache_ssh "$key" || return $?
-        elif [[ -z "$like" && -n "$host" ]]; then
+        elif [[ -z "$like" && $keyflag -eq 0 && -n "$host" ]]; then
             init_files_cache_ssh_for_host "$host" || return $?
         fi
     fi
