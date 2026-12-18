@@ -1845,7 +1845,12 @@ function applypatch()
 # profiles (macOS only; see browser_profile). chrome and edge below preset the browser.
 function browser_profile()
 {
-    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile" "$@"
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py=""
+    # The recorded python3 (the tool-path contract), not whatever the PATH resolves to.
+    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+        py="$init_tool_python3"
+    fi
+    BROWSER_PROFILE_PYTHON3="$py" "${dir}/browser_profile" "$@"
 }
 
 # Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY: each

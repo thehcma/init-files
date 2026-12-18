@@ -188,6 +188,13 @@ bp_python=""
 bp_find_python()
 {
     [[ -n "$bp_python" ]] && return 0
+    # The launcher (bashrc) hands over the host's recorded python3 (init_tool_python3) it verified;
+    # it is checked again here with the shared verifier. Run directly, the PATH one is used.
+    if [[ -n "${BROWSER_PROFILE_PYTHON3:-}" ]] && . "${bp_script_dir}/lib/tool_path" 2>/dev/null \
+        && init_files_verify_tool_path "$BROWSER_PROFILE_PYTHON3"; then
+        bp_python="$BROWSER_PROFILE_PYTHON3"
+        return 0
+    fi
     bp_python="$(command -v python3 2>/dev/null || true)"
     [[ -n "$bp_python" ]] || init_files_die "python3 not found (needed to read the browser's profile list)"
 }

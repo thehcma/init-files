@@ -357,6 +357,19 @@ assert_eq 'the chrome wrapper presets Chrome' "$(last_open)" 'open|-na|Google Ch
 edge me.work@corp.test > /dev/null 2>&1 || true
 assert_eq 'the edge wrapper presets Edge' "$(last_open)" 'open|-na|Microsoft Edge|--args|--profile-directory=Default'
 
+# The launcher hands the script the recorded python3 once it passes the shared verifier; the script
+# then runs that interpreter, not the PATH one. A path that fails the check is dropped.
+. "${root}/lib/tool_path"
+mkdir -p "${work}/recorded"
+printf '#!/usr/bin/env bash\necho recorded-python >> "%s/py.log"\nexec "%s" "$@"\n' "$work" "$(command -v python3)" > "${work}/recorded/python3"
+chmod +x "${work}/recorded/python3"
+: > "${work}/py.log"
+init_tool_python3="${work}/recorded/python3" browser_profile --chrome list > /dev/null 2>&1 || true
+assert_contains 'the recorded python3 is the interpreter the script runs' "$(cat "${work}/py.log")" 'recorded-python'
+: > "${work}/py.log"
+init_tool_python3="${work}/recorded/missing" browser_profile --chrome list > /dev/null 2>&1 || true
+assert_eq 'an unverifiable recorded python3 is not used' "$(cat "${work}/py.log")" ''
+
 # Runs the completer as if the line were the words given, the last being the one under the cursor.
 complete_for()
 {
