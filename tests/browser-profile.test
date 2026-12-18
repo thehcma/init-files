@@ -378,6 +378,13 @@ complete_for()
 }
 
 assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
+# Only the current simple command counts: a separator starts a fresh command line.
+assert_eq 'after && the command is the one that follows' \
+    "$(complete_for true '&&' chrome open 'me.w')" 'Me.Work@corp.test'
+assert_eq 'after ; the first word completes the actions' \
+    "$(complete_for ls ';' chrome 'ren')" 'rename'
+assert_eq 'a || pipeline stage does not inherit the earlier words' \
+    "$(complete_for chrome delete admin@corp.test '||' chrome open 'me.w')" 'Me.Work@corp.test'
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
 assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'

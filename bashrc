@@ -1931,7 +1931,19 @@ function _init_files_browser_profile_complete()
             fi
         fi
     done
+    # Only the current simple command matters: after `true && edge open me<TAB>` the command is
+    # `edge`, not COMP_WORDS[0]. Words are split on blanks, so a separator is a word of its own;
+    # an escaped or quoted one (Work\;Team, ';') keeps its escape or quote and never equals it.
+    for ((i = ${#words[@]} - 1; i >= 0; i--)); do
+        case "${words[i]}" in
+            '&&' | '||' | ';' | '|' | '&' | '|&' | ';;' | '(' | '{')
+                words=("${words[@]:i+1}")
+                break
+                ;;
+        esac
+    done
     [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
+    [[ ${#words[@]} -gt 0 ]] && cmd="${words[0]}"
     [[ "$cmd" == edge ]] && { browser=edge; other=chrome; }
     for ((i = 1; i < ${#words[@]}; i++)); do
         w="${words[i]}"
