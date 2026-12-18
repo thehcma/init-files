@@ -1684,6 +1684,25 @@ XML
 run --edge add-search Default --opensearch "file://${work}/os-mixed.xml" --yes
 assert_exit_0 'a POST entry before a GET one is skipped' "$rc"
 assert_eq 'and the GET endpoint is stored' "$(kwq "select url from keywords where keyword='mixed'")" 'http://h/get/?q={searchTerms}'
+cat > "${work}/os-ns.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/" xmlns:parameters="http://a9.com/-/spec/opensearch/extensions/parameters/1.0/">
+  <ShortName>Nspost</ShortName>
+  <Url type="text/html" parameters:method="POST" template="http://h/nspost/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-ns.xml" --yes
+assert_exit_nonzero 'a POST method in the Parameter namespace is rejected too' "$rc"
+assert_eq 'and nothing is added for it (namespaced)' "$(kwq "select count(*) from keywords where keyword='nspost'")" '0'
+# The edit commits but the undo copy cannot be replaced (a directory sits there): keep the snapshot.
+rm -f "${wd}.init-files.bak"; mkdir "${wd}.init-files.bak"
+run --edge add-search Default --name Bakfail --url 'http://h/?q={searchTerms}' --keyword bkf --yes
+assert_exit_nonzero 'a failed undo-copy replacement is reported with a nonzero exit' "$rc"
+assert_eq 'the committed edit stays' "$(kwq "select count(*) from keywords where keyword='bkf'")" '1'
+kept=0
+for f in "$(dirname "$wd")"/.bpbak.*; do [[ -e "$f" ]] && kept=$((kept + 1)); done
+assert_eq 'and the pre-edit snapshot is kept beside it' "$kept" '1'
+rm -rf "${wd}.init-files.bak" "$(dirname "$wd")"/.bpbak.*
 # keyword is not unique: a custom row next to a built-in one must not be updated.
 kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
 run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes

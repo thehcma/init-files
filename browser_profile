@@ -535,8 +535,14 @@ elif mode == 'addsearch':
                         [vals[c] for c in use])
         con.commit()
         if staged:
-            os.replace(staged[0], bak)
-            staged.clear()
+            snap = staged[0]
+            staged.clear()  # committed: from here the snapshot is only ever removed by a successful move
+            try:
+                os.replace(snap, bak)
+            except OSError as e:
+                # The edit is in; keep the pre-edit snapshot and say where it is.
+                sys.stderr.write('could not replace %s (%s); the pre-edit copy is %s\n' % (bak, e, snap))
+                sys.exit(12)
     finally:
         con.close()
         for t in staged:
@@ -561,7 +567,9 @@ elif mode == 'opensearch':
             t, tpl = el.get('type', ''), el.get('template', '')
             # Only GET entries: the database row has no POST parameters, so a POST entry would
             # silently become a GET search that fails.
-            if el.get('method', 'get').lower() != 'get':
+            # The method may sit in a namespace (the Parameter extension's parameters:method), which
+            # ElementTree keys by URI: read it from any namespace.
+            if any(v.lower() != 'get' for k, v in el.attrib.items() if k.rsplit('}', 1)[-1] == 'method'):
                 continue
             if t == 'text/html' and not su:
                 su = tpl
@@ -1498,6 +1506,7 @@ bp_do_add_search()
         case "$rc" in
             0) bp_add_changed=$((bp_add_changed + 1)); bp_ok "${d}: added \"${bp_add_args[0]}\" (keyword ${bp_add_args[1]})" ;;
             10) bp_note "${d}: already up to date" ;;
+            12) bp_add_changed=$((bp_add_changed + 1)); init_files_warn "${d}: added, but the previous undo copy could not be replaced (see above)"; bp_add_state=1 ;;
             11) init_files_warn "${d}: the keyword ${bp_add_args[1]} belongs to a built-in or policy engine; left alone" ; bp_add_state=1 ;;
             *) init_files_warn "${d}: no usable Web Data (never opened?); skipped"; bp_add_state=1 ;;
         esac
