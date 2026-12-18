@@ -37,6 +37,7 @@ EOF
 cat > "${stubs}/git" << 'EOF'
 #!/usr/bin/env bash
 hdr=no
+if [[ "${*}" == *"remote get-url"* ]]; then [[ -f "${GIT_STUB_LOG}.cred" ]] && echo "https://user:tok@github.com/x/y.git" || echo "https://github.com/x/y.git"; exit 0; fi
 for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
 reset=no; for a in "$@"; do [[ "$a" == http.extraHeader= ]] && reset=yes; done
 printf 'git hdr=%s reset=%s askpass=%s %s\n' "$hdr" "$reset" "${GIT_ASKPASS:-none}" "$*" >> "${GIT_STUB_LOG}"
@@ -62,12 +63,12 @@ chmod +x "${stubs}/gh" "${stubs}/git"
 # The functions are loaded from bashrc inside a fresh bash, so no warning flag or stamp carries over. The state
 # directory is set explicitly: an exported XDG_STATE_HOME or init_files_state_dir would take precedence over HOME.
 # shellcheck disable=SC2016  # the single-quoted program is meant to expand in the child
-loadfns='eval "$(sed -n "/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
+loadfns='eval "$(sed -n "/^_init_files_git_url_has_credentials()\$/,/^}\$/p;/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
 statedir="${tmpdir}/state"
 marker="${statedir}/init-files/gh-anon-fallback.testhost"
 child_env() # extra VAR=value...; the common environment of every child
 {
-    env -u init_files_state_dir -u GH_TOKEN -u GITHUB_TOKEN init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
+    env -u init_files_state_dir -u GH_TOKEN -u GITHUB_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS -u INIT_FILES_GIT_NO_ANON init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
         PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" "$@"
 }
 
@@ -145,6 +146,17 @@ assert_eq 'a read with leading options is still retried (ls-remote)' "$(wc -l < 
 run public INIT_FILES_GIT_NO_ANON=1 'ls-remote origin'
 assert_eq 'INIT_FILES_GIT_NO_ANON=1 turns the retry off (diagnostic probes)' "$(wc -l < "$log" | tr -d ' ')" 1
 assert_eq 'and the probe fails like the original' "$run_rc" 128
+
+printf '\n=== a URL with credentials in it is not anonymous ===\n'
+run public "" 'clone https://user:tok@github.com/x/y.git'
+assert_eq 'a clone URL with credentials is not retried anonymously' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and the original failure is returned' "$run_rc" 128
+: > "${log}.cred"
+run public "" '-C /x fetch origin'
+assert_eq 'nor is a clone whose origin URL carries credentials' "$(grep -c '^git hdr' "$log")" 1
+rm -f "${log}.cred"
+run public "" '-C /x fetch origin'
+assert_eq 'a plain origin URL is retried as before' "$(grep -c '^git hdr' "$log")" 2
 
 printf '\n=== the retry cannot be answered by an askpass program; the last success is marked anonymous ===\n'
 run public

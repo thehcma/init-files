@@ -14341,6 +14341,24 @@ _init_files_git_subcommand()
     return 1
 }
 
+# True when the git command line (an argument, or the origin URL of a -C clone) carries credentials in the URL
+# (https://user:token@host/...). Such a URL is not anonymous whatever else is cleared, so no anonymous retry.
+_init_files_git_url_has_credentials()
+{
+    local git_bin="$1" dir="" prev="" a url
+    shift
+    for a in "$@"; do
+        [[ "$prev" == -C ]] && dir="$a"
+        [[ "$a" =~ ^https?://[^/@]+@ ]] && return 0
+        prev="$a"
+    done
+    if [[ -n "$dir" ]]; then
+        url="$("$git_bin" -C "$dir" remote get-url origin 2> /dev/null || true)"
+        [[ "$url" =~ ^https?://[^/@]+@ ]] && return 0
+    fi
+    return 1
+}
+
 # One warning when gh's saved token failed a fetch that then worked without credentials. At most once every
 # six hours per host, counted from a stamp file written only when the warning reached the terminal (callers
 # run this in command substitutions and discard stderr of a call that succeeded, so stderr alone proves
@@ -14407,6 +14425,7 @@ _init_files_git_https()
             # Reads only: a push or any write must not be retried anonymously, and a diagnostic probe
             # (INIT_FILES_GIT_NO_ANON=1) must see the authentication failure itself.
             if [[ -z "${INIT_FILES_GIT_NO_ANON:-}" ]] \
+                && ! _init_files_git_url_has_credentials "$git_bin" "$@" \
                 && case "$(_init_files_git_subcommand "$@")" in fetch | ls-remote | clone | pull) true ;; *) false ;; esac \
                 && grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied|could not read (Username|Password)|unable to get password|terminal prompts disabled' "$err_file"; then
                 retry_file="$(mktemp 2>/dev/null || true)"
