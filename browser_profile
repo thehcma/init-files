@@ -562,6 +562,7 @@ elif mode == 'opensearch':
     # Read an OpenSearch description (file argv[3]) and print NAME, SEARCH-URL, SUGGEST-URL, one per
     # line, with {searchTerms} as the placeholder. Exit 1 when it holds no text/html GET search URL.
     import xml.etree.ElementTree as ET
+    from urllib.parse import quote
     try:
         tree = ET.parse(sys.argv[3]).getroot()
     except Exception:
@@ -576,10 +577,16 @@ elif mode == 'opensearch':
             t, tpl = el.get('type', ''), el.get('template', '')
             # A GET query may be given as <Param name= value=/> children (the OpenSearch Parameter
             # extension): append them to the template, as the browser's own parser does.
-            extra = ['%s=%s' % (c.get('name', ''), c.get('value', '')) for c in el
+            def enc(v):
+                # Percent-encode literal text, keep {placeholders} (\{searchTerms\}, {language?}) as they are.
+                return ''.join(p if p.startswith('{') and p.endswith('}') else quote(p, safe='')
+                               for p in re.split(r'(\{[^{}]*\})', v))
+            extra = ['%s=%s' % (quote(c.get('name', ''), safe=''), enc(c.get('value', ''))) for c in el
                      if local(c.tag) == 'Param' and c.get('name')]
             if extra:
-                tpl += ('&' if '?' in tpl else '?') + '&'.join(extra)
+                # Before any #fragment, and the existing-query test looks only at what precedes it.
+                base, hash_, frag = tpl.partition('#')
+                tpl = base + ('&' if '?' in base else '?') + '&'.join(extra) + hash_ + frag
             # Only GET entries: the database row has no POST parameters, so a POST entry would
             # silently become a GET search that fails.
             # The method may sit in a namespace (the Parameter extension's parameters:method), which

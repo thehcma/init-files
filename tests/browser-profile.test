@@ -1830,6 +1830,19 @@ XML
 run --edge add-search Default --opensearch "file://${work}/os-param.xml" --yes
 assert_exit_0 'a GET entry whose query is given as Param children is accepted' "$rc"
 assert_eq 'and the parameters are appended to the template' "$(kwq "select url from keywords where keyword='paramy'")" 'http://h/search?q={searchTerms}&src=init'
+cat > "${work}/os-param2.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Paramfrag</ShortName>
+  <Url type="text/html" template="http://h/search#results">
+    <Param name="q" value="{searchTerms}"/>
+    <Param name="tag" value="C++ &amp; more"/>
+  </Url>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-param2.xml" --yes
+assert_exit_0 'Param children are appended before a fragment' "$rc"
+assert_eq 'the query goes before the #, literals are encoded, placeholders kept' "$(kwq "select url from keywords where keyword='paramfrag'")" 'http://h/search?q={searchTerms}&tag=C%2B%2B%20%26%20more#results'
 # keyword is not unique: a custom row next to a built-in one must not be updated.
 kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
 run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
