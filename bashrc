@@ -14363,7 +14363,7 @@ _init_files_warn_gh_token_unusable()
   Private remotes (the config overlay) will still fail: ${fix}."
     # The redirect error of an unopenable terminal is silenced by the outer group (bash reports it before an inner 2>/dev/null applies).
     if { printf '%s\n' "$msg" > "$tty_target"; } 2> /dev/null; then
-        mkdir -p "${stamp%/*}" 2> /dev/null && : > "$stamp" 2> /dev/null || true
+        if mkdir -p "${stamp%/*}" 2> /dev/null; then : > "$stamp" 2> /dev/null || true; fi
     else
         printf '%s\n' "$msg" >&2
     fi
@@ -14421,7 +14421,7 @@ _init_files_git_https()
                         rm -f "$retry_file" "$err_file"
                         # Marks the last success as anonymous: callers must not record gh's (unusable) active account for this remote.
                         retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
-                        mkdir -p "${retry_file%/*}" 2> /dev/null && : > "$retry_file" 2> /dev/null || true
+                        if mkdir -p "${retry_file%/*}" 2> /dev/null; then : > "$retry_file" 2> /dev/null || true; fi
                         _init_files_warn_gh_token_unusable
                         return 0
                     fi

@@ -92,7 +92,7 @@ assert_eq 'exactly two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
 assert_contains 'stdout of the working attempt is kept' "$(cat "${tmpdir}/out")" 'stub-out'
 assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token did not work"
 assert_contains 'and names the login command' "$(cat "${tmpdir}/err")" 'gh auth login'
-assert_not_contains 'the 401 of the first attempt is not shown' "$(cat "${tmpdir}/err")" 'error: 401'
+assert_not_contains 'the rejected first attempt'"'"'s own error is not shown' "$(cat "${tmpdir}/err")" 'could not read Username'
 assert_not_contains 'the retry carries no Authorization header' "$(sed -n 2p "$log")" 'Authorization'
 assert_contains 'and resets any header the clone config sets' "$(sed -n 2p "$log")" 'reset=yes'
 assert_contains 'git output of the retry that worked is kept' "$(cat "${tmpdir}/err")" 'From https://github.com/x/y'
