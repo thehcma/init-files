@@ -329,7 +329,7 @@ extract_fn()
         on && /^}/ { exit }
     ' "$1"
 }
-for fn in _init_is_darwin browser_profile chrome edge _init_files_browser_profile_reply _init_files_browser_profile_complete; do
+for fn in _init_is_darwin browser_profile chrome edge _init_files_bp_word_kind _init_files_browser_profile_reply _init_files_browser_profile_complete; do
     body="$(extract_fn "$bashrc" "$fn")"
     if [[ -z "$body" ]]; then
         fail_case "bashrc defines ${fn}"
@@ -422,6 +422,10 @@ assert_eq 'the plain edge line offers Edge accounts (the reference)' "$([[ -n "$
 assert_eq 'a 2>&1 redirection is not a separator' "$(complete_for edge '2>&1' open '')" "$edge_plain"
 assert_eq 'a >| redirection is not a separator' "$(complete_for edge '>|x' open '')" "$edge_plain"
 assert_eq 'a &> redirection is not a separator' "$(complete_for edge '&>out' open '')" "$edge_plain"
+assert_eq 'a bare &> takes its target word out of the arguments' "$(complete_for edge '&>' out.log open '')" "$edge_plain"
+assert_eq 'a bare 2>> takes its target word out of the arguments' "$(complete_for edge '2>>' out.log open '')" "$edge_plain"
+# An escaped < or > is a literal profile argument, not a redirection.
+assert_eq 'an escaped > is an ordinary argument' "$(complete_for chrome open '2026\>Team' '')" ''
 assert_eq 'a bare > takes its target word out of the arguments' "$(complete_for edge '>' out.log open '')" "$edge_plain"
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
