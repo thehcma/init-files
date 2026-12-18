@@ -3467,6 +3467,16 @@ function _init_ssh_config_tree()
     # One path per line: the awk splits an Include line into its words the way ssh does (blanks
     # separate them; double or single quotes and a backslash keep a blank inside one).
     while IFS= read -r pat; do
+        # ${NAME} (an environment variable) and ~user/ are expanded the way ssh does, without evaluating
+        # anything the config file wrote: the name is restricted to word characters first.
+        while [[ "$pat" =~ \$\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; do
+            pat="${pat/"${BASH_REMATCH[0]}"/${!BASH_REMATCH[1]:-}}"
+        done
+        if [[ "$pat" =~ ^~([A-Za-z0-9._-]+)(/.*)?$ ]]; then
+            g="$(eval "printf %s ~${BASH_REMATCH[1]}" 2> /dev/null)"
+            [[ "$g" == /* ]] || continue
+            pat="${g}${BASH_REMATCH[2]}"
+        fi
         case "$pat" in
             \~/*) pat="${HOME}/${pat#\~/}" ;;
             /*) ;;
@@ -3484,7 +3494,11 @@ function _init_ssh_config_tree()
             tok = ""; q = ""; have = 0
             for (i = 1; i <= length(line); i++) {
                 c = substr(line, i, 1)
-                if (q != "") { if (c == q) q = ""; else tok = tok c }
+                if (q != "") {
+                    if (c == "\\" && q == "\"" && i < length(line)) { i++; tok = tok substr(line, i, 1) }
+                    else if (c == q) q = ""
+                    else tok = tok c
+                }
                 else if (c == "\\" && i < length(line)) { i++; tok = tok substr(line, i, 1); have = 1 }
                 else if (c == "\"" || c == "\047") { q = c; have = 1 }
                 else if (c == " " || c == "\t") { if (have) { print tok; tok = ""; have = 0 } }
@@ -3507,6 +3521,9 @@ function _init_ssh_tagged()
 
     # The files are read in a subshell-free loop; Include is followed with a cycle guard.
     while IFS= read -r f; do config_files+=("$f"); done < <(
+        # Options set in the calling shell must not change what an Include glob matches: failglob would abort
+        # on an unmatched optional pattern, noglob would stop globbing.
+        shopt -u failglob nullglob 2> /dev/null; set +f
         _init_ssh_seen=$'\n'
         _init_ssh_config_tree "${HOME}/.ssh/config" 0
         if [[ -d "${HOME}/.ssh/config.d" ]]; then
@@ -3728,7 +3745,7 @@ function _init_ssh_host_complete()
     # becomes shell syntax on the command line, so a name with anything but host characters is not
     # offered at all. A leading colon stays allowed: an IPv6 destination such as ::1 starts with one.
     while IFS= read -r h; do
-        [[ "$h" =~ ^[A-Za-z0-9_:][A-Za-z0-9._@:%+-]*$ ]] || continue
+        [[ "$h" =~ ^[A-Za-z0-9_:+][A-Za-z0-9._@:%+-]*$ ]] || continue
         [[ "$h" == "$cur"* ]] && COMPREPLY+=("$h")
     done < <(_init_ssh_hosts)
 }
@@ -11881,7 +11898,7 @@ function _init_files_ssh_master_complete()
 {
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
     local line="${COMP_LINE:0:COMP_POINT}" i c q="" cur="" prev="" started=0 quote="" keep="" lastbreak=0
-    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 like=0 n=0 w out qstart=0 nx
+    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 like=0 all=0 dd=0 n=0 w out qstart=0 nx
     local -a words=()
     # The words typed so far: blanks outside quotes separate them; \x is x; quotes group.
     for ((i = 0; i < ${#line}; i++)); do
@@ -11927,11 +11944,16 @@ function _init_files_ssh_master_complete()
         if (( skip == 1 )); then skip=0; continue; fi
         case "$w" in
             -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip=1 ;;
+            --all) all=1 ;;
+            --) dd=1 ;;
             -*) ;;
             *) if [[ -z "$action" ]]; then action="$w"; n=1; else n=$((n + 1)); fi ;;
         esac
     done
     COMPREPLY=()
+    # After a bare -- the rest is arguments, and stop --all takes no HOST: nothing to offer.
+    if (( dd == 1 )); then return 0; fi
+    if [[ "$action" == stop ]] && (( all == 1 )); then return 0; fi
     # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
     if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
     if (( skip == 1 )); then
@@ -12003,7 +12025,13 @@ function _init_files_ssh_master_complete()
     if [[ "$action" != start ]]; then
         masters="$("$script" _hosts 2>/dev/null || true)"
     fi
-    if type _init_ssh_hosts > /dev/null 2>&1; then names="$(_init_ssh_hosts 2>/dev/null || true)"; fi
+    # Every spelling, folded long names included: "web" and "web.example.org" use different master sockets,
+    # so the short alias cannot stand in for the recorded destination (the shared picker still folds).
+    if type _init_ssh_tagged > /dev/null 2>&1; then
+        names="$(_init_ssh_tagged 2>/dev/null | awk '{ print $2 }' | LC_ALL=C sort -u || true)"
+    elif type _init_ssh_hosts > /dev/null 2>&1; then
+        names="$(_init_ssh_hosts 2>/dev/null || true)"
+    fi
     want="$cur"
     # One pass over both lists (masters first): a candidate is a name that starts with what was typed
     # (user@ included), or a bare host after USER@PART with the typed user kept (never added to a

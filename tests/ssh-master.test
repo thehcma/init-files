@@ -676,6 +676,11 @@ run_tool start alpha
 run_tool connect alpha; out="$run_out"
 assert_exit_0 'connect on a live master succeeds' "$last_status"
 assert_contains 'it rides the master socket' "$(cat "${work}/ssh.log")" "-S ${sock_a}"
+# The request after the status probe is the attach: it must carry ControlMaster=no and end at the host,
+# with no command after it (a status check alone would not).
+conn_last="$(grep -v -- '-O check' "${work}/ssh.log" | tail -1)"
+assert_contains 'connect attaches with ControlMaster=no' "$conn_last" 'ControlMaster=no'
+assert_eq 'and the attach ends at the host, with no command' "${conn_last##* }" 'alpha'
 run_tool connect alpha uname; out="$run_out"
 assert_exit_nonzero 'connect takes no command (use run)' "$last_status"
 run_tool stop alpha
@@ -774,6 +779,26 @@ printf '@cert-authority ca.example ssh-ed25519 AAAA\n@revoked rv.example ssh-ed2
 assert_eq 'the cert-authority marker is not a destination' "$(HOME="$cfg_home" _init_ssh_hosts | grep -c '^@' || true)" '0'
 assert_eq 'the host after the marker is' "$(complete_ssh ssh_master start 'ca.')" 'ca.example'
 assert_eq 'a revoked entry names its host too' "$(complete_ssh ssh_master start 'rv.')" 'rv.example'
+# Include: an escaped quote inside a double-quoted path, ${HOME}, and a failing glob that must not stop the rest.
+mkdir -p "${home}/.ssh/inc2"
+printf 'Host esc_quote\n' > "${home}/.ssh/inc2/a\"b.conf"
+# shellcheck disable=SC2016  # literal ${HOME} is the point: ssh expands it, the config text does not
+printf 'Include "inc2/a\\"b.conf"\nInclude ${HOME}/.ssh/inc2/envone\nInclude nomatch_dir/*.conf\nInclude inc2/after_gl*\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+printf 'Host env_one\n' > "${home}/.ssh/inc2/envone"
+printf 'Host after_glob_one\n' > "${home}/.ssh/inc2/after_glob"
+assert_eq 'an escaped quote inside a quoted Include path is kept' "$(complete_ssh ssh_master start 'esc_')" 'esc_quote'
+# shellcheck disable=SC2016  # the expected text has a literal ${HOME}
+assert_eq '${HOME} in an Include path is expanded' "$(HOME="$cfg_home" complete_ssh ssh_master start 'env_')" 'env_one'
+assert_eq 'an Include after an unmatched glob is still read' "$(complete_ssh ssh_master start 'after_')" 'after_glob_one'
+# With failglob (and noglob) set in the calling shell the discovery still follows every Include.
+fg_out="$( ( shopt -s failglob; set -f; complete_ssh ssh_master start 'after_' ) )"
+assert_eq 'failglob and noglob in the calling shell do not stop Include following' "$fg_out" 'after_glob_one'
+# A short Host name and its long spelling both complete for ssh_master (they use different sockets).
+printf 'Host web web.example.org\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+assert_eq 'both the short alias and its long spelling are offered' "$(complete_ssh ssh_master start 'web' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')" 'web web.example.org'
+# stop --all takes no HOST, and nothing is offered after a bare --.
+assert_eq 'stop --all offers no host' "$(complete_ssh ssh_master stop --all '')" ''
+assert_eq 'nothing is offered after a bare --' "$(complete_ssh ssh_master start -- '')" ''
 # An Include path with a blank, quoted or escaped, is one path.
 mkdir -p "${home}/.ssh/inc dir"
 printf 'Host spaced_one\n' > "${home}/.ssh/inc dir/work.conf"
@@ -801,6 +826,10 @@ printf '::1 ssh-ed25519 AAAA\n' >> "${home}/.ssh/known_hosts"
 # shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
 v6_out="$( ( export HOME="$cfg_home"; COMP_WORDS=(cssh '::'); COMP_CWORD=1; COMPREPLY=(); _init_ssh_host_complete; printf '%s|' ${COMPREPLY[@]+"${COMPREPLY[@]}"} ))"
 assert_eq 'an IPv6 destination starting with :: is still offered' "$v6_out" '::1|'
+printf 'Host +bastion\n' >> "${home}/.ssh/config"
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+plus_out="$( ( export HOME="$cfg_home"; COMP_WORDS=(cssh '+'); COMP_CWORD=1; COMPREPLY=(); _init_ssh_host_complete; printf '%s|' ${COMPREPLY[@]+"${COMPREPLY[@]}"} ))"
+assert_eq 'an alias that starts with + is still offered by the shared completer' "$plus_out" '+bastion|'
 assert_eq 'the shared completer offers only the safe host' "$shared_out" 'shareddash|'
 if [[ -e "$shared_marker" ]]; then fail_case 'the shared completer ran a command substitution from a Host name'; else pass_case 'the shared completer ran no command substitution from a Host name'; fi
 # Many hosts: the completer makes one pass, not a quadratic one (5000 names, nothing matching).
