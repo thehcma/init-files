@@ -1845,7 +1845,12 @@ function applypatch()
 # profiles (macOS only; see browser_profile). chrome and edge below preset the browser.
 function browser_profile()
 {
-    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile" "$@"
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py=""
+    # The recorded python3 (the tool-path contract), not whatever the PATH resolves to.
+    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+        py="$init_tool_python3"
+    fi
+    BROWSER_PROFILE_PYTHON3="$py" "${dir}/browser_profile" "$@"
 }
 
 # Adds the lines "$@" (a command) prints that start with $cur, ignoring case, to COMPREPLY: each
@@ -1857,6 +1862,11 @@ function _init_files_browser_profile_reply()
     # Escaped one character at a time: pattern substitution treats quotes, backslashes and & in the
     # replacement differently across Bash 3.2, 4.x compat levels and 5.2+, so it is not used here.
     local sq="'" bs=$'\\' dq='"' dollar='$' bt='`' ch out i
+    # Completion runs the same script, so it gets the same verified recorded python3 as a command.
+    local py=""
+    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+        py="$init_tool_python3"
+    fi
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         line="${line:${#keep}}"
@@ -1885,7 +1895,21 @@ function _init_files_browser_profile_reply()
                 ;;
             *) COMPREPLY+=("$(printf '%q' "$line")") ;;
         esac
-    done < <("$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
+    done < <(BROWSER_PROFILE_PYTHON3="$py" "$@" 2> /dev/null | awk -v p="$cur" 'tolower(substr($0, 1, length(p))) == tolower(p)')
+}
+
+# Sets kind (the caller's local) for the word in cur: r = a redirection with its target attached or
+# a descriptor duplication (2>&1), R = a bare redirection operator whose target is the next word,
+# empty = an ordinary word. Reads cur / redir of its caller.
+function _init_files_bp_word_kind()
+{
+    kind=""
+    [[ "$redir" -eq 1 ]] || return 0
+    if [[ "$cur" =~ ^[0-9]*(\&\>\>|\&\>|\>\>|\>\||\<\<\<|\<\<|\<\>|\>|\<)$ ]]; then
+        kind=R
+    else
+        kind=r
+    fi
 }
 
 # Completion for browser_profile / chrome / edge: the actions first, then (after open / rename /
@@ -1894,8 +1918,8 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}"
-    local -a words=() pos=()
+    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}" sepmark=$'\001' redir=0 kind=
+    local -a words=() kinds=() pos=()
     local list=""
 
     COMPREPLY=()
@@ -1915,13 +1939,35 @@ function _init_files_browser_profile_complete()
             started=1
         elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
             if [[ "$started" -eq 1 ]]; then
+                _init_files_bp_word_kind
                 words+=("$cur")
+                kinds+=("$kind")
                 cur=""
                 started=0
                 lastbreak=0
+                redir=0
             fi
+        elif [[ -z "$q" && ( "$c" == ';' || "$c" == '&' || "$c" == '|' || "$c" == '(' || "$c" == ')' ) ]] \
+            && ! { [[ "$c" == '&' || "$c" == '|' ]] && [[ "${line:i-1:1}" == '>' || "${line:i-1:1}" == '<' || "${line:i+1:1}" == '>' ]] && ((i > 0)); }; then
+            # An unquoted, unescaped control operator ends the simple command, whether or not blanks
+            # surround it (`ls; chrome`, `(chrome`). It becomes a marker word no typed word can equal
+            # (an escaped one never gets here: the backslash branch above takes it).
+            if [[ "$started" -eq 1 ]]; then
+                _init_files_bp_word_kind
+                words+=("$cur")
+                kinds+=("$kind")
+            fi
+            words+=("$sepmark")
+            kinds+=("")
+            cur=""
+            started=0
+            lastbreak=0
+            redir=0
         else
             [[ "$c" == '"' || "$c" == "'" ]] && q="$c"
+            # An unquoted, unescaped < or > (and the & / | that only reach here inside a
+            # redirection) makes the word a redirection; an escaped one never gets here.
+            [[ -z "$q" && ( "$c" == '<' || "$c" == '>' || "$c" == '&' || "$c" == '|' ) ]] && redir=1
             cur+="$c"
             started=1
             # Readline breaks the word at an UNescaped break character only (an escaped one, as in
@@ -1931,10 +1977,24 @@ function _init_files_browser_profile_complete()
             fi
         fi
     done
+    # Only the current simple command matters: after `true && edge open me<TAB>` the command is
+    # `edge`, not COMP_WORDS[0]. The words after the last control-operator marker are kept.
+    for ((i = ${#words[@]} - 1; i >= 0; i--)); do
+        if [[ "${words[i]}" == "$sepmark" ]]; then
+            words=("${words[@]:i+1}")
+            kinds=("${kinds[@]:i+1}")
+            break
+        fi
+    done
     [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
+    [[ ${#words[@]} -gt 0 ]] && cmd="${words[0]}"
     [[ "$cmd" == edge ]] && { browser=edge; other=chrome; }
     for ((i = 1; i < ${#words[@]}; i++)); do
         w="${words[i]}"
+        # A redirection is not an argument (kinds were set where escapes were still known): `r` is
+        # whole (`2>&1`, `>out`), `R` a bare operator (`>`, `&>`) that takes the next word as target.
+        if [[ "${kinds[i]:-}" == R ]]; then i=$((i + 1)); continue; fi
+        [[ "${kinds[i]:-}" == r ]] && continue
         case "$w" in
             --chrome) browser=chrome; other=edge ;;
             --edge) browser=edge; other=chrome ;;
