@@ -377,7 +377,7 @@ complete_for()
     printf '%s\n' "${COMPREPLY[@]:-}"
 }
 
-assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
+assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete add-search help '
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
 assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
@@ -1612,5 +1612,57 @@ for q in '"' "'" ''; do
     assert_eq "a name with \$( ) completes to itself in the [${q}] context" "$got" 'Cost $(touch PWNED)'
     if [[ ! -e "${work}/PWNED" ]]; then pass_case "and nothing ran in the [${q}] context"; else fail_case "and nothing ran in the [${q}] context"; fi
 done
+
+assert_contains 'add-search completes its options' "$(complete_for edge add-search -- | tr '\n' ' ')" '--opensearch'
+# --- add-search: a keyword engine in every profile's Web Data ---------------------------------
+rm -f "${work}/running" "${work}/other-pid"
+# Earlier sections rename / delete Edge profiles: start from a known list again.
+write_state "$edge_root" 'Default|Edge Home|me.work@corp.test'
+wd="${edge_root}/Default/Web Data"
+rm -f "$wd" "${wd}.init-files.bak"
+python3 -I - "$wd" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name VARCHAR NOT NULL, keyword VARCHAR NOT NULL, favicon_url VARCHAR NOT NULL, url VARCHAR NOT NULL, safe_for_autoreplace INTEGER, originating_url VARCHAR, date_created INTEGER DEFAULT 0, usage_count INTEGER DEFAULT 0, input_encodings VARCHAR, suggest_url VARCHAR, prepopulate_id INTEGER DEFAULT 0, created_by_policy INTEGER DEFAULT 0, last_modified INTEGER DEFAULT 0, sync_guid VARCHAR, alternate_urls VARCHAR)")
+c.execute("INSERT INTO keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) VALUES (2, 'Bing', 'bing.com', '', 'https://bing/?q={searchTerms}', 1)")
+c.commit()
+PY
+kwq() { sqlite3 "$wd" "$1"; }
+run --edge add-search --all --name Bunnify --url 'http://127.0.0.1:8000/search/?q={searchTerms}' --suggest-url 'http://127.0.0.1:8000/s?q={searchTerms}' --keyword b --yes
+assert_exit_0 'add-search --all adds the engine' "$rc"
+assert_eq 'the row is a plain engine with the URL' "$(kwq "select short_name||'|'||url||'|'||prepopulate_id||'|'||created_by_policy from keywords where keyword='b'")" 'Bunnify|http://127.0.0.1:8000/search/?q={searchTerms}|0|0'
+assert_eq 'the id follows the highest one' "$(kwq "select id from keywords where keyword='b'")" '3'
+assert_eq 'a backup of Web Data is kept' "$([[ -f "${wd}.init-files.bak" ]] && echo yes)" 'yes'
+run --edge add-search --all --name Bunnify --url 'http://127.0.0.1:8000/search/?q={searchTerms}' --suggest-url 'http://127.0.0.1:8000/s?q={searchTerms}' --keyword b --yes
+assert_exit_0 'a second run succeeds' "$rc"
+assert_contains 'and says it is up to date' "$out" 'already up to date'
+assert_eq 'and adds no second row' "$(kwq "select count(*) from keywords where keyword='b'")" '1'
+run --edge add-search Default --name Bunnify2 --url 'http://h/?q={searchTerms}' --keyword b --yes
+assert_exit_0 'a changed URL updates the row' "$rc"
+assert_eq 'the row now has the new name' "$(kwq "select short_name from keywords where keyword='b'")" 'Bunnify2'
+run --edge add-search Default --name Evil --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
+assert_exit_nonzero 'a built-in keyword is refused' "$rc"
+assert_eq 'and the built-in row is untouched' "$(kwq "select short_name from keywords where keyword='bing.com'")" 'Bing'
+run --edge add-search Default --name X --url 'http://h/' --yes
+assert_exit_nonzero 'a URL without {searchTerms} is refused' "$rc"
+run --edge add-search Default --name X --url 'http://h/?q={searchTerms}' --keyword 'two words' --yes
+assert_exit_nonzero 'a keyword with a space is refused' "$rc"
+cat > "${work}/os.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Fromxml</ShortName>
+  <Url type="text/html" template="http://h/search/?q={searchTerms}"/>
+  <Url type="application/x-suggestions+json" template="http://h/sug/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os.xml" --yes
+assert_exit_0 '--opensearch reads name and URLs from the description' "$rc"
+assert_eq 'the keyword defaults to the lower-cased first word of the name' "$(kwq "select short_name||'|'||url||'|'||suggest_url from keywords where keyword='fromxml'")" 'Fromxml|http://h/search/?q={searchTerms}|http://h/sug/?q={searchTerms}'
+touch "${work}/running"
+argv 4242 '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+run --edge add-search Default --name Z --url 'http://h/?q={searchTerms}'
+assert_exit_nonzero 'without --yes and a terminal, a running browser is not closed' "$rc"
+assert_eq 'and nothing is added' "$(kwq "select count(*) from keywords where keyword='z'")" '0'
+rm -f "${work}/running" "${work}/argv-4242"
 
 test_summary

@@ -43,6 +43,15 @@ folder (Default, Profile 3, or the full path `list` prints). Everything after PR
                            when it exits, so it must close entirely (all windows, every profile)
                            for the edit to stick. If it cannot be closed, the tool opens the
                            browser's profile settings on that profile and says what to click
+  add-search (PROFILE | --all) (--opensearch URL | --name NAME --url URL) [--keyword WORD]
+             [--suggest-url URL] [--yes]
+                           add (or update) a search engine in one profile, or in every profile of the
+                           browser. It shows up in the address bar as WORD + space (default keyword:
+                           the first word of NAME, lower case). URL holds {searchTerms}; --opensearch
+                           reads name and URLs from an OpenSearch description instead. It is NOT made
+                           the default (the browser guards that choice; set it in the browser's search
+                           settings). Closes the whole browser like rename (asks first), edits each
+                           profile's `Web Data` (backup: `Web Data.init-files.bak`), reopens it
   delete PROFILE [--yes]   remove a profile from the browser and move its folder to the Trash
                            (asks first; closes the whole browser like rename, then reopens it on
                            its last-used profile; never the Default profile)
@@ -59,6 +68,7 @@ Examples:
   chrome me@example.com https://github.com     # the profile signed in as me@example.com
   edge new me@brk.example --name "me @ BRK"
   browser_profile --edge list
+  edge add-search --all --opensearch http://127.0.0.1:8000/opensearch.xml --keyword b
 EOF
 }
 
@@ -455,6 +465,85 @@ elif mode == 'delete':
         left = sorted(existing, key=order)
         prof['last_used'] = 'Default' if 'Default' in existing else left[0]
     write_json(ls_path, ls)
+
+elif mode == 'addsearch':
+    # Add (or update) a non-default search engine in profile DIR (argv[3]): NAME, KEYWORD, URL,
+    # SUGGEST (argv[4:8]; SUGGEST may be empty). Edits the `keywords` table of that profile's
+    # `Web Data`; the browser fills in the integrity hash itself on its next start, and keeps the
+    # row (verified on Edge). The default engine is NOT touched: the browser guards that choice with
+    # a MAC it resets on tamper. Exit 0 changed; 10 already up to date; 11 the keyword belongs to a
+    # built-in engine (not touched); 1 no usable Web Data.
+    import sqlite3, time, uuid
+    d, name, kw, url, suggest = sys.argv[3:8]
+    wd = os.path.join(root, d, 'Web Data')
+    if not os.path.isfile(wd):
+        sys.exit(1)
+    bak = wd + '.init-files.bak'
+    bfd, btmp = tempfile.mkstemp(dir=os.path.dirname(wd), prefix='.bpbak.')
+    try:
+        os.fchmod(bfd, 0o600)
+        with os.fdopen(bfd, 'wb') as dst, open(wd, 'rb') as src:
+            dst.write(src.read())
+        os.replace(btmp, bak)
+    except BaseException:
+        if os.path.exists(btmp):
+            os.unlink(btmp)
+        raise
+    con = sqlite3.connect(wd, timeout=5)
+    try:
+        cols = [r[1] for r in con.execute('PRAGMA table_info(keywords)')]
+        if not {'id', 'short_name', 'keyword', 'url'} <= set(cols):
+            sys.exit(1)
+        # Chromium time: microseconds since 1601-01-01.
+        now = int((time.time() + 11644473600) * 1000000)
+        row = con.execute(
+            'SELECT id, short_name, url, COALESCE(suggest_url, \'\'), prepopulate_id, created_by_policy '
+            'FROM keywords WHERE keyword = ?', (kw,)).fetchone()
+        if row:
+            rid, rname, rurl, rsug, rpre, rpol = row
+            if rpre or rpol:
+                sys.exit(11)
+            if (rname, rurl, rsug) == (name, url, suggest):
+                sys.exit(10)
+            con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=? WHERE id=?',
+                        (name, url, suggest, now, rid))
+        else:
+            nid = (con.execute('SELECT MAX(id) FROM keywords').fetchone()[0] or 0) + 1
+            vals = {'id': nid, 'short_name': name, 'keyword': kw, 'favicon_url': '', 'url': url,
+                    'safe_for_autoreplace': 0, 'originating_url': '', 'date_created': now,
+                    'usage_count': 0, 'input_encodings': 'UTF-8', 'suggest_url': suggest,
+                    'prepopulate_id': 0, 'created_by_policy': 0, 'last_modified': now,
+                    'sync_guid': str(uuid.uuid4()), 'alternate_urls': '[]'}
+            use = [c for c in cols if c in vals]
+            con.execute('INSERT INTO keywords (%s) VALUES (%s)' % (','.join(use), ','.join('?' * len(use))),
+                        [vals[c] for c in use])
+        con.commit()
+    finally:
+        con.close()
+
+elif mode == 'opensearch':
+    # Read an OpenSearch description (file argv[3]) and print NAME, SEARCH-URL, SUGGEST-URL, one per
+    # line, with {searchTerms} as the placeholder. Exit 1 when it holds no text/html search URL.
+    import xml.etree.ElementTree as ET
+    try:
+        tree = ET.parse(sys.argv[3]).getroot()
+    except Exception:
+        sys.exit(1)
+    def local(t):
+        return t.rsplit('}', 1)[-1]
+    nm, su, sg = '', '', ''
+    for el in tree.iter():
+        if local(el.tag) == 'ShortName' and not nm:
+            nm = (el.text or '').strip()
+        elif local(el.tag) == 'Url':
+            t, tpl = el.get('type', ''), el.get('template', '')
+            if t == 'text/html' and not su:
+                su = tpl
+            elif t == 'application/x-suggestions+json' and not sg:
+                sg = tpl
+    if not su or not nm:
+        sys.exit(1)
+    print(clean(nm)); print(clean(su)); print(clean(sg))
 
 elif mode == 'owns':
     # Is process PID (argv[3]) the instance on this data directory? True argument boundaries come
@@ -1369,6 +1458,104 @@ bp_do_delete()
     fi
 }
 
+bp_add_names=()
+bp_add_args=()
+bp_add_changed=0
+bp_add_state=0
+bp_do_add_search()
+{
+    local d rc
+    bp_add_changed=0
+    for d in "${bp_add_names[@]}"; do
+        rc=0
+        bp_py addsearch "$d" "${bp_add_args[@]}" || rc=$?
+        case "$rc" in
+            0) bp_add_changed=$((bp_add_changed + 1)); bp_ok "${d}: added \"${bp_add_args[0]}\" (keyword ${bp_add_args[1]})" ;;
+            10) bp_note "${d}: already up to date" ;;
+            11) init_files_warn "${d}: the keyword ${bp_add_args[1]} belongs to a built-in or policy engine; left alone" ; bp_add_state=1 ;;
+            *) init_files_warn "${d}: no usable Web Data (never opened?); skipped"; bp_add_state=1 ;;
+        esac
+    done
+}
+
+bp_cmd_add_search()
+{
+    local -a targets=()
+    local all=0 name="" url="" suggest="" keyword="" osurl="" dir tmp
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            --yes) bp_assume_yes=1 ;;
+            --all) all=1 ;;
+            --name) [[ $# -ge 2 ]] || init_files_die "add-search: --name needs a value"; name="$2"; shift ;;
+            --url) [[ $# -ge 2 ]] || init_files_die "add-search: --url needs a value"; url="$2"; shift ;;
+            --suggest-url) [[ $# -ge 2 ]] || init_files_die "add-search: --suggest-url needs a value"; suggest="$2"; shift ;;
+            --keyword) [[ $# -ge 2 ]] || init_files_die "add-search: --keyword needs a value"; keyword="$2"; shift ;;
+            --opensearch) [[ $# -ge 2 ]] || init_files_die "add-search: --opensearch needs a URL"; osurl="$2"; shift ;;
+            -h | --help) bp_usage; exit 0 ;;
+            --) shift; targets+=("$@"); break ;;
+            -*) init_files_die "add-search: unknown option: $1" ;;
+            *) targets+=("$1") ;;
+        esac
+        shift
+    done
+    if [[ "$all" -eq 1 ]]; then
+        [[ ${#targets[@]} -eq 0 ]] || init_files_die "add-search: give a PROFILE or --all, not both"
+    else
+        [[ ${#targets[@]} -eq 1 ]] || init_files_die "usage: browser_profile add-search (PROFILE | --all) (--opensearch URL | --name NAME --url URL) [--keyword WORD]"
+    fi
+    if [[ -n "$osurl" ]]; then
+        [[ -z "$name$url$suggest" ]] || init_files_die "add-search: --opensearch replaces --name / --url / --suggest-url"
+        command -v curl > /dev/null 2>&1 || init_files_die "add-search: curl not found (needed for --opensearch)"
+        tmp="$(mktemp)"
+        if ! curl -fsS --max-time 10 -o "$tmp" "$osurl"; then
+            rm -f "$tmp"
+            init_files_die "add-search: could not fetch ${osurl}"
+        fi
+        { IFS= read -r name && IFS= read -r url && IFS= read -r suggest; } < <(bp_py opensearch "$tmp") || true
+        rm -f "$tmp"
+        [[ -n "$name" && -n "$url" ]] || init_files_die "add-search: ${osurl} is not an OpenSearch description with a text/html search URL"
+    fi
+    [[ -n "$name" && -n "$url" ]] || init_files_die "add-search: give --opensearch URL, or --name and --url"
+    [[ "$url" == *'{searchTerms}'* ]] || init_files_die "add-search: the URL must contain {searchTerms}"
+    [[ -z "$suggest" || "$suggest" == *'{searchTerms}'* ]] || init_files_die "add-search: the suggestions URL must contain {searchTerms}"
+    case "$url$suggest" in *$'\t'* | *$'\n'*) init_files_die "add-search: a URL holds a tab or newline" ;; esac
+    if [[ -z "$keyword" ]]; then
+        keyword="$(printf '%s' "${name%% *}" | tr '[:upper:]' '[:lower:]')"
+    fi
+    [[ "$keyword" =~ ^[A-Za-z0-9@._+-]+$ ]] || init_files_die "add-search: the keyword must be one word of letters, digits and @ . _ + - (got: ${keyword})"
+    bp_lock
+    bp_require_data
+    bp_add_names=()
+    if [[ "$all" -eq 1 ]]; then
+        while IFS=$'\t' read -r dir _; do
+            [[ -f "${bp_root}/${dir}/Web Data" ]] && bp_add_names+=("$dir")
+        done < <(bp_py list)
+    else
+        bp_add_names+=("$(bp_resolve "${targets[0]}")")
+    fi
+    [[ ${#bp_add_names[@]} -gt 0 ]] || init_files_die "add-search: no ${bp_app} profile with a Web Data file"
+    bp_add_args=("$name" "$keyword" "$url" "$suggest")
+    bp_fd=2
+    bp_step "Add search engine to ${#bp_add_names[@]} ${bp_app} profile(s)"
+    bp_field name "$name"
+    bp_field keyword "$keyword"
+    bp_field url "$url"
+    bp_fd=1
+    bp_add_state=0
+    local rc=0
+    bp_with_browser_closed "" bp_do_add_search || rc=$?
+    case "$rc" in
+        0) ;;
+        3) init_files_die "nothing changed: pass --yes to close ${bp_app} and edit its profiles" ;;
+        4) bp_warn "${bp_app} could not be reopened: start it yourself" ;;
+        *) init_files_die "add-search did not complete (code ${rc}; see above); ${bp_app} was reopened if it had been running" ;;
+    esac
+    bp_ok "done: ${bp_add_changed} profile(s) changed. Type \"${keyword} \" in the address bar; make it the default in the browser's search settings if you want"
+    [[ "$bp_add_state" -eq 0 ]] || exit 1
+}
+
 bp_cmd_delete()
 {
     local -a args=()
@@ -1464,6 +1651,7 @@ bp_main()
         new) shift; bp_cmd_new "$@" ;;
         rename) shift; bp_cmd_rename "$@" ;;
         delete) shift; bp_cmd_delete "$@" ;;
+        add-search) shift; bp_cmd_add_search "$@" ;;
         open) shift; bp_cmd_open "$@" ;;
         help) bp_usage ;;
         *) bp_cmd_open "$@" ;;

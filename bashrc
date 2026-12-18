@@ -1938,7 +1938,7 @@ function _init_files_browser_profile_complete()
         case "$w" in
             --chrome) browser=chrome; other=edge ;;
             --edge) browser=edge; other=chrome ;;
-            --name | --wait) i=$((i + 1)) ;;
+            --name | --wait | --url | --suggest-url | --keyword | --opensearch) i=$((i + 1)) ;;
             -*) ;;
             *) pos+=("$w") ;;
         esac
@@ -1961,7 +1961,7 @@ function _init_files_browser_profile_complete()
             if [[ "$cur" == -* ]]; then
                 list='--chrome --edge --help'
             else
-                list='list new rename open delete help'
+                list='list new rename open delete add-search help'
             fi
             ;;
         list) list='--accounts --complete --chrome --edge' ;;
@@ -1987,6 +1987,13 @@ function _init_files_browser_profile_complete()
                 _init_files_browser_profile_reply "$script" "--$browser" list --complete
             elif [[ ${#pos[@]} -eq 2 ]]; then
                 _init_files_browser_profile_reply "$script" "--$browser" list --accounts
+            fi
+            ;;
+        add-search)
+            if [[ "$cur" == -* ]]; then
+                list='--all --opensearch --name --url --suggest-url --keyword --yes --chrome --edge'
+            elif [[ "$prev" != --* && ${#pos[@]} -eq 1 ]]; then
+                _init_files_browser_profile_reply "$script" "--$browser" list --complete
             fi
             ;;
         open)
