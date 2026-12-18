@@ -289,6 +289,11 @@ run list
 assert_contains 'the new profile is listed with its account and chosen name' "$out" 'fresh @ corp'
 assert_contains 'the signed-in profile lives in its email-named folder' "$out" "${chrome_root}/fresh+tag@corp.test"
 assert_contains 'the new profile carries the account' "$out" 'fresh+tag@corp.test'
+# A non-ASCII address is encoded per UTF-8 byte (é is C3 A9), whatever locale the caller has.
+touch "${work}/simulate-signin"
+: > "${work}/open.log"
+LC_ALL=en_US.UTF-8 run new 'josé@corp.test' --name "jose" --wait 6 --yes
+assert_contains 'a non-ASCII email is percent-encoded byte by byte' "$(cat "${work}/open.log")" 'Email=jos%C3%A9%40corp.test'
 
 # --- output: a line per step, fields and commands on their own lines; colour only when asked ---
 run new ui-check@corp.test --name "ui @ corp" --no-signin

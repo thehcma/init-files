@@ -676,8 +676,12 @@ bp_move_new()
 # True when a main process of this bundle belongs to another data directory.
 bp_other_instance_running()
 {
-    local all mine
-    all="$(bp_main_pids | wc -l | tr -d ' ')"
+    local all mine out rc=0
+    # A pgrep that fails (exit 2+) is not "no other instance": the answer decides whether an
+    # app-wide AppleScript quit is safe, so an unknown owner counts as another instance.
+    out="$(pgrep -u "$(id -u)" -f "$bp_main_pattern" 2>/dev/null)" || rc=$?
+    ((rc > 1)) && return 0
+    all="$(printf '%s' "$out" | grep -c . || true)"
     mine="$(bp_pids | wc -l | tr -d ' ')"
     [[ "$all" -gt "$mine" ]]
 }
@@ -764,18 +768,24 @@ bp_quit_browser()
     bp_wait_gone "$wait_s"
 }
 
-# Percent-encodes the characters that can occur in an email.
+# Percent-encodes everything but the unreserved characters, one UTF-8 byte at a time: the
+# subshell's C locale makes ${s:i:1} and printf '%d' work on bytes, so a non-ASCII address is not
+# cut into characters and mangled.
 bp_urlencode()
 {
-    local s="$1" out="" c i
-    for ((i = 0; i < ${#s}; i++)); do
-        c="${s:i:1}"
-        case "$c" in
-            [A-Za-z0-9._~-]) out+="$c" ;;
-            *) out+="$(printf '%%%02X' "'$c")" ;;
-        esac
-    done
-    printf '%s' "$out"
+    (
+        LC_ALL=C
+        s="$1"
+        out=""
+        for ((i = 0; i < ${#s}; i++)); do
+            c="${s:i:1}"
+            case "$c" in
+                [A-Za-z0-9._~-]) out+="$c" ;;
+                *) out+="$(printf '%%%02X' "'$c")" ;;
+            esac
+        done
+        printf '%s' "$out"
+    )
 }
 
 # Resolves QUERY to one profile directory on stdout, or dies with what is ambiguous / missing.
