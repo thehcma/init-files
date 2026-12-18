@@ -2231,6 +2231,11 @@ function cache_ssh
 
     if [[ $agent_rc -eq 2 ]]; then
         if _init_is_darwin; then
+            if [[ $check_only -eq 1 ]]; then
+                # --check only looks: it must not start an agent (which could load keys without a lifetime).
+                echo "SSH key not cached (no ssh-agent running): $key" >&2
+                return 1
+            fi
             if [[ -z "$ssh_agent_cmd" ]]; then
                 echo "ERROR: cache_ssh: ssh-agent not found" >&2
                 return 1
@@ -2243,9 +2248,13 @@ function cache_ssh
                 "$ssh_add_cmd" -l &>/dev/null
                 agent_rc=$?
             fi
+            if [[ $agent_rc -eq 2 && $check_only -eq 1 ]]; then
+                echo "SSH key not cached (no ssh-agent running): $key" >&2
+                return 1
+            fi
             if [[ $agent_rc -eq 2 ]]; then
                 if type start_agent > /dev/null 2>&1; then
-                    start_agent
+                    start_agent --no-add
                 elif [[ -n "$ssh_agent_cmd" ]]; then
                     eval "$("$ssh_agent_cmd" -s)" > /dev/null
                 else
@@ -2271,7 +2280,7 @@ function cache_ssh
         key_loaded=1
     fi
 
-    if [[ $refresh -eq 1 && $key_loaded -eq 1 ]]; then
+    if [[ $refresh -eq 1 && $key_loaded -eq 1 && $check_only -eq 0 ]]; then
         echo "Removing cached key before refresh: $key"
         "$ssh_add_cmd" -d "$key" >/dev/null 2>&1
         key_loaded=0
@@ -6935,6 +6944,17 @@ function init_files_doctor()
         fi
     fi
 
+    # 5a) gh token that only works anonymously (the headless case never shows the fetch-time warning)
+    if declare -F _init_files_gh_state_path > /dev/null 2>&1 \
+        && [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]] \
+        && [[ -e "$(_init_files_gh_state_path gh-anon-fallback)" ]]; then
+        if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+            _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback; private remotes will fail: unset the exported GH_TOKEN / GITHUB_TOKEN (it overrides gh's saved login) or replace it"
+        else
+            _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback (token rejected, expired or not authorised); private remotes will fail: gh auth status; gh auth login"
+        fi
+    fi
+
     # 5b) macOS Local Network grant (cesh / cmsh depend on it)
     if declare -F init_files_local_network_probe > /dev/null 2>&1 && _init_is_darwin; then
         local ln_rc=0 ln_log
@@ -8864,7 +8884,7 @@ _init_files_deploy_drift_reasons()
 # account) can offer switching back to the one that worked.
 _init_files_probe_origin_main()
 {
-    local dir="${1:-}" git_bin="${2:-}" label="${3:-}" remote_head is_https=0
+    local dir="${1:-}" git_bin="${2:-}" label="${3:-}" remote_head is_https=0 git_result=""
 
     [[ -n "$dir" && -d "$dir/.git" ]] || return 1
     if [[ -z "$git_bin" || ! -x "$git_bin" ]]; then
@@ -8877,8 +8897,9 @@ _init_files_probe_origin_main()
 
     if type _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host; then
         is_https=1
+        git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
         remote_head=$(
-            _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
+            INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
                 | awk '{ print $1; exit }'
         )
     else
@@ -8888,10 +8909,14 @@ _init_files_probe_origin_main()
                 | awk '{ print $1; exit }'
         )
     fi
-    [[ -n "$remote_head" ]] || return 1
-    if [[ $is_https -eq 1 && -n "$label" ]] && type _init_files_record_gh_account > /dev/null 2>&1; then
-        _init_files_record_gh_account "$label"
+    if [[ -z "$remote_head" ]]; then
+        [[ -z "$git_result" ]] || rm -f "$git_result"
+        return 1
     fi
+    if [[ $is_https -eq 1 && -n "$label" ]] && type _init_files_record_gh_account > /dev/null 2>&1; then
+        _init_files_record_gh_account "$label" "$git_result"
+    fi
+    [[ -z "$git_result" ]] || rm -f "$git_result"
     printf '%s\n' "$remote_head"
 }
 
@@ -9464,15 +9489,20 @@ function refresh_init_config()
     }
     echo "refresh_init_config: checking $origin"
     if [[ "$origin" == https://* ]] && type _init_files_git_https > /dev/null 2>&1; then
-        _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
+        local git_result
+        git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
+        INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
             '+refs/heads/main:refs/remotes/origin/main' || {
             echo "refresh_init_config: fetch failed" >&2
-            _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
-                && _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
-                    '+refs/heads/main:refs/remotes/origin/main' \
-                || return 1
+            if ! _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
+                || ! INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
+                    '+refs/heads/main:refs/remotes/origin/main'; then
+                [[ -z "$git_result" ]] || rm -f "$git_result"
+                return 1
+            fi
         }
-        type _init_files_record_gh_account > /dev/null 2>&1 && _init_files_record_gh_account 'private-config'
+        type _init_files_record_gh_account > /dev/null 2>&1 && _init_files_record_gh_account 'private-config' "$git_result"
+        [[ -z "$git_result" ]] || rm -f "$git_result"
     elif ! GIT_TERMINAL_PROMPT=0 "$git_bin" -C "$dir" fetch --quiet origin \
         '+refs/heads/main:refs/remotes/origin/main'; then
         echo "refresh_init_config: fetch failed" >&2
@@ -9711,7 +9741,7 @@ function refresh_init_files()
     local tools_file="${init_files_tools_file:-${XDG_CONFIG_HOME:-$HOME/.config}/init-files/tools.${init_files_host:-$(hostname -s 2>/dev/null || echo host)}}"
     local needs_reload=0
     local remote_head local_short remote_short
-    local reply fetch_err fetch_err_file fetch_ok
+    local reply fetch_err fetch_err_file fetch_ok git_result=""
     local skip_provision=0
     local orig_args=("$@")
     while [[ $# -gt 0 ]]; do
@@ -9933,20 +9963,22 @@ function refresh_init_files()
         fetch_err_file="${TMPDIR:-/tmp}/init-files-fetch.err.$$"
         if [[ $github_https -eq 1 ]]; then
             fetch_ok=0
-            if _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
+            git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
+            if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                 fetch_ok=1
             elif type _init_files_ensure_github_https_creds > /dev/null 2>&1; then
                 # Helper may be missing/stale; re-point at gh and retry once.
                 git config --global --unset-all credential.https://github.com.helper 2>/dev/null || true
                 _init_files_ensure_github_https_creds
                 : > "$fetch_err_file"
-                if _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
+                if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                     fetch_ok=1
                 fi
             fi
             if [[ $fetch_ok -eq 1 ]] && type _init_files_record_gh_account > /dev/null 2>&1; then
-                _init_files_record_gh_account 'init-files'
+                _init_files_record_gh_account 'init-files' "$git_result"
             fi
+            [[ -z "$git_result" ]] || rm -f "$git_result"
         else
             fetch_ok=0
             if "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
@@ -13800,9 +13832,12 @@ fi
 if ! _init_is_darwin; then
 ###### Linux functions
 
+# start_agent [--no-add]: starts ssh-agent and, unless --no-add, loads the default keys with a bare ssh-add
+# (the login-time behaviour). cache_ssh passes --no-add: it adds only the key it was asked for, with a lifetime.
 function start_agent
 {
-    local agent_cmd add_cmd
+    local agent_cmd add_cmd add_default=1
+    if [[ "${1:-}" == --no-add ]]; then add_default=0; fi
 
     if [[ "$OSTYPE" == "darwin"* ]]; then
         return
@@ -13829,7 +13864,7 @@ function start_agent
     chmod 600 "${ssh_env}"
     # shellcheck disable=SC1090
     . "${ssh_env}" > /dev/null
-    "$add_cmd"
+    if [[ $add_default -eq 1 ]]; then "$add_cmd"; fi
 }
 
 function startvnc()
@@ -14278,13 +14313,17 @@ _init_files_read_recorded_gh_account()
 }
 
 # Best-effort; never fails the caller's flow when gh/account info is unavailable.
+# Usage: _init_files_record_gh_account LABEL [GIT-RESULT-FILE]
 _init_files_record_gh_account()
 {
     local label="${1:-}" path dir account
 
     [[ -n "$label" ]] || return 0
-    # The last HTTPS success was anonymous (gh's token was rejected): the active account did not reach this remote.
-    [[ ! -e "$(_init_files_gh_state_path gh-anon-fallback)" ]] || return 0
+    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then the
+    # active account did not reach this remote, so it is not recorded as the one that did.
+    # A result file that was supplied must say "auth": empty or unreadable (the write failed, or the call was
+    # not through gh's token) is not evidence that the active account reached the remote. No file: as before.
+    if [[ -n "${2:-}" ]] && [[ ! -r "$2" || "$(cat "$2" 2> /dev/null)" != auth ]]; then return 0; fi
     account="$(_init_files_gh_active_account 2>/dev/null || true)"
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
@@ -14358,6 +14397,15 @@ _init_files_is_github_https_host()
 }
 
 
+# Reports how a _init_files_git_https call authenticated, for the caller that asked
+# (INIT_FILES_GIT_RESULT_FILE=<file>): "auth" with gh's token, "anon" after the anonymous retry. Per call, so it
+# survives command substitutions and cannot be changed by a concurrent refresh.
+_init_files_git_result()
+{
+    if [[ -n "${INIT_FILES_GIT_RESULT_FILE:-}" ]]; then printf '%s\n' "$1" > "$INIT_FILES_GIT_RESULT_FILE" 2> /dev/null || true; fi
+    return 0
+}
+
 # Per-host state file NAME.<host key> under the init-files state dir (an NFS-shared home must not let one
 # host's state stand for another's; the key is the same one _init_files_gh_account_stamp_path uses).
 _init_files_gh_state_path()
@@ -14402,6 +14450,24 @@ _init_files_git_url_has_credentials()
     return 1
 }
 
+# True when the git command line targets github.com (a URL argument, or the origin URL of a -C clone). Only such
+# calls say anything about gh's token, so only they touch the anonymous-fallback marker.
+_init_files_git_targets_github()
+{
+    local git_bin="$1" dir="" prev="" a url
+    shift
+    for a in "$@"; do
+        [[ "$prev" == -C ]] && dir="$a"
+        [[ "$a" =~ ^https?://([^/@]+@)?github\.com[/:] ]] && return 0
+        prev="$a"
+    done
+    if [[ -n "$dir" ]]; then
+        url="$("$git_bin" -C "$dir" remote get-url origin 2> /dev/null || true)"
+        [[ "$url" =~ ^https?://([^/@]+@)?github\.com[/:] ]] && return 0
+    fi
+    return 1
+}
+
 # One warning when gh's saved token failed a fetch that then worked without credentials. At most once every
 # six hours per host, counted from a stamp file written only when the warning reached the terminal (callers
 # run this in command substitutions and discard stderr of a call that succeeded, so stderr alone proves
@@ -14439,7 +14505,8 @@ _init_files_warn_gh_token_unusable()
 _init_files_git_https()
 {
     local git_bin="$1"
-    local token gh_bin basic err_file retry_file rc=0 retry_rc=0
+    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0
+    _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
@@ -14462,7 +14529,9 @@ _init_files_git_https()
                 "$@" 2>"$err_file" || rc=$?
             if ((rc == 0)); then
                 cat "$err_file" >&2
-                rm -f "$err_file" "$(_init_files_gh_state_path gh-anon-fallback)"
+                rm -f "$err_file"
+                if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)"; fi
+                _init_files_git_result auth
                 return 0
             fi
             # Reads only: a push or any write must not be retried anonymously, and a diagnostic probe
@@ -14482,8 +14551,11 @@ _init_files_git_https()
                         cat "$retry_file" >&2
                         rm -f "$retry_file" "$err_file"
                         # Marks the last success as anonymous: callers must not record gh's (unusable) active account for this remote.
-                        retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
-                        if mkdir -p "${retry_file%/*}" 2> /dev/null; then : > "$retry_file" 2> /dev/null || true; fi
+                        if [[ $gh_target -eq 1 ]]; then
+                            retry_file="$(_init_files_gh_state_path gh-anon-fallback)"
+                            if mkdir -p "${retry_file%/*}" 2> /dev/null; then : > "$retry_file" 2> /dev/null || true; fi
+                        fi
+                        _init_files_git_result anon
                         _init_files_warn_gh_token_unusable
                         return 0
                     fi
@@ -14495,6 +14567,8 @@ _init_files_git_https()
             return "$rc"
         fi
     fi
+    # No gh token: nothing about a rejected one is left to report.
+    if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)" 2> /dev/null || true; fi
     GIT_TERMINAL_PROMPT=0 "$git_bin" "$@"
     return $?
 }

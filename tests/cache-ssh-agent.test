@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# cache_ssh / start_agent: --check never starts an agent, and the agent cache_ssh starts is not
+# filled with the default keys (a bare ssh-add adds them with no lifetime). Issue #53 item 1.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+stubs="${tmpdir}/stubs"
+home="${tmpdir}/home"
+log="${tmpdir}/calls.log"
+mkdir -p "$stubs" "${home}/.ssh"
+chmod 700 "${home}/.ssh"
+ssh-keygen -q -t ed25519 -N '' -C test -f "${home}/.ssh/id_test"
+
+# ssh-add: no agent reachable for -l (exit 2); every call is logged.
+cat > "${stubs}/ssh-add" << 'STUB'
+#!/usr/bin/env bash
+printf 'ssh-add %s\n' "$*" >> "${CALL_LOG}"
+if [[ "${1:-}" == -l && -s "${AGENT_LIST:-/nonexistent}" ]]; then cat "$AGENT_LIST"; exit 0; fi
+if [[ "${1:-}" == -l ]]; then echo "Could not open a connection to your authentication agent." >&2; exit 2; fi
+exit 0
+STUB
+# ssh-agent: logs, prints the usual environment lines.
+cat > "${stubs}/ssh-agent" << 'STUB'
+#!/usr/bin/env bash
+printf 'ssh-agent %s\n' "$*" >> "${CALL_LOG}"
+echo "SSH_AUTH_SOCK=/tmp/none; export SSH_AUTH_SOCK;"
+echo "echo Agent pid 1;"
+STUB
+chmod +x "${stubs}/ssh-add" "${stubs}/ssh-agent"
+
+# The program run in a child bash: the functions under test come from bashrc, the rest is stubbed.
+# shellcheck disable=SC2016  # expands in the child
+prog='
+OSTYPE="$FAKE_OSTYPE"
+_init_is_darwin() { [[ "$FAKE_OSTYPE" == darwin* ]]; }
+_init_is_termux() { return 1; }
+. "$ROOT/lib/interactive_input"
+eval "$(sed -n "/^function cache_ssh\$/,/^}\$/p;/^function start_agent\$/,/^}\$/p" "$ROOT/bashrc")"
+'
+
+child() # FAKE_OSTYPE then the commands
+{
+    local ostype="$1" cmds="$2"
+    : > "$log"
+    env -u SSH_AUTH_SOCK HOME="$home" PATH="${stubs}:${PATH}" CALL_LOG="$log" ROOT="$root" FAKE_OSTYPE="$ostype" \
+        ssh_env="${home}/.ssh/environment" \
+        bash -c "${prog} ${cmds}" > "${tmpdir}/out" 2> "${tmpdir}/err" < /dev/null
+}
+
+key="${home}/.ssh/id_test"
+
+printf '\n=== Linux: no agent running ===\n'
+rc=0; child linux-gnu "start_agent() { echo \"start_agent \$*\" >> \"\$CALL_LOG\"; return 0; }; cache_ssh -c \"$key\"" || rc=$?
+assert_eq '--check fails when no agent is running' "$rc" 1
+assert_not_contains '--check starts no agent' "$(cat "$log")" 'start_agent'
+if grep -qx 'ssh-add ' "$log"; then fail_case 'and calls no bare ssh-add'; else pass_case 'and calls no bare ssh-add'; fi
+assert_contains 'and says the key is not cached' "$(cat "${tmpdir}/err")" 'not cached'
+rc=0; child linux-gnu "start_agent() { echo \"start_agent \$*\" >> \"\$CALL_LOG\"; return 0; }; cache_ssh \"$key\"" || rc=$?
+assert_contains 'a real cache starts the agent without adding the default keys' "$(cat "$log")" 'start_agent --no-add'
+
+printf '\n=== start_agent ===\n'
+child linux-gnu 'start_agent --no-add' || true
+assert_contains '--no-add starts the agent' "$(cat "$log")" 'ssh-agent'
+assert_not_contains '--no-add runs no ssh-add' "$(cat "$log")" 'ssh-add'
+child linux-gnu 'start_agent' || true
+assert_contains 'the login-time call still loads the default keys' "$(cat "$log")" 'ssh-add'
+
+printf '\n=== macOS: no agent running ===\n'
+rc=0; child darwin25 "cache_ssh -c \"$key\"" || rc=$?
+assert_eq '--check fails when no agent is running' "$rc" 1
+assert_not_contains '--check starts no agent' "$(cat "$log")" 'ssh-agent'
+
+printf '\n=== --check never removes a cached key (--check --refresh) ===\n'
+fp="$(ssh-keygen -lf "${key}.pub" | awk '{ print $2 }')"
+printf '256 %s test (ED25519)\n' "$fp" > "${tmpdir}/agent.list"
+: > "$log"
+rc=0
+env HOME="$home" PATH="${stubs}:${PATH}" CALL_LOG="$log" ROOT="$root" FAKE_OSTYPE=linux-gnu SSH_AUTH_SOCK=/tmp/fake AGENT_LIST="${tmpdir}/agent.list" \
+    ssh_env="${home}/.ssh/environment" bash -c "${prog} cache_ssh -c -r \"$key\"" > /dev/null 2>&1 < /dev/null || rc=$?
+assert_eq 'a cached key still reports success with --check --refresh' "$rc" 0
+assert_not_contains 'and is not removed from the agent' "$(cat "$log")" 'ssh-add -d'
+: > "$log"
+env HOME="$home" PATH="${stubs}:${PATH}" CALL_LOG="$log" ROOT="$root" FAKE_OSTYPE=linux-gnu SSH_AUTH_SOCK=/tmp/fake AGENT_LIST="${tmpdir}/agent.list" \
+    ssh_env="${home}/.ssh/environment" bash -c "${prog} cache_ssh -r \"$key\"" > /dev/null 2>&1 < /dev/null || true
+assert_contains 'a plain --refresh still removes it first' "$(cat "$log")" 'ssh-add -d'
+
+test_summary

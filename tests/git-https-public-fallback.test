@@ -37,7 +37,7 @@ EOF
 cat > "${stubs}/git" << 'EOF'
 #!/usr/bin/env bash
 hdr=no
-if [[ "${*}" == *"remote get-url"* ]]; then [[ -f "${GIT_STUB_LOG}.cred" ]] && echo "https://user:tok@github.com/x/y.git" || echo "https://github.com/x/y.git"; exit 0; fi
+if [[ "${*}" == *"remote get-url"* ]]; then if [[ -f "${GIT_STUB_LOG}.cred" ]]; then echo "https://user:tok@github.com/x/y.git"; elif [[ -f "${GIT_STUB_LOG}.other" ]]; then echo "https://git.example.org/x/y.git"; else echo "https://github.com/x/y.git"; fi; exit 0; fi
 for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
 reset=no; for a in "$@"; do [[ "$a" == http.extraHeader= ]] && reset=yes; done
 printf 'git hdr=%s reset=%s askpass=%s %s\n' "$hdr" "$reset" "${GIT_ASKPASS:-none}" "$*" >> "${GIT_STUB_LOG}"
@@ -63,7 +63,7 @@ chmod +x "${stubs}/gh" "${stubs}/git"
 # The functions are loaded from bashrc inside a fresh bash, so no warning flag or stamp carries over. The state
 # directory is set explicitly: an exported XDG_STATE_HOME or init_files_state_dir would take precedence over HOME.
 # shellcheck disable=SC2016  # the single-quoted program is meant to expand in the child
-loadfns='eval "$(sed -n "/^_init_files_git_url_has_credentials()\$/,/^}\$/p;/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
+loadfns='eval "$(sed -n "/^_init_files_git_targets_github()\$/,/^}\$/p;/^_init_files_git_url_has_credentials()\$/,/^}\$/p;/^_init_files_git_result()\$/,/^}\$/p;/^_init_files_gh_state_path()\$/,/^}\$/p;/^_init_files_git_subcommand()\$/,/^}\$/p;/^_init_files_warn_gh_token_unusable()\$/,/^}\$/p;/^_init_files_git_https()\$/,/^}\$/p" "$1")";'
 statedir="${tmpdir}/state"
 marker="${statedir}/init-files/gh-anon-fallback.testhost"
 child_env() # extra VAR=value...; the common environment of every child
@@ -74,7 +74,7 @@ child_env() # extra VAR=value...; the common environment of every child
 
 run() # mode [VAR=value] [git args...]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
 {
-    local mode="$1" extra="${2:-}" gitargs="${3:-fetch origin main}"
+    local mode="$1" extra="${2:-}" gitargs="${3:--C /x fetch origin main}"
     : > "$log"; rm -rf "${tmpdir:?}/state"
     set +e
     child_env GIT_STUB_MODE="$mode" ${extra:+"$extra"} \
@@ -163,16 +163,51 @@ run public
 assert_contains 'the retry runs with GIT_ASKPASS=false' "$(sed -n 2p "$log")" 'askpass=false'
 assert_contains 'the first attempt is untouched' "$(sed -n 1p "$log")" 'askpass=none'
 if [[ -e "$marker" ]]; then pass_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; else fail_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; fi
-child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
 if [[ -e "$marker" ]]; then fail_case 'an authenticated success clears the marker'; else pass_case 'an authenticated success clears the marker'; fi
+# With no gh token at all nothing about a rejected one is left to report: the marker is cleared.
+mkdir -p "${marker%/*}"; : > "$marker"
+child_env GIT_STUB_MODE=valid GH_STUB_NO_TOKEN=1 bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "$marker" ]]; then fail_case 'a call without a gh token clears the anonymous-fallback marker'; else pass_case 'a call without a gh token clears the anonymous-fallback marker'; fi
+
+# Only a call that targets github.com says anything about gh's token: another host leaves the marker alone,
+# both ways (an anonymous success elsewhere does not set it, an authenticated one elsewhere does not clear it).
+rm -rf "${tmpdir:?}/state"; : > "${log}.other"
+run public
+if [[ -e "$marker" ]]; then fail_case 'an anonymous success against another host does not set the marker'; else pass_case 'an anonymous success against another host does not set the marker'; fi
+mkdir -p "${marker%/*}"; : > "$marker"
+child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "$marker" ]]; then pass_case 'an authenticated success against another host does not clear it'; else fail_case 'an authenticated success against another host does not clear it'; fi
+rm -f "${log}.other" "$marker"
+
+# The per-call result (INIT_FILES_GIT_RESULT_FILE): "anon" after the anonymous retry, "auth" with gh's token.
+resf="${tmpdir}/result"
+: > "$log"; rm -f "$resf"
+child_env INIT_FILES_GIT_RESULT_FILE="$resf" GIT_STUB_MODE=public bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'an anonymous success reports "anon" to the caller that asked' "$(cat "$resf" 2> /dev/null)" 'anon'
+rm -f "$resf"
+child_env INIT_FILES_GIT_RESULT_FILE="$resf" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'an authenticated success reports "auth"' "$(cat "$resf" 2> /dev/null)" 'auth'
+# Concurrent callers cannot change each other's answer: the result lives in the caller's own file.
+resg="${tmpdir}/result2"; rm -f "$resf" "$resg"
+child_env INIT_FILES_GIT_RESULT_FILE="$resf" GIT_STUB_MODE=public bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+child_env INIT_FILES_GIT_RESULT_FILE="$resg" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'an authenticated call in between does not turn the anonymous one into "auth"' "$(cat "$resf")" 'anon'
 # shellcheck disable=SC2016
-recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; _init_files_gh_active_account() { echo someone; }; _init_files_gh_account_stamp_path() { echo "$ACCT_FILE"; }; _init_files_record_gh_account lbl'
-: > "$marker" 2> /dev/null || { mkdir -p "${marker%/*}"; : > "$marker"; }
-child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
-if [[ -e "${tmpdir}/acct" ]]; then fail_case 'with the marker set the gh account is not recorded'; else pass_case 'with the marker set the gh account is not recorded'; fi
-rm -f "$marker"
-child_env ACCT_FILE="${tmpdir}/acct" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
-assert_contains 'without it the account is recorded as before' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
+recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; _init_files_gh_active_account() { echo someone; }; _init_files_gh_account_stamp_path() { echo "$ACCT_FILE"; }; _init_files_record_gh_account lbl "$RESULT_FILE"'
+rm -f "${tmpdir}/acct"
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resf" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'after an anonymous call the gh account is not recorded'; else pass_case 'after an anonymous call the gh account is not recorded'; fi
+rm -f "${tmpdir}/acct"; : > "${tmpdir}/empty-result"
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/empty-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an empty result file is not evidence: nothing is recorded'; else pass_case 'an empty result file is not evidence: nothing is recorded'; fi
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/missing-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an unreadable result file is not evidence either'; else pass_case 'an unreadable result file is not evidence either'; fi
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resg" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'after an authenticated call it is recorded' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
+rm -f "${tmpdir}/acct"
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'with no result file it is recorded as before' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
 
 printf '\n=== the warning: limited per host, counted only when it reached the terminal, wording for an exported token ===\n'
 rm -rf "${tmpdir:?}/state"; : > "$log"
