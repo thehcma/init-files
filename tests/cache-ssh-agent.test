@@ -63,7 +63,7 @@ printf '\n=== Linux: no agent running ===\n'
 rc=0; child linux-gnu "start_agent() { echo \"start_agent \$*\" >> \"\$CALL_LOG\"; return 0; }; cache_ssh -c \"$key\"" || rc=$?
 assert_eq '--check fails when no agent is running' "$rc" 1
 assert_not_contains '--check starts no agent' "$(cat "$log")" 'start_agent'
-assert_not_contains 'and calls no bare ssh-add' "$(cat "$log")" 'ssh-add  '
+if grep -qx 'ssh-add ' "$log"; then fail_case 'and calls no bare ssh-add'; else pass_case 'and calls no bare ssh-add'; fi
 assert_contains 'and says the key is not cached' "$(cat "${tmpdir}/err")" 'not cached'
 rc=0; child linux-gnu "start_agent() { echo \"start_agent \$*\" >> \"\$CALL_LOG\"; return 0; }; cache_ssh \"$key\"" || rc=$?
 assert_contains 'a real cache starts the agent without adding the default keys' "$(cat "$log")" 'start_agent --no-add'

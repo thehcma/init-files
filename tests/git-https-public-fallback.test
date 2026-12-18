@@ -165,6 +165,11 @@ assert_contains 'the first attempt is untouched' "$(sed -n 1p "$log")" 'askpass=
 if [[ -e "$marker" ]]; then pass_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; else fail_case 'an anonymous success leaves the marker callers use to skip recording the gh account'; fi
 child_env GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
 if [[ -e "$marker" ]]; then fail_case 'an authenticated success clears the marker'; else pass_case 'an authenticated success clears the marker'; fi
+# With no gh token at all nothing about a rejected one is left to report: the marker is cleared.
+mkdir -p "${marker%/*}"; : > "$marker"
+child_env GIT_STUB_MODE=valid GH_STUB_NO_TOKEN=1 bash -c "${loadfns} _init_files_git_https git fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "$marker" ]]; then fail_case 'a call without a gh token clears the anonymous-fallback marker'; else pass_case 'a call without a gh token clears the anonymous-fallback marker'; fi
+
 # The per-call result (INIT_FILES_GIT_RESULT_FILE): "anon" after the anonymous retry, "auth" with gh's token.
 resf="${tmpdir}/result"
 : > "$log"; rm -f "$resf"

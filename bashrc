@@ -6945,7 +6945,9 @@ function init_files_doctor()
     fi
 
     # 5a) gh token that only works anonymously (the headless case never shows the fetch-time warning)
-    if declare -F _init_files_gh_state_path > /dev/null 2>&1 && [[ -e "$(_init_files_gh_state_path gh-anon-fallback)" ]]; then
+    if declare -F _init_files_gh_state_path > /dev/null 2>&1 \
+        && declare -F _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host \
+        && [[ -e "$(_init_files_gh_state_path gh-anon-fallback)" ]]; then
         _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback (token rejected, expired or not authorised); private remotes will fail: gh auth status; gh auth login"
     fi
 
@@ -9488,10 +9490,12 @@ function refresh_init_config()
         INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
             '+refs/heads/main:refs/remotes/origin/main' || {
             echo "refresh_init_config: fetch failed" >&2
-            _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
-                && INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
-                    '+refs/heads/main:refs/remotes/origin/main' \
-                || { [[ -z "$git_result" ]] || rm -f "$git_result"; return 1; }
+            if ! _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
+                || ! INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
+                    '+refs/heads/main:refs/remotes/origin/main'; then
+                [[ -z "$git_result" ]] || rm -f "$git_result"
+                return 1
+            fi
         }
         type _init_files_record_gh_account > /dev/null 2>&1 && _init_files_record_gh_account 'private-config' "$git_result"
         [[ -z "$git_result" ]] || rm -f "$git_result"
@@ -14535,6 +14539,8 @@ _init_files_git_https()
             return "$rc"
         fi
     fi
+    # No gh token: nothing about a rejected one is left to report.
+    rm -f "$(_init_files_gh_state_path gh-anon-fallback)" 2> /dev/null || true
     GIT_TERMINAL_PROMPT=0 "$git_bin" "$@"
     return $?
 }
