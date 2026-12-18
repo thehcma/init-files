@@ -3453,6 +3453,67 @@ function claude-brk-tech()
     )
 }
 
+# Print FILE, then every file its Include lines name (recursively, each file once, at most 8
+# levels deep, so a cycle ends). Relative Include paths are under ~/.ssh and may be globs, as in ssh.
+# $1 = file, $2 = depth, $3 = newline-separated files already printed (kept in _init_ssh_seen).
+function _init_ssh_config_tree()
+{
+    local file="$1" depth="${2:-0}" pat g oldifs rest
+    [[ -r "$file" && -f "$file" ]] || return 0
+    [[ "$_init_ssh_seen" != *$'\n'"${file}"$'\n'* ]] || return 0
+    _init_ssh_seen+="${file}"$'\n'
+    printf '%s\n' "$file"
+    (( depth < 8 )) || return 0
+    # One path per line: the awk splits an Include line into its words the way ssh does (blanks
+    # separate them; double or single quotes and a backslash keep a blank inside one).
+    while IFS= read -r pat; do
+        # ${NAME} is expanded once, left to right, from the process environment only (as ssh does):
+        # what a value contains is never scanned again, a name that is only a local of this function
+        # is not seen, and a value with & or ${...} in it stays literal. The name is restricted to
+        # word characters first, so nothing the config file wrote is evaluated.
+        rest="$pat"; pat=""
+        while [[ "$rest" =~ ^([^$]*)\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ ]]; do
+            pat+="${BASH_REMATCH[1]}$(printenv "${BASH_REMATCH[2]}" 2> /dev/null || true)"
+            rest="${BASH_REMATCH[3]}"
+        done
+        pat+="$rest"
+        if [[ "$pat" =~ ^~([A-Za-z0-9._-]+)(/.*)?$ ]]; then
+            g="$(eval "printf %s ~${BASH_REMATCH[1]}" 2> /dev/null)"
+            [[ "$g" == /* ]] || continue
+            pat="${g}${BASH_REMATCH[2]}"
+        fi
+        case "$pat" in
+            \~/*) pat="${HOME}/${pat#\~/}" ;;
+            /*) ;;
+            *) pat="${HOME}/.ssh/${pat}" ;;
+        esac
+        # Newline-only IFS: the pattern is globbed, but a path with a blank is not split.
+        oldifs="$IFS"; IFS=$'\n'
+        # shellcheck disable=SC2086
+        for g in $pat; do IFS="$oldifs"; _init_ssh_config_tree "$g" $((depth + 1)); IFS=$'\n'; done
+        IFS="$oldifs"
+    done < <(awk '
+        tolower($0) ~ /^[ \t]*include([ \t]|=)/ {
+            # The keyword may be followed by blanks and/or one = before the first path.
+            line = $0; sub(/^[ \t]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][ \t]*=?[ \t]*/, "", line)
+            tok = ""; q = ""; have = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (q != "") {
+                    if (c == "\\" && q == "\"" && i < length(line)) { i++; tok = tok substr(line, i, 1) }
+                    else if (c == q) q = ""
+                    else tok = tok c
+                }
+                else if (c == "\\" && i < length(line)) { i++; tok = tok substr(line, i, 1); have = 1 }
+                else if (c == "\"" || c == "\047") { q = c; have = 1 }
+                else if (c == " " || c == "\t") { if (have) { print tok; tok = ""; have = 0 } }
+                else if (c == "#" && !have) break
+                else { tok = tok c; have = 1 }
+            }
+            if (have) print tok
+        }' "$file" 2>/dev/null)
+}
+
 # Tagged SSH destinations, one "<tag> <name>" line each, repeats possible: names from the Host lines of
 # ~/.ssh/config (+ config.d) and cleartext names from ~/.ssh/known_hosts[2] (hashed lines are skipped).
 # Tags: K = a candidate; D = a long spelling folded into its short name on the same Host line ("Host web
@@ -3463,12 +3524,17 @@ function _init_ssh_tagged()
     local f
     local -a config_files=() known_files=()
 
-    [[ -r "${HOME}/.ssh/config" ]] && config_files+=("${HOME}/.ssh/config")
-    if [[ -d "${HOME}/.ssh/config.d" ]]; then
-        for f in "${HOME}/.ssh/config.d"/*.conf; do
-            [[ -r "$f" ]] && config_files+=("$f")
-        done
-    fi
+    # The files are read in a subshell-free loop; Include is followed with a cycle guard.
+    while IFS= read -r f; do config_files+=("$f"); done < <(
+        # Options set in the calling shell must not change what an Include glob matches: failglob would abort
+        # on an unmatched optional pattern, noglob would stop globbing.
+        shopt -u failglob nullglob 2> /dev/null; set +f
+        _init_ssh_seen=$'\n'
+        _init_ssh_config_tree "${HOME}/.ssh/config" 0
+        if [[ -d "${HOME}/.ssh/config.d" ]]; then
+            for f in "${HOME}/.ssh/config.d"/*.conf; do _init_ssh_config_tree "$f" 0; done
+        fi
+    )
     [[ -r "${HOME}/.ssh/known_hosts" ]] && known_files+=("${HOME}/.ssh/known_hosts")
     [[ -r "${HOME}/.ssh/known_hosts2" ]] && known_files+=("${HOME}/.ssh/known_hosts2")
 
@@ -3502,9 +3568,12 @@ function _init_ssh_tagged()
             # Marker + keytype + key…; host field may be comma-separated or [host]:port.
             awk '
                 /^[[:space:]]*(#|$)/ { next }
-                $1 ~ /^\|/ { next }
                 {
-                    n = split($1, hosts, ",")
+                    # An optional @cert-authority / @revoked marker comes first.
+                    field = $1
+                    if (substr(field, 1, 1) == "@") field = $2
+                    if (field ~ /^\|/) next
+                    n = split(field, hosts, ",")
                     for (i = 1; i <= n; i++) {
                         h = hosts[i]
                         if (h ~ /^\[[^]]+\]:[0-9]+$/) {
@@ -3674,9 +3743,16 @@ function _init_ssh_host_complete()
 {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     [[ "$cur" == -* ]] && return 0
-    # Intentional word-split of hostnames into COMPREPLY.
-    # shellcheck disable=SC2207
-    COMPREPLY=( $(compgen -W "$(_init_ssh_hosts)" -- "$cur") )
+    local h
+    COMPREPLY=()
+    # Literal prefix match, one name per line. compgen -W would expand $(...) and `...` inside a Host
+    # name from an ssh config (now also from Include files) on Tab, before Enter; and what is offered
+    # becomes shell syntax on the command line, so a name with anything but host characters is not
+    # offered at all. A leading colon stays allowed: an IPv6 destination such as ::1 starts with one.
+    while IFS= read -r h; do
+        [[ "$h" =~ ^[A-Za-z0-9_:+.%@][A-Za-z0-9._@:%+-]*$ ]] || continue
+        [[ "$h" == "$cur"* ]] && COMPREPLY+=("$h")
+    done < <(_init_ssh_hosts)
 }
 
 # Point cssh/cmsh/cesh at ssh/mosh completers when present; else use _init_ssh_hosts.
@@ -11818,6 +11894,178 @@ function ssh_master()
     "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master" "$@"
 }
 
+# Completion for ssh_master: the actions first, then (after one that takes a HOST) the destinations,
+# those with a recorded master (not probed) first for stop / status / run / connect / socket, then
+# the ssh config and known_hosts names. Options after a dash. Bash 3.2-safe. The typed line is split
+# here, quote- and escape-aware and without evaluating or globbing anything, because readline splits
+# USER@HOST at the @ and does not respect quotes.
+function _init_files_ssh_master_complete()
+{
+    local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/ssh_master"
+    local line="${COMP_LINE:0:COMP_POINT}" i c q="" cur="" prev="" started=0 quote="" keep="" lastbreak=0
+    local bslash=$'\\' wb="${COMP_WORDBREAKS:-}" action="" skip=0 like=0 all=0 dd=0 n=0 w out qstart=0 nx
+    local -a words=()
+    # The words typed so far: blanks outside quotes separate them; \x is x; quotes group.
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [[ -n "$q" ]]; then
+            if [[ "$c" == "$q" ]]; then
+                q=""
+            elif [[ "$q" == '"' && "$c" == "$bslash" ]]; then
+                # Inside double quotes a backslash escapes only \ " $ and `; otherwise it stays.
+                nx="${line:i+1:1}"
+                case "$nx" in
+                    '"' | "$bslash" | '$' | '`') cur+="$nx"; i=$((i + 1)) ;;
+                    *) cur+="$c" ;;
+                esac
+            else
+                cur+="$c"
+            fi
+        elif [[ "$c" == "$bslash" ]]; then
+            i=$((i + 1)); cur+="${line:i:1}"; started=1
+        elif [[ "$c" == ' ' || "$c" == $'\t' ]]; then
+            if (( started == 1 )); then words+=("$cur"); cur=""; started=0; lastbreak=0; fi
+        elif [[ "$c" == '"' || "$c" == "'" ]]; then
+            q="$c"; quote="$c"; started=1; qstart=${#cur}
+        else
+            cur+="$c"; started=1
+            # Where readline will start replacing: after the last unescaped, unquoted break char.
+            # An @ is the exception: readline treats it as a special prefix, so it is part of the
+            # replaced word (bob@al replaces @al, and the candidate must start with the @).
+            if [[ "$c" == "@" ]]; then
+                if [[ "$wb" == *"@"* ]]; then lastbreak=$((${#cur} - 1)); fi
+            elif [[ "$wb" == *"$c"* ]]; then
+                lastbreak=${#cur}
+            fi
+        fi
+    done
+    # Inside an open quote readline replaces only what follows the opening quote (all of the word
+    # when the quote starts it); otherwise what follows the last break character. Candidates are
+    # cut after the part that stays.
+    if [[ -n "$q" ]]; then quote="$q"; keep="${cur:0:qstart}"; else quote=""; keep="${cur:0:lastbreak}"; fi
+    [[ ${#words[@]} -gt 0 ]] && prev="${words[${#words[@]}-1]}"
+    for ((i = 1; i < ${#words[@]}; i++)); do
+        w="${words[i]}"
+        if (( skip == 1 )); then skip=0; continue; fi
+        case "$w" in
+            -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip=1 ;;
+            --all) all=1 ;;
+            --) dd=1 ;;
+            -*) ;;
+            *) if [[ -z "$action" ]]; then action="$w"; n=1; else n=$((n + 1)); fi ;;
+        esac
+    done
+    COMPREPLY=()
+    # After a bare -- the rest is arguments, and stop --all takes no HOST: nothing to offer.
+    if (( dd == 1 )); then return 0; fi
+    if [[ "$action" == stop ]] && (( all == 1 )); then return 0; fi
+    # run HOST ...: everything after the host is the remote command's, never ssh_master's options.
+    if [[ "$action" == run ]] && (( n >= 2 )); then return 0; fi
+    if (( skip == 1 )); then
+        case "$prev" in
+            -S | --socket | -i | --identity)
+                # The word under the cursor is a file name: one candidate per output line, so a
+                # name with a space stays one candidate.
+                # Only what readline replaces is returned (not the part before an opening quote or
+                # a break char). Without compopt (Bash 3.2) the filenames option is unavailable, so
+                # an unquoted name is escaped here.
+                local f nofn=0 fcand hasdir=0 real
+                compopt -o filenames 2>/dev/null || nofn=1
+                while IFS= read -r f; do
+                    [[ -n "$f" ]] || continue
+                    fcand="${f:${#keep}}"
+                    # Readline looks for a directory by the text it replaces, which a cut name no
+                    # longer shows: the slash is added here and the space suppressed (needs compopt; a shell
+                    # without it, Bash 3.2, treats a directory like a file).
+                    # A leading ~/ is not expanded by [[ -d ]]: resolve it for the test only.
+                    real="$f"; if [[ "$f" == \~/* ]]; then real="${HOME}/${f#\~/}"; fi
+                    if (( nofn == 0 )) && [[ -d "$real" && -n "$keep" ]]; then fcand+="/"; hasdir=1; fi
+                    # The text goes back into the command line: escape it for the quote it is in.
+                    case "$quote" in
+                        '"')
+                            fcand="${fcand//\\/\\\\}"; fcand="${fcand//\"/\\\"}"
+                            fcand="${fcand//\$/\\\$}"; fcand="${fcand//\`/\\\`}"
+                            ;;
+                        "'")
+                            # Readline escapes an apostrophe itself (with compopt); Bash 3.2 cannot
+                            # be made to, so such a name is not offered rather than offered wrong.
+                            if (( nofn == 1 )) && [[ "$fcand" == *"'"* ]]; then continue; fi
+                            ;;
+                        *)
+                            # %q would also quote a leading ~/ and stop the shell expanding it: keep it.
+                            if (( nofn == 1 )); then
+                                if [[ "$fcand" == \~/* ]]; then
+                                    printf -v fcand '%q' "${fcand#\~/}"; fcand='~'"/${fcand}"
+                                else
+                                    printf -v fcand '%q' "$fcand"
+                                fi
+                            fi
+                            ;;
+                    esac
+                    COMPREPLY+=("$fcand")
+                done < <(compgen -f -- "$cur")
+                if (( hasdir == 1 )); then compopt -o nospace 2>/dev/null || true; fi
+                return 0
+                ;;
+            --like) action="${action:-start}"; n=1; like=1 ;;
+            *) return 0 ;;
+        esac
+    fi
+    local h
+    if [[ "$cur" == -* && -z "$quote" ]]; then
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur")
+        return 0
+    fi
+    if [[ -z "$action" ]]; then
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "start stop status list run connect socket" -- "$cur")
+        return 0
+    fi
+    case "$action" in
+        start | stop | status | run | connect | socket) ;;
+        *) return 0 ;;
+    esac
+    # Only the first word after the action is a HOST (run's command after it is the remote's).
+    if (( n != 1 )); then return 0; fi
+    local masters="" names="" host want
+    if [[ "$action" != start ]]; then
+        masters="$("$script" _hosts 2>/dev/null || true)"
+    fi
+    # Every spelling, folded long names included: "web" and "web.example.org" use different master sockets,
+    # so the short alias cannot stand in for the recorded destination (the shared picker still folds).
+    if type _init_ssh_tagged > /dev/null 2>&1; then
+        names="$(_init_ssh_tagged 2>/dev/null | awk '{ print $2 }' | LC_ALL=C sort -u || true)"
+    elif type _init_ssh_hosts > /dev/null 2>&1; then
+        names="$(_init_ssh_hosts 2>/dev/null || true)"
+    fi
+    want="$cur"
+    # One pass over both lists (masters first): a candidate is a name that starts with what was typed
+    # (user@ included), or a bare host after USER@PART with the typed user kept (never added to a
+    # destination that has a user), once per spelling. Passed through the environment because awk -v
+    # would process backslashes. Only what ssh_master itself accepts as a destination is offered
+    # (ssh_master _valid): a Host name in a config file is arbitrary text, and what is inserted here
+    # becomes shell syntax on the command line. --like takes a host only, never USER@HOST.
+    while IFS= read -r host; do
+        [[ -n "$host" ]] || continue
+        if (( like == 1 )) && [[ "$host" == *@* ]]; then continue; fi
+        COMPREPLY+=("${host:${#keep}}")
+    done < <(printf '%s\n%s\n' "$masters" "$names" | INIT_FILES_WANT="$want" awk '
+        BEGIN {
+            w = ENVIRON["INIT_FILES_WANT"]; at = index(w, "@")
+            if (at) { user = substr(w, 1, at - 1); tail = substr(w, at + 1) }
+        }
+        $0 == "" { next }
+        {
+            cand = ""
+            if (index($0, w) == 1) cand = $0
+            else if (at && index($0, "@") == 0 && index($0, tail) == 1) cand = user "@" $0
+            if (cand != "" && !(cand in seen)) { seen[cand] = 1; print cand }
+        }' | "$script" _valid 2>/dev/null)
+    # Where supported keep the masters-first order readline would otherwise sort away (Bash 3.2
+    # has no nosort: there the order is readline's).
+    compopt -o nosort 2>/dev/null || true
+    return 0
+}
+
 # Run a command / open a shell on the Termux phone over the tunnel phone_tunnel opened; fails
 # closed when the tunnel is down (see ssh_phone_via_tunnel).
 function ssh_phone_via_tunnel()
@@ -14546,6 +14794,10 @@ if [[ $- == *i* ]]; then
     if type _init_files_agent_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_agent_complete agent
     fi
+    # nosort keeps the masters-first order. Newer Bash has it (checked here on 5.3; the changelog
+    # puts it at 4.4); Bash 3.2 rejects the option and gets the plain registration (sorted).
+    complete -o nosort -F _init_files_ssh_master_complete ssh_master 2>/dev/null ||
+        complete -F _init_files_ssh_master_complete ssh_master
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi

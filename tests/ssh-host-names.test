@@ -18,7 +18,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_completing_destination _init_ssh_wrap_completion; do
+for fn in _init_ssh_config_tree _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_completing_destination _init_ssh_wrap_completion; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
