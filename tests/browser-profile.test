@@ -1703,6 +1703,22 @@ kept=0
 for f in "$(dirname "$wd")"/.bpbak.*; do [[ -e "$f" ]] && kept=$((kept + 1)); done
 assert_eq 'and the pre-edit snapshot is kept beside it' "$kept" '1'
 rm -rf "${wd}.init-files.bak" "$(dirname "$wd")"/.bpbak.*
+run --edge add-search Default --name Evil4 --url 'http://h/?q={searchTerms}' --keyword BING.COM --yes
+assert_exit_nonzero 'a keyword differing only in case from a built-in one is refused' "$rc"
+assert_eq 'and no second bing.com row appears' "$(kwq "select count(*) from keywords where lower(keyword)='bing.com'")" '1'
+cat > "${work}/os-param.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Paramy</ShortName>
+  <Url type="text/html" template="http://h/search">
+    <Param name="q" value="{searchTerms}"/>
+    <Param name="src" value="init"/>
+  </Url>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-param.xml" --yes
+assert_exit_0 'a GET entry whose query is given as Param children is accepted' "$rc"
+assert_eq 'and the parameters are appended to the template' "$(kwq "select url from keywords where keyword='paramy'")" 'http://h/search?q={searchTerms}&src=init'
 # keyword is not unique: a custom row next to a built-in one must not be updated.
 kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
 run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes

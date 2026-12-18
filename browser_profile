@@ -475,6 +475,8 @@ elif mode == 'addsearch':
     # built-in engine (not touched); 1 no usable Web Data.
     import sqlite3, time, uuid
     d, name, kw, url, suggest = sys.argv[3:8]
+    # Keywords are compared in lower case (the browser does the same), so BING.COM meets bing.com.
+    kw = kw.lower()
     wd = os.path.join(root, d, 'Web Data')
     if not os.path.isfile(wd):
         sys.exit(1)
@@ -510,7 +512,7 @@ elif mode == 'addsearch':
         post = [c for c in ('search_url_post_params', 'suggest_url_post_params') if c in cols]
         sel = ['id', 'short_name', 'url', "COALESCE(suggest_url, '')"]
         sel += ['COALESCE(%s, 0)' % c for c in guard] + ["COALESCE(%s, '')" % c for c in post]
-        rows = con.execute('SELECT %s FROM keywords WHERE keyword = ?' % ', '.join(sel), (kw,)).fetchall()
+        rows = con.execute('SELECT %s FROM keywords WHERE LOWER(keyword) = ?' % ', '.join(sel), (kw,)).fetchall()
         if rows:
             if any(any(r[4:4 + len(guard)]) for r in rows):
                 sys.exit(11)
@@ -565,6 +567,12 @@ elif mode == 'opensearch':
             nm = (el.text or '').strip()
         elif local(el.tag) == 'Url':
             t, tpl = el.get('type', ''), el.get('template', '')
+            # A GET query may be given as <Param name= value=/> children (the OpenSearch Parameter
+            # extension): append them to the template, as the browser's own parser does.
+            extra = ['%s=%s' % (c.get('name', ''), c.get('value', '')) for c in el
+                     if local(c.tag) == 'Param' and c.get('name')]
+            if extra:
+                tpl += ('&' if '?' in tpl else '?') + '&'.join(extra)
             # Only GET entries: the database row has no POST parameters, so a POST entry would
             # silently become a GET search that fails.
             # The method may sit in a namespace (the Parameter extension's parameters:method), which
