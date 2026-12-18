@@ -26,6 +26,7 @@ ssh-keygen -q -t ed25519 -N '' -C test -f "${home}/.ssh/id_test"
 cat > "${stubs}/ssh-add" << 'STUB'
 #!/usr/bin/env bash
 printf 'ssh-add %s\n' "$*" >> "${CALL_LOG}"
+if [[ "${1:-}" == -l && -s "${AGENT_LIST:-/nonexistent}" ]]; then cat "$AGENT_LIST"; exit 0; fi
 if [[ "${1:-}" == -l ]]; then echo "Could not open a connection to your authentication agent." >&2; exit 2; fi
 exit 0
 STUB
@@ -79,5 +80,19 @@ printf '\n=== macOS: no agent running ===\n'
 rc=0; child darwin25 "cache_ssh -c \"$key\"" || rc=$?
 assert_eq '--check fails when no agent is running' "$rc" 1
 assert_not_contains '--check starts no agent' "$(cat "$log")" 'ssh-agent'
+
+printf '\n=== --check never removes a cached key (--check --refresh) ===\n'
+fp="$(ssh-keygen -lf "${key}.pub" | awk '{ print $2 }')"
+printf '256 %s test (ED25519)\n' "$fp" > "${tmpdir}/agent.list"
+: > "$log"
+rc=0
+env HOME="$home" PATH="${stubs}:${PATH}" CALL_LOG="$log" ROOT="$root" FAKE_OSTYPE=linux-gnu SSH_AUTH_SOCK=/tmp/fake AGENT_LIST="${tmpdir}/agent.list" \
+    ssh_env="${home}/.ssh/environment" bash -c "${prog} cache_ssh -c -r \"$key\"" > /dev/null 2>&1 < /dev/null || rc=$?
+assert_eq 'a cached key still reports success with --check --refresh' "$rc" 0
+assert_not_contains 'and is not removed from the agent' "$(cat "$log")" 'ssh-add -d'
+: > "$log"
+env HOME="$home" PATH="${stubs}:${PATH}" CALL_LOG="$log" ROOT="$root" FAKE_OSTYPE=linux-gnu SSH_AUTH_SOCK=/tmp/fake AGENT_LIST="${tmpdir}/agent.list" \
+    ssh_env="${home}/.ssh/environment" bash -c "${prog} cache_ssh -r \"$key\"" > /dev/null 2>&1 < /dev/null || true
+assert_contains 'a plain --refresh still removes it first' "$(cat "$log")" 'ssh-add -d'
 
 test_summary

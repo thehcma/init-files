@@ -2280,7 +2280,7 @@ function cache_ssh
         key_loaded=1
     fi
 
-    if [[ $refresh -eq 1 && $key_loaded -eq 1 ]]; then
+    if [[ $refresh -eq 1 && $key_loaded -eq 1 && $check_only -eq 0 ]]; then
         echo "Removing cached key before refresh: $key"
         "$ssh_add_cmd" -d "$key" >/dev/null 2>&1
         key_loaded=0
