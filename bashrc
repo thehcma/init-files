@@ -14313,23 +14313,58 @@ _init_files_is_github_https_host()
 
 
 # HTTPS git via gh token header — never prompt for Username.
+# A rejected token (401/403: gh keeps printing a stored token after `gh auth status` marked it invalid) must
+# not block a public remote: the same command is retried once with no credentials. If that works the
+# command succeeds and one warning says gh needs a login for private remotes (the config overlay); if it
+# does not, the original failure is reported, so the usual reauth diagnosis still applies.
 _init_files_git_https()
 {
     local git_bin="$1"
-    local token gh_bin basic
+    local token gh_bin basic err_file retry_file rc=0 retry_rc=0
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
         token=$("$gh_bin" auth token 2>/dev/null || true)
         if [[ -n "$token" ]]; then
             basic=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
+            err_file="$(mktemp 2>/dev/null || true)"
             # Clear helpers for this call so a broken osxkeychain/gh helper
             # cannot force an interactive username prompt.
+            if [[ -z "$err_file" ]]; then
+                GIT_TERMINAL_PROMPT=0 "$git_bin" \
+                    -c credential.helper= \
+                    -c "http.extraHeader=Authorization: Basic ${basic}" \
+                    "$@"
+                return $?
+            fi
             GIT_TERMINAL_PROMPT=0 "$git_bin" \
                 -c credential.helper= \
                 -c "http.extraHeader=Authorization: Basic ${basic}" \
-                "$@"
-            return $?
+                "$@" 2>"$err_file" || rc=$?
+            if ((rc == 0)); then
+                cat "$err_file" >&2
+                rm -f "$err_file"
+                return 0
+            fi
+            if grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied' "$err_file"; then
+                retry_file="$(mktemp 2>/dev/null || true)"
+                if [[ -n "$retry_file" ]]; then
+                    GIT_TERMINAL_PROMPT=0 "$git_bin" -c credential.helper= "$@" 2>"$retry_file" || retry_rc=$?
+                    rm -f "$retry_file"
+                    if ((retry_rc == 0)); then
+                        rm -f "$err_file"
+                        if [[ -z "${_init_files_gh_token_rejected_warned:-}" ]]; then
+                            _init_files_gh_token_rejected_warned=1
+                            echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials." >&2
+                            echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)." >&2
+                        fi
+                        return 0
+                    fi
+                fi
+            fi
+            cat "$err_file" >&2
+            rm -f "$err_file"
+            return "$rc"
         fi
     fi
     GIT_TERMINAL_PROMPT=0 "$git_bin" "$@"

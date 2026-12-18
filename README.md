@@ -396,6 +396,8 @@ To fix this without ever touching tokens directly:
 - On a later **auth failure**, if the recorded account differs from the currently-active one and is still logged in (`gh auth status`), you're offered `Switch gh to '<account>' for this host? [Y/n]` — accepting runs `gh auth switch --hostname github.com --user <account>` (switches the whole host's active gh identity, same one-active-account model `_init_files_ensure_github_https_creds` already relies on) and then retries.
 - Non-interactively (no TTY), the exact command is printed instead of run automatically.
 
+**Rejected gh token on a public remote.** `gh auth token` keeps printing a stored token after `gh auth status` has marked it invalid, and sending it makes GitHub answer 401 even for a public repo. When the gh-token fetch fails with 401/403 (or an authentication failure), the same git command is retried once with no credentials: if that works, `refresh_init_files` and the daily check carry on and print one warning that gh needs `gh auth login` (or `gh auth refresh -h github.com`) for private remotes such as the config overlay; if it fails too, the original error is reported and the usual re-login diagnosis applies. Other failures (network, DNS) are not retried. Test: `tests/git-https-public-fallback.test`.
+
 This targets "right repo, wrong active gh identity" — it does not attempt every logged-in account blindly, and it never generates, stores, or exports a token (`GH_TOKEN`/`GITHUB_TOKEN`); `gh auth switch` only changes which already-authenticated identity is active.
 
 #### `copilot` shortcut for multi-account hosts

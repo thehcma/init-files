@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# _init_files_git_https: a rejected gh token (401/403) must not block a public remote. The command is
+# retried once with no credentials; if that works the command succeeds with one warning, and if not
+# the original failure is reported (so the reauth diagnosis still applies). Issue #33.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+stubs="${tmpdir}/stubs"
+mkdir -p "$stubs"
+log="${tmpdir}/git.log"
+
+# gh: prints a token (or nothing when GH_STUB_NO_TOKEN is set).
+cat > "${stubs}/gh" << 'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == auth && "${2:-}" == token ]]; then
+    [[ -n "${GH_STUB_NO_TOKEN:-}" ]] || printf 'ghp_stubtoken\n'
+    exit 0
+fi
+exit 0
+EOF
+# git: logs whether the Authorization header was present. GIT_STUB_MODE picks the behaviour:
+#   public    - the remote is public: with a header GitHub answers 401 (the token is bad), without it works
+#   private   - the remote is private: 401 with the header, 404 without
+#   valid     - always works
+#   network   - fails with a non-auth error whatever the headers
+cat > "${stubs}/git" << 'EOF'
+#!/usr/bin/env bash
+hdr=no
+for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
+printf 'git hdr=%s %s\n' "$hdr" "$*" >> "${GIT_STUB_LOG}"
+case "${GIT_STUB_MODE:-valid}" in
+    valid) echo "stub-out"; exit 0 ;;
+    public)
+        if [[ "$hdr" == yes ]]; then echo "fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 401" >&2; exit 128; fi
+        echo "stub-out"; exit 0 ;;
+    private)
+        if [[ "$hdr" == yes ]]; then echo "remote: Invalid username or password." >&2; echo "fatal: Authentication failed for 'https://github.com/x/y.git/'" >&2; exit 128; fi
+        echo "fatal: repository 'https://github.com/x/y.git/' not found" >&2; exit 128 ;;
+    network) echo "fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host: github.com" >&2; exit 128 ;;
+esac
+EOF
+chmod +x "${stubs}/gh" "${stubs}/git"
+
+# The function is loaded from bashrc inside a fresh bash, so the once-per-shell warning flag starts unset.
+# shellcheck disable=SC2016  # the single-quoted program is meant to expand in the child
+
+run() # mode [VAR=value]; sets run_rc, leaves stdout / stderr in $tmpdir/out and err
+{
+    : > "$log"
+    set +e
+    env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" ${2:+"$2"} \
+        bash -c 'eval "$(sed -n "/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch origin main' _ "${root}/bashrc" \
+        > "${tmpdir}/out" 2> "${tmpdir}/err"
+    run_rc=$?
+    set -e
+}
+
+printf '\n=== a rejected token on a public remote ===\n'
+run public
+assert_eq 'the command succeeds' "$run_rc" 0
+assert_contains 'it was tried with the header first' "$(sed -n 1p "$log")" 'hdr=yes'
+assert_contains 'and again without it' "$(sed -n 2p "$log")" 'hdr=no'
+assert_eq 'exactly two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
+assert_contains 'stdout of the working attempt is kept' "$(cat "${tmpdir}/out")" 'stub-out'
+assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token was rejected"
+assert_contains 'and names the login command' "$(cat "${tmpdir}/err")" 'gh auth login'
+assert_not_contains 'the 401 of the first attempt is not shown' "$(cat "${tmpdir}/err")" 'error: 401'
+assert_not_contains 'no credential helper is left to prompt on the retry' "$(sed -n 2p "$log")" 'extraHeader'
+
+printf '\n=== a rejected token on a private remote ===\n'
+run private
+assert_eq 'the command still fails' "$run_rc" 128
+assert_eq 'it was retried once' "$(wc -l < "$log" | tr -d ' ')" 2
+assert_contains 'the original (auth) failure is reported' "$(cat "${tmpdir}/err")" 'Authentication failed'
+assert_not_contains 'not the retry'"'"'s not-found' "$(cat "${tmpdir}/err")" 'not found'
+assert_not_contains 'and no "token rejected, public worked" warning' "$(cat "${tmpdir}/err")" "was rejected"
+
+printf '\n=== a good token, a network error, no token ===\n'
+run valid
+assert_eq 'a valid token works in one attempt' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and succeeds' "$run_rc" 0
+assert_eq 'with no warning' "$(cat "${tmpdir}/err")" ''
+run network
+assert_eq 'a network error is not retried without credentials' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_eq 'and still fails' "$run_rc" 128
+assert_contains 'with its own message' "$(cat "${tmpdir}/err")" 'Could not resolve host'
+run public GH_STUB_NO_TOKEN=1
+assert_eq 'with no token there is a single plain attempt' "$(wc -l < "$log" | tr -d ' ')" 1
+assert_contains 'and it carries no header' "$(sed -n 1p "$log")" 'hdr=no'
+assert_eq 'and succeeds on the public remote' "$run_rc" 0
+
+printf '\n=== the warning is printed once per shell ===\n'
+: > "$log"
+# shellcheck disable=SC2016  # expands in the child
+twice="$(env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE=public bash -c 'eval "$(sed -n "/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch a; _init_files_git_https git fetch b' _ "${root}/bashrc" 2>&1 >/dev/null)"
+assert_eq 'the second rejected call in one shell does not warn again' "$(printf '%s\n' "$twice" | grep -c "was rejected" || true)" 1
+
+test_summary
