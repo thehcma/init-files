@@ -38,12 +38,18 @@ cat > "${stubs}/git" << 'EOF'
 #!/usr/bin/env bash
 hdr=no
 for a in "$@"; do [[ "$a" == http.extraHeader=Authorization:* ]] && hdr=yes; done
-printf 'git hdr=%s %s\n' "$hdr" "$*" >> "${GIT_STUB_LOG}"
+reset=no; for a in "$@"; do [[ "$a" == http.extraHeader= ]] && reset=yes; done
+printf 'git hdr=%s reset=%s %s\n' "$hdr" "$reset" "$*" >> "${GIT_STUB_LOG}"
 case "${GIT_STUB_MODE:-valid}" in
     valid) echo "stub-out"; exit 0 ;;
     public)
-        if [[ "$hdr" == yes ]]; then echo "fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 401" >&2; exit 128; fi
-        echo "stub-out"; exit 0 ;;
+        if [[ "$hdr" == yes ]]; then
+            # What git prints with the helper cleared and prompts off after a 401 (or the 401 itself).
+            if [[ -f "${GIT_STUB_LOG}.401" ]]; then echo "fatal: unable to access 'https://github.com/x/y.git/': The requested URL returned error: 401" >&2
+            else echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2; fi
+            exit 128
+        fi
+        echo "From https://github.com/x/y" >&2; echo "stub-out"; exit 0 ;;
     private)
         if [[ "$hdr" == yes ]]; then echo "remote: Invalid username or password." >&2; echo "fatal: Authentication failed for 'https://github.com/x/y.git/'" >&2; exit 128; fi
         echo "fatal: repository 'https://github.com/x/y.git/' not found" >&2; exit 128 ;;
@@ -59,7 +65,7 @@ run() # mode [VAR=value]; sets run_rc, leaves stdout / stderr in $tmpdir/out and
 {
     : > "$log"
     set +e
-    env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" ${2:+"$2"} \
+    env PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" GIT_STUB_MODE="$1" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" ${2:+"$2"} \
         bash -c 'eval "$(sed -n "/^_init_files_git_https()\$/,/^}\$/p" "$1")"; _init_files_git_https git fetch origin main' _ "${root}/bashrc" \
         > "${tmpdir}/out" 2> "${tmpdir}/err"
     run_rc=$?
@@ -76,7 +82,21 @@ assert_contains 'stdout of the working attempt is kept' "$(cat "${tmpdir}/out")"
 assert_contains 'one warning says the token was rejected' "$(cat "${tmpdir}/err")" "gh's saved token was rejected"
 assert_contains 'and names the login command' "$(cat "${tmpdir}/err")" 'gh auth login'
 assert_not_contains 'the 401 of the first attempt is not shown' "$(cat "${tmpdir}/err")" 'error: 401'
-assert_not_contains 'no credential helper is left to prompt on the retry' "$(sed -n 2p "$log")" 'extraHeader'
+assert_not_contains 'the retry carries no Authorization header' "$(sed -n 2p "$log")" 'Authorization'
+assert_contains 'and resets any header the clone config sets' "$(sed -n 2p "$log")" 'reset=yes'
+assert_contains 'git output of the retry that worked is kept' "$(cat "${tmpdir}/err")" 'From https://github.com/x/y'
+
+printf '\n=== the same, when git reports the 401 itself, and the warning goes to the terminal ===\n'
+: > "${log}.401"
+run public
+assert_eq 'a plain 401 message also triggers the retry' "$run_rc" 0
+assert_eq 'in two attempts' "$(wc -l < "$log" | tr -d ' ')" 2
+rm -f "${log}.401"
+ttyfile="${tmpdir}/tty"
+: > "$ttyfile"
+run public INIT_FILES_TTY="$ttyfile"
+assert_contains 'with a terminal the warning is written there' "$(cat "$ttyfile")" 'gh auth login'
+assert_not_contains 'and not on stderr (callers discard it on success)' "$(cat "${tmpdir}/err")" "was rejected"
 
 printf '\n=== a rejected token on a private remote ===\n'
 run private

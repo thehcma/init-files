@@ -14346,20 +14346,29 @@ _init_files_git_https()
                 rm -f "$err_file"
                 return 0
             fi
-            if grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied' "$err_file"; then
+            if grep -qiE 'returned error: 40[13]|Authentication failed|Invalid username or password|HTTP Basic: Access denied|could not read Username|terminal prompts disabled' "$err_file"; then
                 retry_file="$(mktemp 2>/dev/null || true)"
                 if [[ -n "$retry_file" ]]; then
-                    GIT_TERMINAL_PROMPT=0 "$git_bin" -c credential.helper= "$@" 2>"$retry_file" || retry_rc=$?
-                    rm -f "$retry_file"
+                    # An empty http.extraHeader resets any Authorization header the clone's own config carries.
+                    GIT_TERMINAL_PROMPT=0 "$git_bin" -c credential.helper= -c http.extraHeader= "$@" 2>"$retry_file" || retry_rc=$?
                     if ((retry_rc == 0)); then
-                        rm -f "$err_file"
+                        # git's own output of the call that worked (From …, ref updates) is kept.
+                        cat "$retry_file" >&2
+                        rm -f "$retry_file" "$err_file"
                         if [[ -z "${_init_files_gh_token_rejected_warned:-}" ]]; then
                             _init_files_gh_token_rejected_warned=1
-                            echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials." >&2
-                            echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)." >&2
+                            # The terminal when there is one: callers often discard stderr of a call that succeeded.
+                            {
+                                echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials."
+                                echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)."
+                            } > "${INIT_FILES_TTY:-/dev/tty}" 2> /dev/null || {
+                                echo "init-files: gh's saved token was rejected (HTTP 401/403); this public remote needed no credentials." >&2
+                                echo "  Private remotes (the config overlay) will still fail: run  gh auth login  (or  gh auth refresh -h github.com)." >&2
+                            }
                         fi
                         return 0
                     fi
+                    rm -f "$retry_file"
                 fi
             fi
             cat "$err_file" >&2
