@@ -57,7 +57,7 @@ if [[ "\$args" == *" -G "* ]]; then
     exit 0
 fi
 if [[ "\$args" == *" -O check "* ]]; then
-    if [[ -f "${work}/termprobe" && "\$sock" == *gamma* ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
+    if [[ -f "${work}/termprobe" && "\$sock" == *gamma* && -d "\${sock}.lock" ]]; then kill -TERM \$PPID; sleep 1; exit 1; fi
     if [[ -f "${work}/badconfig" && "\$args" != *" -F /dev/null "* ]]; then echo "/x/config: line 1: Bad configuration option: badconfigoption" >&2; exit 255; fi
     if [[ -f "${work}/hangprobe" && "\$sock" == *gamma* ]]; then exec sleep 30; fi
     if [[ -f "${work}/oddfail" && "\$sock" == *gamma* ]]; then echo "some other failure" >&2; exit 255; fi
@@ -1039,6 +1039,34 @@ assert_contains 'and the record stays' "$(ls "${sock_c}.target" 2>&1)" 'gamma.so
 run_tool list; out="$run_out"
 assert_contains 'list says it was kept' "$out" '(kept: not confirmed down'
 rm -f "${work}/oddfail"; killm "$sock_c"; run_tool stop gamma; run_tool stop delta
+# A real (closed) Unix socket left behind: the socket and the record both go. And when the socket cannot be unlinked the
+# record stays, so the next command finds it again.
+if command -v python3 > /dev/null 2>&1; then
+    mkm gamma; killm "$sock_c"
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sock_c"
+    rmstub="${work}/rmstub"; mkdir -p "$rmstub"
+    printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *.sock ]] && exit 1; done\nexec /bin/rm "$@"\n' > "${rmstub}/rm"; chmod +x "${rmstub}/rm"
+    nr_out="$(env PATH="${rmstub}:${stubs}:${PATH}" HOME="$home" "$tool" status alpha 2>&1 < /dev/null)" || true
+    assert_not_contains 'an unlink failure is not reported as cleaned up' "$nr_out" 'cleaned up the leftover socket for gamma'
+    assert_contains 'the socket is still there' "$([[ -S "$sock_c" ]] && echo yes || echo no)" 'yes'
+    assert_contains 'and so is its record' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+    run_tool status alpha; out="$run_out"
+    assert_contains 'with the unlink working again the dead socket is cleaned up' "$out" 'cleaned up the leftover socket for gamma'
+    assert_eq 'the socket file is gone' "$([[ -e "$sock_c" ]] && echo yes || echo no)" 'no'
+    if [[ -e "${sock_c}.target" ]]; then fail_case 'and so is the record'; else pass_case 'and so is the record'; fi
+fi
+# The probe timer does not outlive the command (its sleep would run the full timeout, once per command).
+mkm gamma; killm "$sock_c"
+env SSH_MASTER_PROBE_TIMEOUT=4242 PATH="${stubs}:${PATH}" HOME="$home" "$tool" status alpha > /dev/null 2>&1 < /dev/null || true
+if pgrep -f 'sleep 4242' > /dev/null 2>&1; then fail_case 'no probe timer is left running'; pkill -f 'sleep 4242' || true; else pass_case 'no probe timer is left running'; fi
+run_tool stop gamma
+# A custom --socket named like a default (cm-<key>@x.sock) elsewhere is still not removed.
+cdir="${work}/customdir"; mkdir -p "$cdir"; chmod 700 "$cdir"
+csock="${cdir}/cm-${hkey}@gamma.sock"
+run_tool start --socket "$csock" gamma; killm "$csock"
+run_tool status alpha; out="$run_out"
+assert_not_contains 'a custom socket named like a default is not cleaned up' "$out" "cm-${hkey}@gamma.sock"
+rm -f "${csock}.target"
 # A master that accepts the connection but never answers must not block every other command: the probe has a deadline
 # and the record stays.
 mkm gamma; killm "$sock_c"

@@ -138,7 +138,8 @@ ssh_master_confirmed_down() # sock target
     # shellcheck disable=SC2029  # -O check runs no remote command; $2 is only the destination
     ssh -F /dev/null -S "$1" -O check -- "${2:-master}" > /dev/null 2> "$errf" &
     pid=$!
-    ( sleep "${SSH_MASTER_PROBE_TIMEOUT:-5}"; kill "$pid" ) > /dev/null 2>&1 &
+    # The timer's own sleep is stopped with it (a killed subshell would leave the sleep running its full time).
+    ( sp=''; trap 'kill "$sp" 2> /dev/null; exit' TERM; sleep "${SSH_MASTER_PROBE_TIMEOUT:-5}" & sp=$!; wait "$sp" 2> /dev/null && kill "$pid" 2> /dev/null ) > /dev/null 2>&1 &
     wd=$!
     wait "$pid" 2> /dev/null || rc=$?
     kill "$wd" > /dev/null 2>&1 || true
@@ -159,9 +160,9 @@ ssh_master_confirmed_down() # sock target
 ssh_master_forget_if_down() # sock target port
 {
     local sock="$1" rc=0 c=0
-    # Only a socket this machine named (cm-<scope key>@HOST): on a home shared over NFS a custom path may be
-    # the live socket of another machine, which looks dead from here and must not be removed.
-    [[ "${sock##*/}" == "cm-${ssh_master_host_key}@"* ]] || return 3
+    # Only the canonical default socket of the recorded target: on a home shared over NFS a custom path (even one
+    # named like a default) may be the live socket of another machine, which looks dead from here.
+    [[ "$sock" == "$(ssh_master_default_socket_for "$2")" ]] || return 3
     # Probe outside the lock: a healthy master (the usual case) never contends with a start.
     ssh_master_confirmed_down "$sock" "$2" || c=$?
     case "$c" in 1) return 1 ;; 0) ;; *) return 3 ;; esac
