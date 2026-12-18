@@ -198,6 +198,11 @@ recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; 
 rm -f "${tmpdir}/acct"
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resf" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
 if [[ -e "${tmpdir}/acct" ]]; then fail_case 'after an anonymous call the gh account is not recorded'; else pass_case 'after an anonymous call the gh account is not recorded'; fi
+rm -f "${tmpdir}/acct"; : > "${tmpdir}/empty-result"
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/empty-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an empty result file is not evidence: nothing is recorded'; else pass_case 'an empty result file is not evidence: nothing is recorded'; fi
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/missing-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an unreadable result file is not evidence either'; else pass_case 'an unreadable result file is not evidence either'; fi
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resg" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
 assert_contains 'after an authenticated call it is recorded' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
 rm -f "${tmpdir}/acct"

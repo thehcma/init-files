@@ -6946,7 +6946,7 @@ function init_files_doctor()
 
     # 5a) gh token that only works anonymously (the headless case never shows the fetch-time warning)
     if declare -F _init_files_gh_state_path > /dev/null 2>&1 \
-        && declare -F _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host \
+        && [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]] \
         && [[ -e "$(_init_files_gh_state_path gh-anon-fallback)" ]]; then
         if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
             _doc_warn "gh token: the last GitHub HTTPS fetch needed the anonymous fallback; private remotes will fail: unset the exported GH_TOKEN / GITHUB_TOKEN (it overrides gh's saved login) or replace it"
@@ -14319,9 +14319,11 @@ _init_files_record_gh_account()
     local label="${1:-}" path dir account
 
     [[ -n "$label" ]] || return 0
-    # The call that just succeeded was anonymous (gh's token was rejected; result file $2): the active account
-    # did not reach this remote, so it is not recorded as the one that did.
-    if [[ -n "${2:-}" && -r "$2" && "$(cat "$2" 2> /dev/null)" == anon ]]; then return 0; fi
+    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then the
+    # active account did not reach this remote, so it is not recorded as the one that did.
+    # A result file that was supplied must say "auth": empty or unreadable (the write failed, or the call was
+    # not through gh's token) is not evidence that the active account reached the remote. No file: as before.
+    if [[ -n "${2:-}" ]] && [[ ! -r "$2" || "$(cat "$2" 2> /dev/null)" != auth ]]; then return 0; fi
     account="$(_init_files_gh_active_account 2>/dev/null || true)"
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
