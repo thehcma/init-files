@@ -11909,7 +11909,7 @@ function cssh_master()
         fi
         case "$w" in
             -S | --socket | -p | --port | -i | --identity | --like | -t | --persist) skip="$w" ;;
-            --print) print_only=1 ;;
+            -n | --print) print_only=1 ;;
             -h | --help) print_only=1 ;;
             -*) ;;
             *) if [[ -z "$action" ]]; then action="$w"; elif [[ -z "$host" ]]; then host="$w"; fi ;;
@@ -11917,6 +11917,11 @@ function cssh_master()
     done
     if [[ "$action" == start && $print_only -eq 0 ]]; then
         if [[ -n "$key" ]]; then
+            # cache_ssh would quietly use another key when this one is missing: only a key it can use is cached.
+            if ! init_files_ssh_key_usable "$key"; then
+                echo "ERROR: cssh_master: cannot use the key ${key} (a regular file with mode 600/400, absolute path or under ~/.ssh)" >&2
+                return 1
+            fi
             cache_ssh -c "$key" 2> /dev/null || cache_ssh "$key" || return $?
         elif [[ -n "$like" ]]; then
             init_files_cache_ssh_for_host "$like" || return $?

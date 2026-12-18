@@ -125,6 +125,22 @@ ssh_master_forget_down() # sock
     return 0
 }
 
+# Remove SOCK's record and dead socket only if no master is up behind it, holding the lock a start takes
+# (mkdir is atomic) across the probe and the deletion, so a start cannot bring a master up in between and
+# have its new record removed. 0 = removed, 1 = a master is up after all, 2 = a start holds the lock.
+ssh_master_forget_if_down() # sock target port
+{
+    local sock="$1" rc=0
+    mkdir "${sock}.lock" 2> /dev/null || return 2
+    if ssh_master_up "$sock" "$2" "$3"; then
+        rc=1
+    else
+        ssh_master_forget_down "$sock"
+    fi
+    rmdir "${sock}.lock" 2> /dev/null || true
+    return "$rc"
+}
+
 # Every registered master other than SKIP that is found down is cleaned up (record + dead socket), with
 # one line on stderr each. A master being started right now (its lock is held), one on an untrusted
 # socket and one with a bad record are left alone. Probes are local mux checks, so this is cheap.
@@ -133,13 +149,11 @@ ssh_master_prune_down() # skip-socket
     local sock rec
     while IFS= read -r sock; do
         [[ -n "$sock" && "$sock" != "${1:-}" ]] || continue
-        [[ -d "${sock}.lock" ]] && continue
         ssh_master_socket_trusted "$sock" || continue
         rec="$(ssh_master_target_get "$sock")"
         ssh_master_record_ok "$rec" || continue
         ssh_master_split_record "$rec"
-        if ! ssh_master_up "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
-            ssh_master_forget_down "$sock"
+        if ssh_master_forget_if_down "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
             init_files_log "cleaned up the leftover socket for ${rec} (${sock})"
         fi
     done < <(ssh_master_known_sockets)
@@ -156,7 +170,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
+    local forget_rc=0 batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -258,12 +272,17 @@ ssh_master_main()
                 ssh_master_split_record "$rec"
                 if ssh_master_up "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port"; then
                     printf 'up    %s  %s\n' "$rec" "$sock"
-                elif [[ -d "${sock}.lock" ]]; then
-                    printf 'start %s  %s\n' "$rec" "$sock"
                 else
-                    # Down: reported once, and the leftover is removed so it is not listed again.
-                    ssh_master_forget_down "$sock"
-                    printf 'down  %s  %s  (leftover removed)\n' "$rec" "$sock"
+                    # Down: reported once, and the leftover is removed (under the start lock, after a
+                    # second probe) so it is not listed again. A start under way, or a master that came
+                    # up meanwhile, is not removed.
+                    forget_rc=0
+                    ssh_master_forget_if_down "$sock" "$ssh_master_rec_target" "$ssh_master_rec_port" || forget_rc=$?
+                    case "$forget_rc" in
+                        0) printf 'down  %s  %s  (leftover removed)\n' "$rec" "$sock" ;;
+                        1) printf 'up    %s  %s\n' "$rec" "$sock" ;;
+                        *) printf 'start %s  %s\n' "$rec" "$sock" ;;
+                    esac
                 fi
             done < <(ssh_master_known_sockets)
             return 0

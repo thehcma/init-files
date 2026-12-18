@@ -988,6 +988,7 @@ assert_contains 'and the second' "$out" "cleaned up the leftover socket for delt
 if [[ -e "${sock_c}.target" || -e "${sock_d}.target" ]]; then fail_case 'the records of the down masters are removed'; else pass_case 'the records of the down masters are removed'; fi
 assert_not_contains 'they are no longer offered as recorded masters' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'gamma'
 assert_contains 'the live master is untouched' "$(HOME="$home" PATH="${stubs}:${PATH}" "$tool" _hosts 2>&1)" 'alpha'
+if [[ -e "${sock_c}.lock" || -e "${sock_d}.lock" ]]; then fail_case 'the cleanup releases the lock it took'; else pass_case 'the cleanup releases the lock it took'; fi
 # list: down ones are reported once (and removed), a second list does not show them.
 mkm gamma; killm "$sock_c"
 run_tool list; out="$run_out"
@@ -1010,33 +1011,45 @@ run_tool status gamma; out="$run_out"
 assert_not_contains 'the host the command is about is not cleaned up behind its back' "$out" 'cleaned up the leftover socket for gamma'
 assert_contains 'it is reported down by the status itself' "$out" 'down'
 run_tool stop gamma; run_tool stop alpha; run_tool stop delta
+# list with a start under way (lock held) shows the master as starting and keeps its record.
+mkm gamma; killm "$sock_c"; mkdir "${sock_c}.lock"
+run_tool list; out="$run_out"
+assert_contains 'list shows a master whose start holds the lock as start, not down' "$out" 'start gamma:'
+assert_contains 'and keeps its record' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+rmdir "${sock_c}.lock"; run_tool stop gamma
 
 # --- cssh_master: the cache-aware wrapper (cssh : ssh as cssh_master : ssh_master) ------------------------
 # Before a start it loads the destination's key into ssh-agent; nothing else does. The helpers are stubs
 # that record what they were asked, and ssh_master itself is a recording stub too.
 eval "$(awk '/^function cssh_master\(\)/,/^}$/' "${root}/bashrc")"
 wlog="${work}/cssh_master.log"
-# shellcheck disable=SC2329  # the stubs below are called by the evaluated cssh_master
+# shellcheck disable=SC2329,SC2317  # the stubs below are called by the evaluated cssh_master
 init_files_cache_ssh_for_host() { printf 'for_host %s\n' "$1" >> "$wlog"; return "${CACHE_RC:-0}"; }
-# shellcheck disable=SC2329  # called by the evaluated cssh_master
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 cache_ssh() { printf 'cache_ssh %s\n' "$*" >> "$wlog"; return "${CACHE_SSH_RC:-0}"; }
-# shellcheck disable=SC2329  # called by the evaluated cssh_master
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 ssh_master() { printf 'ssh_master %s\n' "$*" >> "$wlog"; return 0; }
-# shellcheck disable=SC2329  # called by the evaluated cssh_master
+# shellcheck disable=SC2329,SC2317  # called by the evaluated cssh_master
 wrap() { : > "$wlog"; cssh_master "$@" || true; tr '\n' ';' < "$wlog"; }
 assert_eq 'start caches the key for the host, then runs ssh_master' "$(wrap start alpha)" 'for_host alpha;ssh_master start alpha;'
 assert_eq 'options and their values are not taken for the host' "$(wrap -S /x/s.sock -p 22 start user@alpha --batch)" 'for_host user@alpha;ssh_master -S /x/s.sock -p 22 start user@alpha --batch;'
+init_files_ssh_key_usable() { [[ "$1" != /missing/* ]]; }
 assert_eq 'with -i the named key is cached (check first)' "$(wrap start alpha -i /k/id)" 'cache_ssh -c /k/id;ssh_master start alpha -i /k/id;'
+: > "$wlog"; rc=0; err="$(cssh_master start alpha -i /missing/key 2>&1)" || rc=$?
+assert_eq 'an unusable -i key stops the start' "$rc" '1'
+assert_contains 'and says which key' "$err" '/missing/key'
+assert_eq 'and nothing is cached or run' "$(tr '\n' ';' < "$wlog")" ''
 assert_eq 'with --like the other host decides' "$(wrap start alpha --like beta)" 'for_host beta;ssh_master start alpha --like beta;'
 assert_eq 'stop does not cache anything' "$(wrap stop alpha)" 'ssh_master stop alpha;'
 assert_eq 'run does not cache anything' "$(wrap run alpha uname)" 'ssh_master run alpha uname;'
 assert_eq 'connect does not cache anything' "$(wrap connect alpha)" 'ssh_master connect alpha;'
 assert_eq '--print does not cache anything' "$(wrap start --print alpha)" 'ssh_master start --print alpha;'
+assert_eq '-n (the short print) does not cache anything either' "$(wrap start -n alpha)" 'ssh_master start -n alpha;'
 assert_eq '--help does not cache anything' "$(wrap --help)" 'ssh_master --help;'
 : > "$wlog"; rc=0; CACHE_RC=1 cssh_master start alpha || rc=$?
 assert_eq 'a failed key cache stops the start' "$rc" '1'
 assert_not_contains 'and ssh_master is not run' "$(cat "$wlog")" 'ssh_master'
-unset -f init_files_cache_ssh_for_host cache_ssh ssh_master wrap
+unset -f init_files_cache_ssh_for_host cache_ssh ssh_master wrap init_files_ssh_key_usable
 if grep -qE 'complete .*cssh_master' "${root}/bashrc"; then pass_case 'cssh_master has the ssh_master completion'; else fail_case 'cssh_master has the ssh_master completion'; fi
 
 # --- one library: phone_tunnel and ssh_phone_via_tunnel use lib/ssh_master ---------------------
