@@ -790,6 +790,14 @@ assert_eq 'an escaped quote inside a quoted Include path is kept' "$(complete_ss
 # shellcheck disable=SC2016  # the expected text has a literal ${HOME}
 assert_eq '${HOME} in an Include path is expanded' "$(HOME="$cfg_home" complete_ssh ssh_master start 'env_')" 'env_one'
 assert_eq 'an Include after an unmatched glob is still read' "$(complete_ssh ssh_master start 'after_')" 'after_glob_one'
+# A reference is expanded once: Include ${pat} (a local of the function), a self-referential value and a
+# value with & stay inert, and none of them hangs.
+# shellcheck disable=SC2016  # literal ${...} is the point
+printf 'Include ${pat}\nInclude ${SELFREF_TEST}/x\nInclude ${AMP_TEST}\nHost inert_host\n' | cat - "${home}/.ssh/config" > "${home}/.ssh/config.new" && mv "${home}/.ssh/config.new" "${home}/.ssh/config"
+# shellcheck disable=SC2016  # literal ${...} is the value
+# shellcheck disable=SC2030,SC2031  # HOME is set in the subshell on purpose
+inert_out="$( ( export SELFREF_TEST='${SELFREF_TEST}' AMP_TEST='a&b'; export HOME="$cfg_home"; complete_ssh ssh_master start 'inert_h' ) )"
+assert_eq 'self-referential, local-name and & references do not hang or leak' "$inert_out" 'inert_host'
 # With failglob (and noglob) set in the calling shell the discovery still follows every Include.
 fg_out="$( ( shopt -s failglob; set -f; complete_ssh ssh_master start 'after_' ) )"
 assert_eq 'failglob and noglob in the calling shell do not stop Include following' "$fg_out" 'after_glob_one'

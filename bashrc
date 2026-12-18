@@ -3458,7 +3458,7 @@ function claude-brk-tech()
 # $1 = file, $2 = depth, $3 = newline-separated files already printed (kept in _init_ssh_seen).
 function _init_ssh_config_tree()
 {
-    local file="$1" depth="${2:-0}" pat g oldifs
+    local file="$1" depth="${2:-0}" pat g oldifs rest
     [[ -r "$file" && -f "$file" ]] || return 0
     [[ "$_init_ssh_seen" != *$'\n'"${file}"$'\n'* ]] || return 0
     _init_ssh_seen+="${file}"$'\n'
@@ -3467,11 +3467,16 @@ function _init_ssh_config_tree()
     # One path per line: the awk splits an Include line into its words the way ssh does (blanks
     # separate them; double or single quotes and a backslash keep a blank inside one).
     while IFS= read -r pat; do
-        # ${NAME} (an environment variable) and ~user/ are expanded the way ssh does, without evaluating
-        # anything the config file wrote: the name is restricted to word characters first.
-        while [[ "$pat" =~ \$\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; do
-            pat="${pat/"${BASH_REMATCH[0]}"/${!BASH_REMATCH[1]:-}}"
+        # ${NAME} is expanded once, left to right, from the process environment only (as ssh does):
+        # what a value contains is never scanned again, a name that is only a local of this function
+        # is not seen, and a value with & or ${...} in it stays literal. The name is restricted to
+        # word characters first, so nothing the config file wrote is evaluated.
+        rest="$pat"; pat=""
+        while [[ "$rest" =~ ^([^$]*)\$\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$ ]]; do
+            pat+="${BASH_REMATCH[1]}$(printenv "${BASH_REMATCH[2]}" 2> /dev/null || true)"
+            rest="${BASH_REMATCH[3]}"
         done
+        pat+="$rest"
         if [[ "$pat" =~ ^~([A-Za-z0-9._-]+)(/.*)?$ ]]; then
             g="$(eval "printf %s ~${BASH_REMATCH[1]}" 2> /dev/null)"
             [[ "$g" == /* ]] || continue
