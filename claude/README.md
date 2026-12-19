@@ -60,6 +60,46 @@ The gateway serves dotted ids (`claude-opus-5.5`), while Claude Code's built-in 
 
 `claude/settings.json` restricts `availableModels` to `sonnet` and `haiku` (enforced). `claude --model opus` is then outside the policy and Claude Code silently answers from its default model instead of failing: on a native login the "opus" call really runs on Sonnet, and behind the gateway the built-in default id is refused. A caller that needs a different model must pin it for that one call, for example `claude -p --model opus --settings '{"availableModels":["opus"]}'`, which is what `model-review` does by default. The restriction in `settings.json` stays as it is for interactive sessions.
 
+## Checkpoint and restore: `claude_checkpoint`
+
+Writes one JSON file for every Claude session running on this host, and later reopens iTerm with the same windows, tabs and splits and resumes each session with the launcher it was started with. Files live under `~/scratch/agent-checkpoints/<host>/` (mode 0600 in a 0700 directory, named `<date>-<time>-<microseconds>.json`, plus a `latest.json` link). Only the newest 5 per host are kept (`--keep N` or `INIT_FILES_CLAUDE_CHECKPOINT_KEEP`): every save removes the older ones, `claude_checkpoint prune [--keep N] [--dry-run]` does it on demand, and a file the tool did not name is never touched. `--output FILE` writes elsewhere and prunes nothing.
+
+```bash
+claude_checkpoint setup            # once, macOS: private venv with the pinned iTerm Python API client
+claude_checkpoint notice           # the shutdown notice and the live sessions to deliver it to (JSON)
+claude_checkpoint save             # checkpoint now (--responses FILE adds what the agents answered)
+claude_checkpoint show             # summarize the latest checkpoint
+claude_checkpoint commands         # one resume command per session, for a host with no iTerm
+claude_checkpoint restore --dry-run
+claude_checkpoint restore          # reopen iTerm and resume (refuses while a checkpointed session is still running)
+claude_checkpoint restore --layout-only   # only the geometry: a new window, a bare shell in every pane, nothing resumed
+```
+
+### What is recorded
+
+- **Identity and state** of each live interactive session, from the file Claude keeps for it (`~/.claude/sessions/<pid>.json`): session id, name, working directory, idle/busy status, version. The process is checked too (it must be alive and be `claude`), so a stale file or a reused pid is never listed.
+- **How it was started.** The bashrc session wrapper writes a launch record (`~/.local/state/init-files/claude-launch/<host>/<shell pid>.rec`) with the runner function and the exact arguments, and removes it when the session ends. A record is tied to a session through the shell being an ancestor of the `claude` process, so a reused tty cannot mislead it. The runner names the launcher: `claude`, `claude-bhe`, `claude-brk-commons` or `claude-brk-tech`. A session started before the record existed is inferred from its environment (`BRK_TECH_OPS_DIR` means `claude-brk-tech` (`AZURE_CONFIG_DIR` alone does not, because a plain `claude` can inherit it), a gateway URL means `claude-brk-commons`, otherwise `claude`) and marked `inferred`: `claude-bhe` and `claude` leave no trace in the environment, so an inferred `claude` may have been `claude-bhe`.
+- **The resume command**: `cd <directory> && <launcher> <original arguments> --resume <session id>`. The flags that pick a conversation (`--session-id`, `--resume`, `--continue`, `--from-pr`, `--teleport`) are replaced by one `--resume`; every other option is kept, because `--resume` restores history, model and permission mode but not `--mcp-config`, `--plugin-dir`, `--add-dir`, `--settings` or the tool allow/deny lists. An initial prompt (a word that is not an option or an option's value, wherever it sits among the options, or anything after `--`) is dropped: with `--resume` it would be sent again as a new message. Directories added with `/add-dir` during the session are not known and are not restored.
+- **The iTerm layout** (through iTerm's Python API, which must be enabled in Settings > General > Magic): every window's frame, every tab's split tree (direction and order), and each pane's tty and directory. Restore rebuilds the tree, applies each pane's recorded size in cells (so the dividers land where they were, not at an even split), and types the resume command into each Claude pane (`cd <directory>` into the others). The window's pixel frame can differ by a few pixels, because iTerm snaps the window to whole cells when the sizes are applied. A Claude session that is not in any iTerm window gets a window of its own. `restore --dry-run` prints the same tree. Restored panes are named after their session (`blumkin improvements`, not the id) and are told not to accept title changes from programs, so the window title, which iTerm takes from the active pane, cannot drift to another session's name. The dry-run tree shows no window or tab title for the same reason.
+- **Never recorded**: the gateway token or any other secret in the environment (only its presence is kept, plus the two non-secret directories `claude-brk-tech` depends on), and any command-line argument that looks like it carries a credential (an inline `--settings` JSON with a token, an `--mcp-config` header, anything naming a token, secret, password, key or bearer value). Such an argument is left out of the launch record and the checkpoint, the summary says how many were left out, and you add them back by hand when you resume; on macOS a session with no launch record is read from `ps`, which has already lost the quoting, so when any word on that line looks like a credential all of that session's arguments are left out rather than filtered one by one (the match is by name and shape, so it is a safety net, not a guarantee, and a secret hidden in an argument that looks harmless would still be stored). The files are mode 0600 in a 0700 directory regardless.
+
+### Telling the agents (`notice`)
+
+Claude Code documents no way for a script to post into another session: the inbox socket's message format is not public, and a per-session token guards it. Delivery is therefore done by the agent that runs the checkpoint, with its `SendMessage` tool:
+
+1. `claude_checkpoint notice` prints the notice text and every live session (id, name, status, socket; the caller's own session is marked `self`).
+2. The agent sends the notice to each other session (`notify_when_idle` for the busy ones, so the answer arrives when the turn ends). A message is read between tool calls and never interrupts a running tool.
+3. Each session answers in a few lines: what it is doing, what is next, what a restart would lose (background tasks, monitors, scheduled wakeups, unpushed work), and whether it is safe to stop.
+4. The agent writes the answers to a JSON file `{"<session id or 8-character prefix>": "<reply>"}` and runs `claude_checkpoint save --responses FILE`. The replies are stored with their sessions and shown by `show`.
+
+The checkpoint directory is named after the same per-host key the rest of init-files uses (`init_files_host`: ComputerName on macOS, `termux-<model>` on Termux, sanitized), which the `claude_checkpoint` function passes in. A launch record is trusted only while the shell that wrote it is still the same process; records of shells that were killed (a closed iTerm window never runs the shell's trap) are removed by the next real `save`, and a dry run leaves them alone.
+
+### Limits
+
+- Remote sessions (an iTerm pane running `ssh`, `cesh` or `cmsh` into another host) are not Claude sessions of this host; run `claude_checkpoint` on that host. The pane is restored as a shell in its directory.
+- Background tasks and monitors do not survive a resume; the notice asks each agent to say what would be lost.
+- A session that was never started through the wrappers still resumes, with its launcher inferred (see above).
+
 ## Editing
 
 Edit `claude/settings.json` in the clone and `claude/CLAUDE.md` in the private config overlay (`~/.local/share/config/claude/CLAUDE.md`, committed in that repo; edit the clone's copy only on a host without the overlay). Not the `~/.claude/` paths directly — they are symlinks, so editing either path edits the same file. Commit/push when asked, per [AGENTS.md](../AGENTS.md).
