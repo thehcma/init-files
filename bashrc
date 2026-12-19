@@ -3220,6 +3220,92 @@ function _init_files_agent_session_watch()
     done
 }
 
+# Record how this shell launched Claude, so `claude_checkpoint` can restart a session with the same launcher
+# (claude, claude-bhe, claude-brk-commons, claude-brk-tech) and arguments. The file is NUL-separated
+# (name=value fields, then one arg=value per argument, so any argument survives), keyed by this shell's pid,
+# and removed when the session ends; a record whose shell is gone is ignored by the checkpoint, never trusted.
+# Arguments that look like credentials are not written (only counted).
+# Never fails the launch. $1 = runner function, the rest = the arguments the wrapper was given.
+function _init_files_claude_launch_record()
+{
+    local runner="$1" dir file a omitted=0 old_umask
+    local -r secret_re='token|secret|passw(or)?d|api[_-]?key|(^|[^a-z])key($|[^a-z])|authorization|bearer|credential|(^|[^a-z0-9])sk-[a-z0-9_-]{16,}'
+    shift
+    # Per host, so two hosts sharing a home directory (NFS) do not see or delete each other's records.
+    dir="${INIT_FILES_CLAUDE_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-launch/${init_files_host:-host}}"
+    mkdir -p "$dir" 2> /dev/null || return 0
+    chmod 700 "$dir" 2> /dev/null || true
+    # $BASHPID (bash 4+) is this shell or subshell; $$ is the parent shell for both, so two launches backgrounded from one
+    # shell would share a record. bash 3.2 has no BASHPID and keeps $$.
+    file="${dir}/${BASHPID:-$$}.rec"
+    # An argument that looks like it carries a credential is counted, not written, and the option it was the value of
+    # goes with it (a bare `--settings` left behind would swallow the next option on resume). No ${a,,}: bash 3.2.
+    local lower prev pending=-1 n skip_value=0
+    local -a kept=()
+    for a in "$@"; do
+        if (( skip_value )); then
+            skip_value=0
+            [[ "$a" == -* ]] || { omitted=$((omitted + 1)); continue; }
+        fi
+        lower="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
+        n=${#kept[@]}
+        if [[ "$lower" =~ $secret_re ]]; then
+            omitted=$((omitted + 1))
+            # A secret-named option takes its separate value with it (--token VALUE).
+            if [[ "$a" == -* && "$a" != *=* ]]; then
+                skip_value=1
+                continue
+            fi
+            # Same rules as omit_secret_args in claude/checkpoint.py: a scalar option loses itself with its value, a
+            # variadic one stays pending and goes only when no safe value follows (VALUE_FLAGS / VARIADIC_FLAGS are
+            # kept equal by tests/claude-checkpoint.test).
+            if [[ "$a" != -* && $n -gt 0 && $pending -lt 0 ]]; then
+                prev="${kept[n-1]}"
+                case "$prev" in
+                    --add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--file|--mcp-config|--tools)
+                        pending=$((n - 1)) ;;
+                    --agent|--agents|--autocompact|--betas|--cloud|--debug-file|--effort|--environment|--fallback-model|\
+                    --input-format|--json-schema|--max-budget-usd|--model|-n|--name|--output-format|--permission-mode|\
+                    --permission-prompts|--plugin-dir|--plugin-url|--prompt-suggestions|--remote-control|\
+                    --remote-control-session-name-prefix|--setting-sources|--settings|--system-prompt|\
+                    --system-prompt-file|--append-system-prompt|--append-system-prompt-file|--system-prompt-snapshot|\
+                    -w|--worktree|-d|--debug)
+                        kept=(${kept[@]+"${kept[@]:0:n-1}"}) ;;
+                esac
+            fi
+            continue
+        fi
+        if (( pending >= 0 )); then
+            # Safe value after dropped ones: keep the option. Another option: it had no safe value, drop it.
+            if [[ "$a" == -* ]]; then
+                kept=(${kept[@]+"${kept[@]:0:pending}"} ${kept[@]+"${kept[@]:pending+1}"})
+            fi
+            pending=-1
+        fi
+        kept[${#kept[@]}]="$a"
+    done
+    if (( pending >= 0 )); then
+        kept=(${kept[@]+"${kept[@]:0:pending}"} ${kept[@]+"${kept[@]:pending+1}"})
+    fi
+    # Owner-only from the first byte: the arguments can name private paths and prompts.
+    old_umask="$(umask)"
+    umask 077
+    {
+        printf 'runner=%s\0cwd=%s\0started_at=%s\0omitted=%s\0' "$runner" "$(pwd -P)" "$(date +%s)" "$omitted"
+        for a in ${kept[@]+"${kept[@]}"}; do
+            printf 'arg=%s\0' "$a"
+        done
+    } > "$file" 2> /dev/null || rm -f "$file" 2> /dev/null
+    umask "$old_umask"
+    return 0
+}
+
+function _init_files_claude_launch_record_clear()
+{
+    rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-launch/${init_files_host:-host}}/${BASHPID:-$$}.rec" 2> /dev/null
+    return 0
+}
+
 # Args: kind, then the CLI argv. Runs the CLI (via _init_files_${kind}_run).
 function _init_files_run_session_agent()
 {
@@ -3227,8 +3313,11 @@ function _init_files_run_session_agent()
     shift 2
     ttydev="$(_init_files_find_iterm_tty 2>/dev/null || true)"
     if [[ -z "$ttydev" || ! -t 0 ]]; then
+        [[ "$kind" == claude ]] && _init_files_claude_launch_record "$runner" "$@"
         "$runner" "$@"
-        return
+        rc=$?
+        _init_files_claude_launch_record_clear
+        return "$rc"
     fi
     for a in "$@"; do
         case "$prev" in
@@ -3258,6 +3347,8 @@ function _init_files_run_session_agent()
     # Shells started inside the CLI must not wipe agentsession.
     prev_active="${init_files_iterm_agent_active:-}"
     export init_files_iterm_agent_active=1
+    # After the --session-id pinning above, so the record holds the arguments claude really gets.
+    [[ "$kind" == claude ]] && _init_files_claude_launch_record "$runner" "$@"
     "$runner" "$@"
     rc=$?
     if [[ -n "$watcher" ]]; then
@@ -3271,6 +3362,7 @@ function _init_files_run_session_agent()
         unset init_files_iterm_agent_active
     fi
     clear_agent_iterm_badge
+    _init_files_claude_launch_record_clear
     return "$rc"
 }
 
@@ -3532,6 +3624,67 @@ function claude-brk-tech()
         cd "$ops" || return 1
         _init_files_run_session_agent claude _init_files_claude_brk_tech_run "$@"
     )
+}
+
+# Checkpoint / restore the Claude Code sessions on this host (and their iTerm layout); see claude/README.md.
+function claude_checkpoint()
+{
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py="${CLAUDE_CHECKPOINT_PYTHON3:-}"
+    # An explicit CLAUDE_CHECKPOINT_PYTHON3 wins; else the recorded python3 (the tool-path contract), not whatever the
+    # PATH resolves to.
+    if [[ -z "$py" && -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+        py="$init_tool_python3"
+    fi
+    # init_files_host is the per-host scope key every other init-files state uses; the checkpoint directory follows it.
+    CLAUDE_CHECKPOINT_PYTHON3="${py:-python3}" CLAUDE_CHECKPOINT_HOST="${init_files_host:-}" \
+        "${dir}/claude/claude_checkpoint" "$@"
+}
+
+function _init_files_claude_checkpoint_complete()
+{
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]:-}" cmd="${COMP_WORDS[1]:-}"
+    local dir="${INIT_FILES_CLAUDE_CHECKPOINT_DIR:-$HOME/scratch/agent-checkpoints}"
+    local host="${init_files_host:-}" word f
+    local -a words=() flags=() files=()
+    COMPREPLY=()
+    if (( COMP_CWORD == 1 )); then
+        # shellcheck disable=SC2207
+        COMPREPLY=( $(compgen -W "commands notice prune restore save setup show" -- "$cur") )
+        return 0
+    fi
+    # The value of these options is a path (or, for --keep, a number nobody can guess): hand over to file completion.
+    case "$prev" in
+        --output|--responses) compopt -o default 2> /dev/null; return 0 ;;
+        --keep|--message) return 0 ;;
+    esac
+    case "$cmd" in
+        save) flags=(--dry-run --json --keep --no-layout --output --responses) ;;
+        restore) flags=(--dry-run --force --layout-only --no-run) ;;
+        prune) flags=(--dry-run --keep) ;;
+        notice) flags=(--message) ;;
+        show) flags=(--layout) ;;
+    esac
+    # Offer only the flags not already on the line.
+    for word in "${flags[@]}"; do
+        [[ " ${COMP_WORDS[*]} " == *" ${word} "* ]] || words+=("$word")
+    done
+    # show, restore and commands take a checkpoint file: this host's checkpoints, newest first, by file name.
+    case "$cmd" in
+        show|restore|commands)
+            if [[ -d "${dir}/${host}" ]]; then
+                while IFS= read -r f; do
+                    files+=("${dir}/${host}/${f}")
+                done < <(cd "${dir}/${host}" && ls -1t -- [0-9]*.json latest.json 2> /dev/null)
+            fi
+            ;;
+    esac
+    # Filter by prefix directly (compgen -W would split a path that contains spaces) and quote what needs it.
+    COMPREPLY=()
+    for word in "${words[@]}" ${files[@]+"${files[@]}"}; do
+        [[ "$word" == "$cur"* ]] && COMPREPLY+=("$(printf '%q' "$word")")
+    done
+    # Keep the newest-first order of the checkpoints instead of re-sorting them (bash 4.4 and later).
+    compopt -o nosort 2> /dev/null || true
 }
 
 # Print FILE, then every file its Include lines name (recursively, each file once, at most 8
@@ -15107,6 +15260,9 @@ if [[ $- == *i* ]]; then
     # puts it at 4.4); Bash 3.2 rejects the option and gets the plain registration (sorted).
     complete -o nosort -F _init_files_ssh_master_complete ssh_master cssh_master 2>/dev/null ||
         complete -F _init_files_ssh_master_complete ssh_master cssh_master
+    if type _init_files_claude_checkpoint_complete > /dev/null 2>&1; then
+        complete -o default -F _init_files_claude_checkpoint_complete claude_checkpoint
+    fi
     if type _init_files_resume_agent_session_complete > /dev/null 2>&1; then
         complete -F _init_files_resume_agent_session_complete resume_agent_session
     fi
