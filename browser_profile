@@ -537,7 +537,7 @@ elif mode == 'addsearch':
             backup(con)
             for rid in stale:
                 con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=?%s%s WHERE id=?'
-                            % (''.join(', %s=\'\'' % c for c in post), ", input_encodings='UTF-8'" if enc else ''),
+                            % (''.join(', %s=\'\'' % c for c in post), ", input_encodings=CASE WHEN COALESCE(input_encodings, '') = '' THEN input_encodings ELSE 'UTF-8' END" if enc else ''),
                             (name, url, suggest, now, rid))
         else:
             nid = (con.execute('SELECT MAX(id) FROM keywords').fetchone()[0] or 0) + 1
