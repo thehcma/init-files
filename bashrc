@@ -3228,14 +3228,16 @@ function _init_files_agent_session_watch()
 # Never fails the launch. $1 = runner function, the rest = the arguments the wrapper was given.
 function _init_files_claude_launch_record()
 {
-    local runner="$1" dir file a omitted=0
-    local -r secret_re='token|secret|passw(or)?d|(^|[^a-z])key($|[^a-z])|authorization|bearer|credential|(^|[^a-z0-9])sk-[a-z0-9_-]{16,}'
+    local runner="$1" dir file a omitted=0 old_umask
+    local -r secret_re='token|secret|passw(or)?d|api[_-]?key|(^|[^a-z])key($|[^a-z])|authorization|bearer|credential|(^|[^a-z0-9])sk-[a-z0-9_-]{16,}'
     shift
     # Per host, so two hosts sharing a home directory (NFS) do not see or delete each other's records.
     dir="${INIT_FILES_CLAUDE_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-launch/${init_files_host:-host}}"
     mkdir -p "$dir" 2> /dev/null || return 0
     chmod 700 "$dir" 2> /dev/null || true
-    file="${dir}/$$.rec"
+    # $BASHPID (bash 4+) is this shell or subshell; $$ is the parent shell for both, so two launches backgrounded from one
+    # shell would share a record. bash 3.2 has no BASHPID and keeps $$.
+    file="${dir}/${BASHPID:-$$}.rec"
     # An argument that looks like it carries a credential is counted, not written, and the option it was the value of
     # goes with it (a bare `--settings` left behind would swallow the next option on resume). No ${a,,}: bash 3.2.
     local lower
@@ -3262,18 +3264,22 @@ function _init_files_claude_launch_record()
         fi
         kept[${#kept[@]}]="$a"
     done
+    # Owner-only from the first byte: the arguments can name private paths and prompts.
+    old_umask="$(umask)"
+    umask 077
     {
         printf 'runner=%s\0cwd=%s\0started_at=%s\0omitted=%s\0' "$runner" "$(pwd -P)" "$(date +%s)" "$omitted"
         for a in ${kept[@]+"${kept[@]}"}; do
             printf 'arg=%s\0' "$a"
         done
     } > "$file" 2> /dev/null || rm -f "$file" 2> /dev/null
+    umask "$old_umask"
     return 0
 }
 
 function _init_files_claude_launch_record_clear()
 {
-    rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-launch/${init_files_host:-host}}/$$.rec" 2> /dev/null
+    rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-launch/${init_files_host:-host}}/${BASHPID:-$$}.rec" 2> /dev/null
     return 0
 }
 

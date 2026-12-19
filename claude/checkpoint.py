@@ -19,6 +19,8 @@ omit_secret_args).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import datetime as dt
 import json
 import os
@@ -49,8 +51,8 @@ SESSION_SELECTING_FLAGS = ("--session-id", "--resume", "-r", "--continue", "-c",
 SESSION_SELECTING_WITH_VALUE = frozenset({"--session-id", "--resume", "-r", "--from-pr", "--teleport"})
 
 # Environment names read from a process only to tell the launchers apart. Values are kept only for NON_SECRET.
-ENV_PROBES = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR")
-NON_SECRET_ENV = frozenset({"AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR"})
+ENV_PROBES = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR", "CLAUDE_CONFIG_DIR")
+NON_SECRET_ENV = frozenset({"AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR", "CLAUDE_CONFIG_DIR"})
 
 
 def claude_dir() -> Path:
@@ -142,6 +144,20 @@ def prune_checkpoints(host_dir: Path, keep: int, dry_run: bool = False, protect:
     return stale
 
 
+@contextlib.contextmanager
+def host_lock(host_dir: Path) -> Any:
+    """An exclusive lock on this host's checkpoint directory, held across write, latest.json and prune, so two saves
+    (or a save and a prune) cannot each prune the file the other just published. Released when the process exits."""
+    host_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(host_dir, 0o700)
+    fd = os.open(host_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def sanitize_host(raw: str) -> str:
     """Same rule as bashrc's _init_files_sanitize_host: first label, then anything outside [A-Za-z0-9._-] becomes _."""
     host = re.sub(r"[^A-Za-z0-9._-]", "_", raw.split(".")[0])
@@ -213,11 +229,14 @@ def parse_ps_args(text: str) -> list[str]:
 
 def args_from_ps_safe(args: list[str], exact: bool) -> tuple[list[str], int]:
     """Arguments that can be kept. A ps line is not exact (an inline JSON argument is cut at its spaces, so a token can
-    land in a word that does not look secret), so when anything on it looks like a credential every argument is dropped
-    rather than filtered word by word."""
-    if exact or not any(SECRET_ARG.search(word) for word in args):
+    land in a word that does not look secret), so when anything on it looks like a credential, or like quoted text that shlex
+    may have cut, every argument is dropped rather than filtered word by word."""
+    if exact:
         return args, 0
-    return [], 1
+    # shlex has guessed at the quoting: a word with a quote, brace, backslash or dollar was probably cut or rewritten.
+    if any(SECRET_ARG.search(word) or re.search(r"[\"'{}\\$]", word) for word in args):
+        return [], 1
+    return args, 0
 
 
 def proc_tty(pid: int) -> str:
@@ -272,24 +291,40 @@ def infer_launcher(hints: dict[str, Any]) -> str:
 # never written to a checkpoint or a launch record. The session is marked, and its resume command says so.
 # `sk-` counts only as the start of a long key (sk-ant-...), so words like task-runner or disk-1 are not credentials.
 SECRET_ARG = re.compile(
-    r"token|secret|passw(?:or)?d|(?:^|[^a-z])key(?:$|[^a-z])|authorization|bearer|credential|(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}", re.I
+    r"token|secret|passw(?:or)?d|api[_-]?key|(?:^|[^a-z])key(?:$|[^a-z])|authorization|bearer|credential|"
+    r"(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}", re.I
 )
 
 
 def omit_secret_args(args: list[str]) -> tuple[list[str], int]:
-    """The arguments without any that look like they carry a credential (and the flag a bare value belonged to), and how
-    many were dropped. A dropped argument is not replayed, so the operator has to add it back by hand."""
+    """The arguments without any that look like they carry a credential, and how many were dropped. A dropped argument is
+    not replayed, so the operator has to add it back by hand. The value of a secret-named option (`--token VALUE`) goes
+    with it. A value that was dropped takes its option along only when no safe value follows: `--mcp-config SECRET
+    cfg.json` keeps `--mcp-config cfg.json`, `--settings SECRET --model opus` loses `--settings` (a bare one would
+    swallow `--model` on resume)."""
     kept: list[str] = []
     dropped = 0
+    pending: int | None = None  # index of an option whose values so far were all dropped
+    skip_value = False
     for arg in args:
+        if skip_value:
+            skip_value = False
+            if not arg.startswith("-"):
+                continue
         if SECRET_ARG.search(arg):
             dropped += 1
-            # The flag this was the value of goes too (a bare --settings would swallow the next option), but only a flag
-            # that takes a value: a prompt after --dangerously-skip-permissions must not take that flag with it.
-            if not arg.startswith("-") and kept and (kept[-1] in VALUE_FLAGS or kept[-1] in VARIADIC_FLAGS):
-                kept.pop()
+            if arg.startswith("-"):
+                skip_value = "=" not in arg
+            elif kept and (kept[-1] in VALUE_FLAGS or kept[-1] in VARIADIC_FLAGS) and pending is None:
+                pending = len(kept) - 1
             continue
+        if pending is not None:
+            if arg.startswith("-"):
+                del kept[pending]
+            pending = None
         kept.append(arg)
+    if pending is not None:
+        del kept[pending]
     return kept, dropped
 
 
@@ -307,6 +342,11 @@ VARIADIC_FLAGS = frozenset({
     "--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--file",
     "--mcp-config", "--tools",
 })
+
+
+def restart_env(hints: dict[str, Any]) -> dict[str, str]:
+    value = hints.get("CLAUDE_CONFIG_DIR")
+    return {"CLAUDE_CONFIG_DIR": value} if isinstance(value, str) and value else {}
 
 
 def strip_session_flags(args: list[str]) -> list[str]:
@@ -388,6 +428,11 @@ def process_start(pid: int) -> float | None:
         return None
 
 
+def session_predates_process(started_ms: float, process_start_s: float) -> bool:
+    """True when a session file's start time is clearly earlier than the process that now has its pid."""
+    return started_ms / 1000 < process_start_s - RECORD_START_SLACK_S
+
+
 # A record's recorded time and the shell's start time are read a moment apart, and ps rounds to whole seconds.
 RECORD_START_SLACK_S = 5
 
@@ -433,10 +478,13 @@ def quote(words: list[str]) -> str:
     return " ".join(shlex.quote(w) for w in words)
 
 
-def restart_command(launcher: str, extra_args: list[str], session_id: str, cwd: str) -> str:
-    """What to type into a fresh shell: change to the working directory, then the same launcher resuming the session."""
+def restart_command(launcher: str, extra_args: list[str], session_id: str, cwd: str, env: dict[str, str] | None = None) -> str:
+    """What to type into a fresh shell: change to the working directory, then the same launcher resuming the session,
+    with the non-secret environment the session ran under (today only CLAUDE_CONFIG_DIR, so a session kept in another
+    configuration directory is found)."""
     words = [launcher, *extra_args, "--resume", session_id]
-    return f"cd {shlex.quote(cwd)} && {quote(words)}"
+    prefix = "".join(f"{name}={shlex.quote(value)} " for name, value in (env or {}).items())
+    return f"cd {shlex.quote(cwd)} && {prefix}{quote(words)}"
 
 
 def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -447,6 +495,11 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
     pid = data.get("pid")
     session_id = data.get("sessionId")
     if not isinstance(pid, int) or not isinstance(session_id, str) or not pid_alive(pid):
+        return None
+    started = data.get("startedAt")
+    begun = process_start(pid)
+    if isinstance(started, (int, float)) and begun is not None and session_predates_process(started, begun):
+        # The file belongs to an earlier process that had this pid; the new one has not rewritten it yet.
         return None
     args, exact = proc_args(pid)
     if not args or Path(args[0]).name != "claude":
@@ -488,7 +541,7 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
         "process_args": process_args,
         "omitted_args": dropped + omitted_by_record,
         "launcher": {"command": launcher, "source": source, "args": extra, "env_hints": hints},
-        "restart": {"cwd": cwd, "shell_command": restart_command(launcher, extra, session_id, cwd)},
+        "restart": {"cwd": cwd, "shell_command": restart_command(launcher, extra, session_id, cwd, restart_env(hints))},
     }
 
 
@@ -569,21 +622,33 @@ def load_checkpoint(path: Path) -> dict[str, Any]:
 
 def resolve_checkpoint(arg: str | None) -> Path:
     if arg:
-        return Path(arg).expanduser()
+        # Resolved once, through any symlink (latest.json), so every later step reads the same file.
+        return Path(arg).expanduser().resolve()
     latest = checkpoint_dir() / host_key() / "latest.json"
     if not latest.exists():
         raise SystemExit(f"claude_checkpoint: no checkpoint for this host yet ({latest} is missing)")
     return latest.resolve()
 
 
+def pane_sessions(checkpoint: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """(tty -> the session that gets that pane, the sessions that get none). Two live sessions can share a tty (one
+    suspended, a second started in the same pane); the first keeps the pane and the others are restored in a window of
+    their own, so none is silently left out."""
+    chosen: dict[str, dict[str, Any]] = {}
+    rest: list[dict[str, Any]] = []
+    for sess in checkpoint.get("claude_sessions", []):
+        tty = f"/dev/{sess['tty']}" if sess.get("tty") else ""
+        if tty and tty not in chosen:
+            chosen[tty] = sess
+        else:
+            rest.append(sess)
+    return chosen, rest
+
+
 def pane_plan(checkpoint: dict[str, Any]) -> dict[str, str]:
     """tty -> the command to type into the restored pane. Claude panes resume the session; every other pane just
     returns to its directory."""
-    plan: dict[str, str] = {}
-    for sess in checkpoint.get("claude_sessions", []):
-        if sess.get("tty"):
-            plan[f"/dev/{sess['tty']}"] = sess["restart"]["shell_command"]
-    return plan
+    return {tty: sess["restart"]["shell_command"] for tty, sess in pane_sessions(checkpoint)[0].items()}
 
 
 def layout_ttys(layout: dict[str, Any] | None) -> set[str]:
@@ -601,22 +666,24 @@ def layout_ttys(layout: dict[str, Any] | None) -> set[str]:
     return found
 
 
-def orphan_commands(checkpoint: dict[str, Any], commands: dict[str, str] | None = None) -> list[str]:
-    """Resume commands of sessions whose terminal is not in the recorded iTerm layout (another terminal app, or a window
-    iTerm does not report), so restore opens them in a tab of their own instead of dropping them."""
+def orphan_sessions(checkpoint: dict[str, Any]) -> list[dict[str, Any]]:
+    """Sessions with no pane in the recorded layout: another terminal app, a window iTerm does not report, no tty at
+    all, or a tty another session already took."""
+    chosen, rest = pane_sessions(checkpoint)
     known = layout_ttys(checkpoint.get("iterm"))
-    found: list[tuple[str, str]] = []
-    for sess in checkpoint.get("claude_sessions", []):
-        tty = f"/dev/{sess['tty']}" if sess.get("tty") else ""
-        if tty not in known:
-            found.append((tty or sess["session_id"], sess["restart"]["shell_command"]))
-    return [command for _, command in sorted(found)]
+    found = rest + [sess for tty, sess in chosen.items() if tty not in known]
+    return sorted(found, key=lambda sess: (sess.get("tty") or "", sess["session_id"]))
+
+
+def orphan_commands(checkpoint: dict[str, Any], commands: dict[str, str] | None = None) -> list[str]:
+    """Resume commands of the orphan sessions, so restore opens them in a tab of their own instead of dropping them."""
+    return [sess["restart"]["shell_command"] for sess in orphan_sessions(checkpoint)]
 
 
 def render_layout(checkpoint: dict[str, Any], fd: int = 1) -> list[str]:
     """The recorded iTerm layout as an indented tree, each pane labelled with the Claude session in it (id, launcher,
     name) or else the program it ran, so a dry run shows what restore would rebuild and which command goes where."""
-    by_tty = {f"/dev/{s['tty']}": s for s in checkpoint.get("claude_sessions", []) if s.get("tty")}
+    by_tty = pane_sessions(checkpoint)[0]
     lines: list[str] = []
 
     def walk(node: dict[str, Any], indent: str) -> None:
@@ -642,11 +709,9 @@ def render_layout(checkpoint: dict[str, Any], fd: int = 1) -> list[str]:
         )
         for tab in window.get("tabs", []):
             walk(tab["root"], "    ")
-    known = layout_ttys(layout)
-    for sess in checkpoint.get("claude_sessions", []):
-        if f"/dev/{sess.get('tty')}" not in known:
-            lines.append(paint(fd, "33", "not in any iTerm window (restored in a window of its own): claude "
-                                         f"{sess['session_id'][:8]}"))
+    for sess in orphan_sessions(checkpoint):
+        lines.append(paint(fd, "33", "no pane in the layout (restored in a window of its own): claude "
+                                     f"{sess['session_id'][:8]}"))
     return lines
 
 
@@ -667,8 +732,8 @@ def format_summary(checkpoint: dict[str, Any], fd: int = 1) -> str:
         lines.append(f"      {dim(fd, sess['restart']['shell_command'])}")
         if sess.get("omitted_args"):
             lines.append(
-                "      " + paint(fd, "33", f"{sess['omitted_args']} argument(s) that looked like credentials were left "
-                                           "out: add them back by hand")
+                "      " + paint(fd, "33", f"{sess['omitted_args']} argument(s) were left out because they looked like "
+                                           "credentials or could not be read exactly: add them back by hand")
             )
         reply = sess.get("agent_reply")
         if reply:
@@ -708,14 +773,17 @@ def cmd_collect(args: argparse.Namespace) -> int:
             print("\nfull checkpoint JSON:")
             print(json.dumps(checkpoint, indent=2, sort_keys=True))
         return 0
-    write_json_atomic(path, checkpoint)
-    if not args.output:
-        latest = path.parent / "latest.json"
-        tmp_link = path.parent / f".latest.{os.getpid()}"
-        tmp_link.unlink(missing_ok=True)  # a leftover from a save that crashed with this pid
-        tmp_link.symlink_to(path.name)
-        os.replace(tmp_link, latest)
-        removed = prune_checkpoints(path.parent, keep, protect=path)
+    if args.output:
+        write_json_atomic(path, checkpoint)
+    else:
+        with host_lock(path.parent):
+            write_json_atomic(path, checkpoint)
+            latest = path.parent / "latest.json"
+            tmp_link = path.parent / f".latest.{os.getpid()}"
+            tmp_link.unlink(missing_ok=True)  # a leftover from a save that crashed with this pid
+            tmp_link.symlink_to(path.name)
+            os.replace(tmp_link, latest)
+            removed = prune_checkpoints(path.parent, keep, protect=path)
         if removed:
             print(f"removed {len(removed)} older checkpoint(s), keeping the newest {keep}", file=sys.stderr)
     print(path)
@@ -726,9 +794,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
 def cmd_prune(args: argparse.Namespace) -> int:
     host_dir = checkpoint_dir() / host_key()
     # The file latest.json names is never removed, so show/commands/restore with no argument keep working.
-    latest = host_dir / "latest.json"
-    protect = Path(os.readlink(latest)) if latest.is_symlink() else None
-    removed = prune_checkpoints(host_dir, keep_count(args.keep), dry_run=args.dry_run, protect=protect)
+    keep = keep_count(args.keep)
+    if args.dry_run or not host_dir.is_dir():
+        latest = host_dir / "latest.json"
+        protect = Path(os.readlink(latest)) if latest.is_symlink() else None
+        removed = prune_checkpoints(host_dir, keep, dry_run=True, protect=protect)
+    else:
+        with host_lock(host_dir):
+            latest = host_dir / "latest.json"
+            protect = Path(os.readlink(latest)) if latest.is_symlink() else None
+            removed = prune_checkpoints(host_dir, keep, protect=protect)
     verb = "would remove" if args.dry_run else "removed"
     print(f"{heading(1, verb)} {len(removed)} checkpoint(s) in {host_dir}"
           + "".join(f"\n  {dim(1, p.name)}" for p in removed))
@@ -761,16 +836,16 @@ def cmd_commands(args: argparse.Namespace) -> int:
 
 def session_names(checkpoint: dict[str, Any]) -> dict[str, str]:
     """tty device -> the session's name, which restore uses as that pane's title."""
-    return {
-        f"/dev/{s['tty']}": s["name"] for s in checkpoint.get("claude_sessions", []) if s.get("tty") and s.get("name")
-    }
+    return {tty: s["name"] for tty, s in pane_sessions(checkpoint)[0].items() if s.get("name")}
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
     """The pane plan as JSON, for iterm_layout.py build."""
     checkpoint = load_checkpoint(resolve_checkpoint(args.file))
     commands = pane_plan(checkpoint)
-    json.dump({"layout": checkpoint.get("iterm"), "commands": commands, "names": session_names(checkpoint), "orphans": orphan_commands(checkpoint, commands)},
+    ids = {s["restart"]["shell_command"]: s["session_id"] for s in checkpoint.get("claude_sessions", [])}
+    json.dump({"layout": checkpoint.get("iterm"), "commands": commands, "names": session_names(checkpoint),
+               "orphans": orphan_commands(checkpoint, commands), "session_ids": ids},
               sys.stdout)
     sys.stdout.write("\n")
     return 0
@@ -826,6 +901,11 @@ def cmd_conflicts(args: argparse.Namespace) -> int:
     return CONFLICT_EXIT if clash else 0
 
 
+def cmd_is_live(args: argparse.Namespace) -> int:
+    """Exit CONFLICT_EXIT when the given session id is running now, else 0 (used by restore just before it types)."""
+    return CONFLICT_EXIT if args.session_id in {s["session_id"] for s in collect_sessions()} else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="checkpoint.py")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -841,6 +921,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prune.add_argument("--keep", help=f"checkpoints to keep (default {DEFAULT_KEEP})")
     p_prune.add_argument("--dry-run", action="store_true")
     p_prune.set_defaults(func=cmd_prune)
+    p_live = sub.add_parser("is-live", help="exit 10 when a session id is running now")
+    p_live.add_argument("session_id")
+    p_live.set_defaults(func=cmd_is_live)
     p_notice = sub.add_parser("notice", help="print the shutdown notice and its recipients as JSON")
     p_notice.add_argument("--message", help="replace the default notice text")
     p_notice.set_defaults(func=cmd_notice)

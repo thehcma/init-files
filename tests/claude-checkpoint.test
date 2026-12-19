@@ -89,7 +89,7 @@ assert_eq 'the session id and the original session flag are dropped, the other a
     "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["launcher"]["args"]')" "['--model', 'opus', '--add-dir', '/tmp/two words']"
 assert_eq 'the restart command resumes the session with the same launcher and arguments' \
     "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["restart"]["shell_command"]')" \
-    "cd '${tmp}/work dir' && claude-bhe --model opus --add-dir '/tmp/two words' --resume ${id_a}"
+    "cd '${tmp}/work dir' && CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR} claude-bhe --model opus --add-dir '/tmp/two words' --resume ${id_a}"
 assert_contains 'the summary names the session' "$out" "11111111"
 
 printf '\n=== secrets are never written to the checkpoint ===\n'
@@ -181,7 +181,7 @@ assert_contains 'the tree labels a Claude pane with its session and launcher' "$
 assert_contains 'and any other pane with its program and directory' "$got" 'shell (vim) in /x'
 assert_not_contains 'the tree shows no window or tab title' "$got" ' tab 1'
 assert_eq 'the window line is followed straight by the layout' "$(sed -n 2p <<< "$got")" '    side by side:'
-assert_contains 'a session outside every window is called out' "$got" 'not in any iTerm window (restored in a window of its own): claude 99999999'
+assert_contains 'a session outside every window is called out' "$got" 'no pane in the layout (restored in a window of its own): claude 99999999'
 
 printf '\n=== restore refuses while a checkpointed session is running ===\n'
 rc=0
@@ -286,7 +286,7 @@ checkpoint = {"iterm": {"windows": [{"tabs": [{"root": {"type": "pane", "tty": "
 print(cp.orphan_commands(checkpoint))
 PY
 )"
-assert_eq 'a session outside the layout, or with no tty at all, is an orphan; the one in a pane is not' "$got" "['orphan', 'no-tty']"
+assert_eq 'a session outside the layout, or with no tty at all, is an orphan; the one in a pane is not' "$got" "['no-tty', 'orphan']"
 
 printf '\n=== restored panes are named after their session ===\n'
 got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
@@ -411,7 +411,7 @@ start_fake "99999999-aaaa-4bbb-8ccc-dddddddddddd" ANTHROPIC_BASE_URL=https://gat
 write_record "$$" _init_files_claude_run --settings '{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-verysecret"}}' --model opus
 python3 "${root}/claude/checkpoint.py" collect --output "${tmp}/secret.json" > /dev/null 2>&1
 assert_not_contains 'the token is in neither the checkpoint nor its summary' "$(cat "${tmp}/secret.json")" 'verysecret'
-assert_contains 'the summary says an argument was left out' "$("$cc" show "${tmp}/secret.json")" 'looked like credentials were left out'
+assert_contains 'the summary says an argument was left out' "$("$cc" show "${tmp}/secret.json")" 'looked like credentials or could not be read exactly'
 rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
 _init_files_claude_launch_record _init_files_claude_run --settings '{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-verysecret"}}' --model opus
 assert_not_contains 'the bashrc launch record never writes it either' "$(tr '\0' '\n' < "${INIT_FILES_CLAUDE_LAUNCH_DIR}/$$.rec")" 'verysecret'
@@ -614,6 +614,68 @@ unstamp() { sed -E 's/[0-9]{8}-[0-9]{6}-[0-9]{6}\.json/STAMP.json/; s/[0-9]{4}-[
 plain="$("$cc" save --dry-run --no-layout 2>&1 | unstamp)"
 coloured="$(CLICOLOR_FORCE=1 "$cc" save --dry-run --no-layout 2>&1 | sed "s/$(printf '\033')\[[0-9;]*m//g" | unstamp)"
 assert_eq 'colour is decoration only: the words are the same without the codes' "$coloured" "$plain"
+
+printf '\n=== review round: secrets, variadic options, ps quoting, shared tty, config dir, lock ===\n'
+got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
+cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+o = cp.omit_secret_args
+print(o(["--mcp-config", "Bearer abc", "cfg.json", "--model", "opus"]))
+print(o(["--settings", "sk-ant-aaaaaaaaaaaaaaaaaaaa", "--model", "opus"]))
+print(o(["--token", "abc123", "--model", "opus"]))
+print(o(["--apiKey=zzz", "--model", "opus"]))
+print(o(["--settings", "apiKey: zzz", "-p"]))
+print(cp.args_from_ps_safe(["--settings", '{"a:', '1}'], False))
+print(cp.args_from_ps_safe(["--model", "opus"], False))
+launcher = {"command": "claude"}
+def sess(i, tty): return {"session_id": i, "tty": tty, "restart": {"shell_command": "r-" + i}}
+cp_ = {"iterm": {"windows": [{"tabs": [{"root": {"type": "pane", "tty": "/dev/ttys1"}}]}]},
+       "claude_sessions": [sess("a", "ttys1"), sess("b", "ttys1")]}
+print(cp.pane_plan(cp_), cp.orphan_commands(cp_))
+print(cp.restart_command("claude", ["--model", "opus"], "ID", "/w", {"CLAUDE_CONFIG_DIR": "/c d"}))
+print(cp.session_predates_process(1_000_000, 5000), cp.session_predates_process(5_000_000, 5000))
+PY
+)"
+assert_eq 'a safe config file after a dropped inline value keeps the option' "$(sed -n 1p <<< "$got")" "(['--mcp-config', 'cfg.json', '--model', 'opus'], 1)"
+assert_eq 'an option with only a dropped value loses the option' "$(sed -n 2p <<< "$got")" "(['--model', 'opus'], 1)"
+assert_eq 'a secret-named option takes its value with it' "$(sed -n 3p <<< "$got")" "(['--model', 'opus'], 1)"
+assert_eq 'camelCase apiKey is caught' "$(sed -n 4p <<< "$got")" "(['--model', 'opus'], 1)"
+assert_eq 'apiKey in an inline value is caught and the option with it' "$(sed -n 5p <<< "$got")" "(['-p'], 1)"
+assert_eq 'a ps line with quoted-looking words is dropped whole' "$(sed -n 6p <<< "$got")" "([], 1)"
+assert_eq 'a plain ps line is kept' "$(sed -n 7p <<< "$got")" "(['--model', 'opus'], 0)"
+assert_eq 'two sessions on one tty: one gets the pane, the other a window of its own' "$(sed -n 8p <<< "$got")" "{'/dev/ttys1': 'r-a'} ['r-b']"
+assert_eq 'the resume command carries CLAUDE_CONFIG_DIR' "$(sed -n 9p <<< "$got")" "cd /w && CLAUDE_CONFIG_DIR='/c d' claude --model opus --resume ID"
+assert_eq 'a session file older than its process is stale' "$(sed -n 10p <<< "$got")" 'True False'
+rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
+_init_files_claude_launch_record _init_files_claude_run --model opus
+rec="$(find "${INIT_FILES_CLAUDE_LAUNCH_DIR}" -name '*.rec' | head -1)"
+assert_eq 'the launch record is owner-only' "$(stat -c '%a' "$rec" 2> /dev/null || stat -f '%Lp' "$rec")" '600'
+rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
+a_pid=""
+{ _init_files_claude_launch_record _init_files_claude_run --one; } &
+a_pid=$!
+{ _init_files_claude_launch_record _init_files_claude_run --two; } &
+wait "$a_pid" "$!"
+assert_eq 'two launches backgrounded from one shell write two records' "$(find "${INIT_FILES_CLAUDE_LAUNCH_DIR}" -name '*.rec' | wc -l | tr -d ' ')" '2'
+rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
+assert_contains 'restore checks again, right before typing, that a session is not running' "$build_src" 'is_live(live_check'
+assert_contains 'and waits for a quiet shell prompt first' "$build_src" 'await wait_for_prompt(session)'
+assert_contains 'a missing tab or root session is reported before any send' "$build_src" 'iTerm gave no tab or session'
+assert_contains 'save and prune share one lock on the host directory' "$(cat "${root}/claude/checkpoint.py")" 'with host_lock('
+rc=0
+python3 "${root}/claude/checkpoint.py" is-live 99999999-aaaa-4bbb-8ccc-dddddddddddd > /dev/null 2>&1 || rc=$?
+assert_eq 'is-live exits 10 for a running session' "$rc" '10'
+python3 "${root}/claude/checkpoint.py" is-live 00000000-0000-4000-8000-000000000000 > /dev/null 2>&1
+assert_eq 'and 0 for one that is not' "$?" '0'
+
+printf '\n=== an interpreter older than 3.8 is refused with a message ===\n'
+printf '#!/bin/sh\nexit 1\n' > "${tmp}/old-python"
+chmod +x "${tmp}/old-python"
+rc=0
+out="$(CLAUDE_CHECKPOINT_PYTHON3="${tmp}/old-python" "$cc" show 2>&1)" || rc=$?
+assert_exit_nonzero 'an old python3 fails' "$rc"
+assert_contains 'and says what is needed' "$out" 'needs Python 3.8 or newer'
 
 printf '\n=== restore --no-run types nothing, so running sessions do not block it ===\n'
 out="$("$cc" restore --no-run --dry-run "${tmp}/e.json" 2>&1)" || true

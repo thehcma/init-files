@@ -19,8 +19,10 @@ without iTerm; only dump_layout / build_layout touch the API.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import shlex
+import subprocess
 import sys
 from typing import Any
 
@@ -124,6 +126,40 @@ async def dump_layout(connection: Any) -> dict[str, Any]:
     return {"windows": windows}
 
 
+def is_live(check: list[str], session_id: str | None) -> bool:
+    """Ask checkpoint.py whether a checkpointed session is running right now (exit 10), just before its command is sent:
+    one that was started by hand while the layout was being built must not be resumed a second time."""
+    if not session_id:
+        return False
+    try:
+        return subprocess.run([*check, session_id], capture_output=True, timeout=20, check=False).returncode == 10
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+async def wait_for_prompt(session: Any, deadline_s: float = 20.0, quiet_s: float = 1.5) -> bool:
+    """Wait until a new pane's shell has finished its startup output: the screen has text and has not changed for
+    `quiet_s` seconds. Typing before that can answer a startup prompt (an update or auth offer) with the resume command
+    instead of running it. False when the pane is still changing, or empty, after the deadline."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + deadline_s
+    last = None
+    stable_since = loop.time()
+    while loop.time() < end:
+        try:
+            screen = await session.async_get_screen_contents()
+            text = "\n".join(screen.line(i).string for i in range(screen.number_of_lines))
+        except Exception:  # noqa: BLE001 - treat an unreadable screen as not ready
+            text = ""
+        if text.strip() and text == last:
+            if loop.time() - stable_since >= quiet_s:
+                return True
+        else:
+            last, stable_since = text, loop.time()
+        await asyncio.sleep(0.25)
+    return False
+
+
 async def build_layout(
     connection: Any,
     layout: dict[str, Any],
@@ -131,6 +167,8 @@ async def build_layout(
     run: bool,
     orphans: list[str] | None = None,
     names: dict[str, str] | None = None,
+    live_check: list[str] | None = None,
+    session_ids: dict[str, str] | None = None,
 ) -> int:
     import iterm2  # noqa: PLC0415
 
@@ -154,7 +192,10 @@ async def build_layout(
             )
         for tab_index, tab_spec in enumerate(win.get("tabs", [])):
             tab = window.current_tab if tab_index == 0 else await window.async_create_tab()
-            root_session = tab.current_session
+            root_session = tab.current_session if tab is not None else None
+            if root_session is None:
+                print(f"iterm_layout: iTerm gave no tab or session for tab {tab_index + 1} of a window", file=sys.stderr)
+                return 1
             sessions: dict[tuple[int, ...], Any] = {(): root_session}
             for op in plan_build(tab_spec["root"]):
                 if op["op"] == "alias":
@@ -193,15 +234,32 @@ async def build_layout(
             return 1
         for index, command in enumerate(orphans):
             tab = window.current_tab if index == 0 else await window.async_create_tab()
+            session = tab.current_session if tab is not None else None
+            if session is None:
+                print(f"iterm_layout: iTerm gave no tab or session for the extra session {index + 1}", file=sys.stderr)
+                return 1
             if run:
-                pending.append((tab.current_session, command))
+                pending.append((session, command))
             created += 1
-    for sent, (session, command) in enumerate(pending):
+    sent = 0
+    skipped: list[str] = []
+    for session, command in pending:
+        if live_check and session_ids and is_live(live_check, session_ids.get(command)):
+            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} is running now")
+            continue
+        if not await wait_for_prompt(session):
+            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} has no shell prompt yet")
+            continue
         try:
             await session.async_send_text(command + "\n", suppress_broadcast=True)
         except Exception as exc:  # noqa: BLE001
             print(f"iterm_layout: sent {sent} of {len(pending)} commands, then: {exc}", file=sys.stderr)
             return 1
+        sent += 1
+    if skipped:
+        print(f"iterm_layout: sent {sent} of {len(pending)} commands; not sent: " + "; ".join(skipped)
+              + " (type those resume commands by hand, `claude_checkpoint commands` lists them)", file=sys.stderr)
+        return 1
     print(f"iterm_layout: restored {created} pane(s)", file=sys.stderr)
     return 0
 
@@ -213,6 +271,7 @@ def main(argv: list[str]) -> int:
     build = sub.add_parser("build")
     build.add_argument("--no-run", action="store_true", help="recreate the panes but type nothing into them")
     build.add_argument("--no-orphans", action="store_true", help="skip the window for sessions that were in no iTerm window")
+    build.add_argument("--live-check", nargs="+", metavar="CMD", help="command that exits 10 when the session id given as its last argument is running")
     args = parser.parse_args(argv)
 
     try:
@@ -234,7 +293,8 @@ def main(argv: list[str]) -> int:
             layout = payload.get("layout") or {"windows": []}
             result["code"] = await build_layout(
                 connection, layout, payload.get("commands", {}), not args.no_run,
-                [] if args.no_orphans else payload.get("orphans", []), payload.get("names", {})
+                [] if args.no_orphans else payload.get("orphans", []), payload.get("names", {}),
+                args.live_check, payload.get("session_ids", {})
             )
 
     try:

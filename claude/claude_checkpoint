@@ -49,6 +49,11 @@ USAGE
 
 cc_py()
 {
+    # checkpoint.py needs Python 3.8 or newer (from __future__ annotations, Path.unlink(missing_ok=)); an older distro
+    # python3 (Rocky 8 ships 3.6) would otherwise die with a SyntaxError before any message.
+    if ! "$cc_python3" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2> /dev/null; then
+        init_files_die "claude_checkpoint needs Python 3.8 or newer; $cc_python3 is older or missing (set CLAUDE_CHECKPOINT_PYTHON3)"
+    fi
     "$cc_python3" "${cc_script_dir}/checkpoint.py" "$@"
 }
 
@@ -150,6 +155,7 @@ cc_restore()
     layout_py="$(cc_layout_python)" || init_files_die "claude_checkpoint restore needs 'claude_checkpoint setup' (macOS)"
     local -a build=("${layout_py}" "${cc_script_dir}/iterm_layout.py" build)
     (( run )) || build+=(--no-run)
+    (( ! run )) || build+=(--live-check "$cc_python3" "${cc_script_dir}/checkpoint.py" is-live)
     (( ! layout_only )) || build+=(--no-orphans)
     "${build[@]}" <<< "$plan"
 }
