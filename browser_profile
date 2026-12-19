@@ -573,7 +573,18 @@ elif mode == 'opensearch':
     for el in tree.iter():
         if local(el.tag) == 'ShortName' and not nm:
             nm = (el.text or '').strip()
+        elif local(el.tag) == 'InputEncoding':
+            # The row is stored as UTF-8; a description that wants another encoding would send
+            # wrongly encoded queries, so it is refused rather than approximated.
+            enc_name = (el.text or '').strip().lower().replace('_', '-')
+            if enc_name not in ('utf-8', 'utf8'):
+                sys.stderr.write('the description declares InputEncoding %s; only UTF-8 is supported\n' % (el.text or '').strip())
+                sys.exit(2)
         elif local(el.tag) == 'Url':
+            # Only a results URL is a search URL (rel defaults to results; self, collection, ...
+            # are other things).
+            if 'results' not in el.get('rel', 'results').split():
+                continue
             t, tpl = el.get('type', ''), el.get('template', '')
             # A GET query may be given as <Param name= value=/> children (the OpenSearch Parameter
             # extension): append them to the template, as the browser's own parser does.

@@ -1843,6 +1843,29 @@ XML
 run --edge add-search Default --opensearch "file://${work}/os-param2.xml" --yes
 assert_exit_0 'Param children are appended before a fragment' "$rc"
 assert_eq 'the query goes before the #, literals are encoded, placeholders kept' "$(kwq "select url from keywords where keyword='paramfrag'")" 'http://h/search?q={searchTerms}&tag=C%2B%2B%20%26%20more#results'
+cat > "${work}/os-rel.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Relpick</ShortName>
+  <Url type="text/html" rel="self" template="http://h/self/?q={searchTerms}"/>
+  <Url type="text/html" rel="results" template="http://h/results/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-rel.xml" --yes
+assert_exit_0 'a rel=self entry before the results entry is skipped' "$rc"
+assert_eq 'and the results URL is the one stored' "$(kwq "select url from keywords where keyword='relpick'")" 'http://h/results/?q={searchTerms}'
+cat > "${work}/os-enc.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Latin</ShortName>
+  <InputEncoding>ISO-8859-1</InputEncoding>
+  <Url type="text/html" template="http://h/latin/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-enc.xml" --yes
+assert_exit_nonzero 'a non-UTF-8 InputEncoding is refused' "$rc"
+assert_contains 'and the reason says so' "$out" 'only UTF-8 is supported'
+assert_eq 'and nothing is added for it (encoding)' "$(kwq "select count(*) from keywords where keyword='latin'")" '0'
 # keyword is not unique: a custom row next to a built-in one must not be updated.
 kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
 run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
