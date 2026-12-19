@@ -1877,6 +1877,19 @@ run --edge add-search Default --opensearch "file://${work}/os-enc.xml" --yes
 assert_exit_nonzero 'a non-UTF-8 InputEncoding is refused' "$rc"
 assert_contains 'and the reason says so' "$out" 'only UTF-8 is supported'
 assert_eq 'and nothing is added for it (encoding)' "$(kwq "select count(*) from keywords where keyword='latin'")" '0'
+# A row with a legacy input encoding is stale even when name and URLs match, and an update resets it to UTF-8.
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, suggest_url, prepopulate_id, input_encodings) values (93, 'Latinrow', 'lat1', '', 'http://l/?q={searchTerms}', '', 0, 'ISO-8859-1')"
+run --edge add-search Default --name Latinrow --url 'http://l/?q={searchTerms}' --keyword lat1 --yes
+assert_exit_0 'a row with a legacy encoding is corrected even when name and URL match' "$rc"
+assert_eq 'and its encoding is reset to UTF-8' "$(kwq "select input_encodings from keywords where id=93")" 'UTF-8'
+run --edge add-search Default --name Latinrow --url 'http://l/?q={searchTerms}' --keyword lat1 --yes
+assert_contains 'then a rerun is a no-op' "$out" 'already up to date'
+# An empty encoding is the browser's default: an update for another reason leaves it empty.
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, suggest_url, prepopulate_id, input_encodings) values (94, 'Emptyenc', 'emp1', '', 'http://e/?q={searchTerms}', '', 0, '')"
+run --edge add-search Default --name Emptyenc --url 'http://e2/?q={searchTerms}' --keyword emp1 --yes
+assert_exit_0 'a row with an empty encoding is updated' "$rc"
+assert_eq 'and its empty encoding stays empty' "$(kwq "select quote(input_encodings) from keywords where id=94")" "''"
+assert_eq 'while its URL changed' "$(kwq "select url from keywords where id=94")" 'http://e2/?q={searchTerms}'
 # keyword is not unique: a custom row next to a built-in one must not be updated.
 kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
 run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes

@@ -519,18 +519,26 @@ elif mode == 'addsearch':
         post = [c for c in ('search_url_post_params', 'suggest_url_post_params') if c in cols]
         sel = ['id', 'short_name', 'url', "COALESCE(suggest_url, '')"]
         sel += ['COALESCE(%s, 0)' % c for c in guard] + ["COALESCE(%s, '')" % c for c in post]
+        # A row that carries a legacy input encoding would misencode non-ASCII searches once its URL is
+        # replaced, so a non-UTF-8 value counts as stale and the update resets it (empty = default).
+        enc = 'input_encodings' in cols
+        if enc:
+            sel.append("COALESCE(input_encodings, '')")
         rows = con.execute('SELECT %s FROM keywords WHERE LOWER(keyword) = ?' % ', '.join(sel), (kw,)).fetchall()
         if rows:
             if any(any(r[4:4 + len(guard)]) for r in rows):
                 sys.exit(11)
+            pe = 4 + len(guard) + len(post)
             stale = [r[0] for r in rows
-                     if (r[1], r[2], r[3]) != (name, url, suggest) or any(r[4 + len(guard):])]
+                     if (r[1], r[2], r[3]) != (name, url, suggest) or any(r[4 + len(guard):pe])
+                     or (enc and r[pe].lower().replace('_', '-') not in ('', 'utf-8', 'utf8'))]
             if not stale:
                 sys.exit(10)
             backup(con)
             for rid in stale:
-                con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=?%s WHERE id=?'
-                            % ''.join(', %s=\'\'' % c for c in post), (name, url, suggest, now, rid))
+                con.execute('UPDATE keywords SET short_name=?, url=?, suggest_url=?, last_modified=?%s%s WHERE id=?'
+                            % (''.join(', %s=\'\'' % c for c in post), ", input_encodings=CASE WHEN COALESCE(input_encodings, '') = '' THEN input_encodings ELSE 'UTF-8' END" if enc else ''),
+                            (name, url, suggest, now, rid))
         else:
             nid = (con.execute('SELECT MAX(id) FROM keywords').fetchone()[0] or 0) + 1
             vals = {'id': nid, 'short_name': name, 'keyword': kw, 'favicon_url': '', 'url': url,
