@@ -581,11 +581,15 @@ elif mode == 'opensearch':
                 sys.stderr.write('the description declares InputEncoding %s; only UTF-8 is supported\n' % (el.text or '').strip())
                 sys.exit(2)
         elif local(el.tag) == 'Url':
-            # Only a results URL is a search URL (rel defaults to results; self, collection, ...
-            # are other things).
-            if 'results' not in el.get('rel', 'results').split():
-                continue
             t, tpl = el.get('type', ''), el.get('template', '')
+            # A search URL must be a results URL (rel defaults to results; self, collection, ... are
+            # other things); a suggestions URL carries rel=suggestions (or no rel).
+            rels = el.get('rel', '').split()
+            if t == 'application/x-suggestions+json':
+                if rels and 'suggestions' not in rels:
+                    continue
+            elif rels and 'results' not in rels:
+                continue
             # A GET query may be given as <Param name= value=/> children (the OpenSearch Parameter
             # extension): append them to the template, as the browser's own parser does.
             def enc(v):

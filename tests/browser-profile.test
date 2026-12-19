@@ -1854,6 +1854,17 @@ XML
 run --edge add-search Default --opensearch "file://${work}/os-rel.xml" --yes
 assert_exit_0 'a rel=self entry before the results entry is skipped' "$rc"
 assert_eq 'and the results URL is the one stored' "$(kwq "select url from keywords where keyword='relpick'")" 'http://h/results/?q={searchTerms}'
+cat > "${work}/os-sug.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Sugrel</ShortName>
+  <Url type="text/html" rel="results" template="http://h/r/?q={searchTerms}"/>
+  <Url type="application/x-suggestions+json" rel="suggestions" template="http://h/s/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-sug.xml" --yes
+assert_exit_0 'a rel=suggestions URL is accepted next to a results URL' "$rc"
+assert_eq 'and the suggestions URL is stored' "$(kwq "select suggest_url from keywords where keyword='sugrel'")" 'http://h/s/?q={searchTerms}'
 cat > "${work}/os-enc.xml" <<'XML'
 <?xml version="1.0"?>
 <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
