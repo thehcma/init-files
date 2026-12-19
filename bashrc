@@ -1918,7 +1918,7 @@ function _init_files_browser_profile_complete()
 {
     local cmd="${COMP_WORDS[0]}"
     local script="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/browser_profile"
-    local browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}" sepmark=$'\001' redir=0 kind=
+    local addall=0 browser=chrome other=edge quote="" i c w line cur="" prev="" q="" started=0 keep="" bslash=$'\\' lastbreak=0 wb="${COMP_WORDBREAKS:-}" sepmark=$'\001' redir=0 kind=
     local -a words=() kinds=() pos=()
     local list=""
 
@@ -1998,7 +1998,8 @@ function _init_files_browser_profile_complete()
         case "$w" in
             --chrome) browser=chrome; other=edge ;;
             --edge) browser=edge; other=chrome ;;
-            --name | --wait) i=$((i + 1)) ;;
+            --all) addall=1 ;;
+            --name | --wait | --url | --suggest-url | --keyword | --opensearch) i=$((i + 1)) ;;
             -*) ;;
             *) pos+=("$w") ;;
         esac
@@ -2021,7 +2022,7 @@ function _init_files_browser_profile_complete()
             if [[ "$cur" == -* ]]; then
                 list='--chrome --edge --help'
             else
-                list='list new rename open delete help'
+                list='list new rename open delete add-search help'
             fi
             ;;
         list) list='--accounts --complete --chrome --edge' ;;
@@ -2047,6 +2048,17 @@ function _init_files_browser_profile_complete()
                 _init_files_browser_profile_reply "$script" "--$browser" list --complete
             elif [[ ${#pos[@]} -eq 2 ]]; then
                 _init_files_browser_profile_reply "$script" "--$browser" list --accounts
+            fi
+            ;;
+        add-search)
+            if [[ "$cur" == -* ]]; then
+                list='--all --opensearch --name --url --suggest-url --keyword --yes --chrome --edge'
+            elif [[ ${#pos[@]} -eq 1 && "$addall" -eq 0 ]]; then
+                # PROFILE, unless --all was given or the word before is an option that takes a value.
+                case "$prev" in
+                    --name | --url | --suggest-url | --keyword | --opensearch) ;;
+                    *) _init_files_browser_profile_reply "$script" "--$browser" list --complete ;;
+                esac
             fi
             ;;
         open)

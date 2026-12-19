@@ -404,7 +404,7 @@ complete_for()
 init_tool_python3="${work}/recorded/python3" complete_for chrome open '' > /dev/null 2>&1 || true
 assert_contains 'completion runs the recorded python3 too' "$(cat "${work}/py.log")" 'recorded-python'
 
-assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete help '
+assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete add-search help '
 # Only the current simple command counts: a separator starts a fresh command line.
 assert_eq 'after && the command is the one that follows' \
     "$(complete_for true '&&' chrome open 'me.w')" 'Me.Work@corp.test'
@@ -1723,5 +1723,179 @@ for q in '"' "'" ''; do
     assert_eq "a name with \$( ) completes to itself in the [${q}] context" "$got" 'Cost $(touch PWNED)'
     if [[ ! -e "${work}/PWNED" ]]; then pass_case "and nothing ran in the [${q}] context"; else fail_case "and nothing ran in the [${q}] context"; fi
 done
+
+# --- add-search: a keyword engine in every profile's Web Data ---------------------------------
+rm -f "${work}/running" "${work}/other-pid"
+# Earlier sections rename / delete Edge profiles: start from a known list again.
+write_state "$edge_root" 'Default|Edge Home|me.work@corp.test'
+assert_contains 'add-search completes its options' "$(complete_for edge add-search '--o' | tr '\n' ' ')" '--opensearch'
+assert_contains 'a quoted value that contains --all does not hide the profile' "$(complete_for edge add-search --name '"Search --all engines"' --url 'http://h/?q={searchTerms}' --keyword s '' | tr '\n' ' ')" 'me.work@corp.test'
+assert_contains 'add-search still offers profiles after a flag without a value' "$(complete_for edge add-search --yes '' | tr '\n' ' ')" 'me.work@corp.test'
+assert_eq 'add-search offers no profile after --all' "$(complete_for edge add-search --all '')" ''
+wd="${edge_root}/Default/Web Data"
+rm -f "$wd" "${wd}.init-files.bak"
+python3 -I - "$wd" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name VARCHAR NOT NULL, keyword VARCHAR NOT NULL, favicon_url VARCHAR NOT NULL, url VARCHAR NOT NULL, safe_for_autoreplace INTEGER, originating_url VARCHAR, date_created INTEGER DEFAULT 0, usage_count INTEGER DEFAULT 0, input_encodings VARCHAR, suggest_url VARCHAR, prepopulate_id INTEGER DEFAULT 0, created_by_policy INTEGER DEFAULT 0, last_modified INTEGER DEFAULT 0, sync_guid VARCHAR, alternate_urls VARCHAR, search_url_post_params VARCHAR, suggest_url_post_params VARCHAR, enforced_by_policy INTEGER DEFAULT 0, starter_pack_id INTEGER DEFAULT 0)")
+c.execute("INSERT INTO keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) VALUES (2, 'Bing', 'bing.com', '', 'https://bing/?q={searchTerms}', 1)")
+c.commit()
+PY
+kwq() { sqlite3 "$wd" "$1"; }
+run --edge add-search --all --name Bunnify --url 'http://127.0.0.1:8000/search/?q={searchTerms}' --suggest-url 'http://127.0.0.1:8000/s?q={searchTerms}' --keyword b --yes
+assert_exit_0 'add-search --all adds the engine' "$rc"
+assert_eq 'the row is a plain engine with the URL' "$(kwq "select short_name||'|'||url||'|'||prepopulate_id||'|'||created_by_policy from keywords where keyword='b'")" 'Bunnify|http://127.0.0.1:8000/search/?q={searchTerms}|0|0'
+assert_eq 'the id follows the highest one' "$(kwq "select id from keywords where keyword='b'")" '3'
+assert_eq 'a backup of Web Data is kept' "$([[ -f "${wd}.init-files.bak" ]] && echo yes)" 'yes'
+run --edge add-search --all --name Bunnify --url 'http://127.0.0.1:8000/search/?q={searchTerms}' --suggest-url 'http://127.0.0.1:8000/s?q={searchTerms}' --keyword b --yes
+assert_exit_0 'a second run succeeds' "$rc"
+assert_contains 'and says it is up to date' "$out" 'already up to date'
+assert_eq 'a no-op run leaves the undo copy alone (it still lacks the row)' "$(sqlite3 "${wd}.init-files.bak" "select count(*) from keywords where keyword='b'")" '0'
+assert_eq 'and adds no second row' "$(kwq "select count(*) from keywords where keyword='b'")" '1'
+run --edge add-search Default --name Bunnify2 --url 'http://h/?q={searchTerms}' --keyword b --yes
+assert_exit_0 'a changed URL updates the row' "$rc"
+assert_eq 'the undo copy then holds the row as it was before the update' "$(sqlite3 "${wd}.init-files.bak" "select short_name from keywords where keyword='b'")" 'Bunnify'
+assert_eq 'the row now has the new name' "$(kwq "select short_name from keywords where keyword='b'")" 'Bunnify2'
+run --edge add-search Default --name Evil --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
+assert_exit_nonzero 'a built-in keyword is refused' "$rc"
+assert_eq 'and the built-in row is untouched' "$(kwq "select short_name from keywords where keyword='bing.com'")" 'Bing'
+run --edge add-search Default --name X --url 'http://h/' --yes
+assert_exit_nonzero 'a URL without {searchTerms} is refused' "$rc"
+run --edge add-search Default --name X --url 'http://h/?q={searchTerms}' --keyword 'two words' --yes
+assert_exit_nonzero 'a keyword with a space is refused' "$rc"
+cat > "${work}/os.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Fromxml</ShortName>
+  <Url type="text/html" template="http://h/search/?q={searchTerms}"/>
+  <Url type="application/x-suggestions+json" template="http://h/sug/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os.xml" --yes
+assert_exit_0 '--opensearch reads name and URLs from the description' "$rc"
+assert_eq 'the keyword defaults to the lower-cased first word of the name' "$(kwq "select short_name||'|'||url||'|'||suggest_url from keywords where keyword='fromxml'")" 'Fromxml|http://h/search/?q={searchTerms}|http://h/sug/?q={searchTerms}'
+cat > "${work}/os-post.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Postonly</ShortName>
+  <Url type="text/html" method="POST" template="http://h/search/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-post.xml" --yes
+assert_exit_nonzero 'a POST-only description is rejected' "$rc"
+assert_eq 'and nothing is added for it' "$(kwq "select count(*) from keywords where keyword='postonly'")" '0'
+cat > "${work}/os-mixed.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Mixed</ShortName>
+  <Url type="text/html" method="post" template="http://h/post/?q={searchTerms}"/>
+  <Url type="text/html" template="http://h/get/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-mixed.xml" --yes
+assert_exit_0 'a POST entry before a GET one is skipped' "$rc"
+assert_eq 'and the GET endpoint is stored' "$(kwq "select url from keywords where keyword='mixed'")" 'http://h/get/?q={searchTerms}'
+cat > "${work}/os-ns.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/" xmlns:parameters="http://a9.com/-/spec/opensearch/extensions/parameters/1.0/">
+  <ShortName>Nspost</ShortName>
+  <Url type="text/html" parameters:method="POST" template="http://h/nspost/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-ns.xml" --yes
+assert_exit_nonzero 'a POST method in the Parameter namespace is rejected too' "$rc"
+assert_eq 'and nothing is added for it (namespaced)' "$(kwq "select count(*) from keywords where keyword='nspost'")" '0'
+# The edit commits but the undo copy cannot be replaced (a directory sits there): keep the snapshot.
+rm -f "${wd}.init-files.bak"; mkdir "${wd}.init-files.bak"
+run --edge add-search Default --name Bakfail --url 'http://h/?q={searchTerms}' --keyword bkf --yes
+assert_exit_nonzero 'a failed undo-copy replacement is reported with a nonzero exit' "$rc"
+assert_eq 'the committed edit stays' "$(kwq "select count(*) from keywords where keyword='bkf'")" '1'
+kept=0
+for f in "$(dirname "$wd")"/.bpbak.*; do [[ -e "$f" ]] && kept=$((kept + 1)); done
+assert_eq 'and the pre-edit snapshot is kept beside it' "$kept" '1'
+rm -rf "${wd}.init-files.bak" "$(dirname "$wd")"/.bpbak.*
+run --edge add-search Default --name Evil4 --url 'http://h/?q={searchTerms}' --keyword BING.COM --yes
+assert_exit_nonzero 'a keyword differing only in case from a built-in one is refused' "$rc"
+assert_eq 'and no second bing.com row appears' "$(kwq "select count(*) from keywords where lower(keyword)='bing.com'")" '1'
+cat > "${work}/os-param.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Paramy</ShortName>
+  <Url type="text/html" template="http://h/search">
+    <Param name="q" value="{searchTerms}"/>
+    <Param name="src" value="init"/>
+  </Url>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-param.xml" --yes
+assert_exit_0 'a GET entry whose query is given as Param children is accepted' "$rc"
+assert_eq 'and the parameters are appended to the template' "$(kwq "select url from keywords where keyword='paramy'")" 'http://h/search?q={searchTerms}&src=init'
+cat > "${work}/os-param2.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Paramfrag</ShortName>
+  <Url type="text/html" template="http://h/search#results">
+    <Param name="q" value="{searchTerms}"/>
+    <Param name="tag" value="C++ &amp; more"/>
+  </Url>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-param2.xml" --yes
+assert_exit_0 'Param children are appended before a fragment' "$rc"
+assert_eq 'the query goes before the #, literals are encoded, placeholders kept' "$(kwq "select url from keywords where keyword='paramfrag'")" 'http://h/search?q={searchTerms}&tag=C%2B%2B%20%26%20more#results'
+cat > "${work}/os-rel.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Relpick</ShortName>
+  <Url type="text/html" rel="self" template="http://h/self/?q={searchTerms}"/>
+  <Url type="text/html" rel="results" template="http://h/results/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-rel.xml" --yes
+assert_exit_0 'a rel=self entry before the results entry is skipped' "$rc"
+assert_eq 'and the results URL is the one stored' "$(kwq "select url from keywords where keyword='relpick'")" 'http://h/results/?q={searchTerms}'
+cat > "${work}/os-sug.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Sugrel</ShortName>
+  <Url type="text/html" rel="results" template="http://h/r/?q={searchTerms}"/>
+  <Url type="application/x-suggestions+json" rel="suggestions" template="http://h/s/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-sug.xml" --yes
+assert_exit_0 'a rel=suggestions URL is accepted next to a results URL' "$rc"
+assert_eq 'and the suggestions URL is stored' "$(kwq "select suggest_url from keywords where keyword='sugrel'")" 'http://h/s/?q={searchTerms}'
+cat > "${work}/os-enc.xml" <<'XML'
+<?xml version="1.0"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Latin</ShortName>
+  <InputEncoding>ISO-8859-1</InputEncoding>
+  <Url type="text/html" template="http://h/latin/?q={searchTerms}"/>
+</OpenSearchDescription>
+XML
+run --edge add-search Default --opensearch "file://${work}/os-enc.xml" --yes
+assert_exit_nonzero 'a non-UTF-8 InputEncoding is refused' "$rc"
+assert_contains 'and the reason says so' "$out" 'only UTF-8 is supported'
+assert_eq 'and nothing is added for it (encoding)' "$(kwq "select count(*) from keywords where keyword='latin'")" '0'
+# keyword is not unique: a custom row next to a built-in one must not be updated.
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id) values (90, 'Custom dup', 'bing.com', '', 'http://c/?q={searchTerms}', 0)"
+run --edge add-search Default --name Evil2 --url 'http://h/?q={searchTerms}' --keyword bing.com --yes
+assert_exit_nonzero 'a keyword shared with a built-in row is refused' "$rc"
+assert_eq 'and the custom duplicate is untouched' "$(kwq "select short_name from keywords where id=90")" 'Custom dup'
+# A POST engine keeps its POST parameters unless they are cleared: same name and URLs still counts as stale.
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, suggest_url, prepopulate_id, search_url_post_params) values (91, 'Postly', 'pst', '', 'http://p/?q={searchTerms}', '', 0, 'q={searchTerms}')"
+run --edge add-search Default --name Postly --url 'http://p/?q={searchTerms}' --keyword pst --yes
+assert_exit_0 'a row with POST parameters is corrected' "$rc"
+assert_eq 'and its POST parameters are cleared' "$(kwq "select coalesce(search_url_post_params,'') from keywords where id=91")" ''
+kwq "insert into keywords (id, short_name, keyword, favicon_url, url, prepopulate_id, starter_pack_id) values (92, 'Starter', '@st', '', 'http://s/?q={searchTerms}', 0, 1)"
+run --edge add-search Default --name Evil3 --url 'http://h/?q={searchTerms}' --keyword '@st' --yes
+assert_exit_nonzero 'a starter-pack keyword is refused' "$rc"
+assert_eq 'and the starter-pack row is untouched' "$(kwq "select short_name from keywords where id=92")" 'Starter'
+touch "${work}/running"
+argv 4242 '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+run --edge add-search Default --name Z --url 'http://h/?q={searchTerms}'
+assert_exit_nonzero 'without --yes and a terminal, a running browser is not closed' "$rc"
+assert_eq 'and nothing is added' "$(kwq "select count(*) from keywords where keyword='z'")" '0'
+rm -f "${work}/running" "${work}/argv-4242"
 
 test_summary
