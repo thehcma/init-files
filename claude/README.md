@@ -94,6 +94,12 @@ Claude Code documents no way for a script to post into another session: the inbo
 
 The checkpoint directory is named after the same per-host key the rest of init-files uses (`init_files_host`: ComputerName on macOS, `termux-<model>` on Termux, sanitized), which the `claude_checkpoint` function passes in. A launch record is trusted only while the shell that wrote it is still the same process; records of shells that were killed (a closed iTerm window never runs the shell's trap) are removed by the next real `save`, and a dry run leaves them alone.
 
+### Tab completion and colour
+
+Tab completion is registered with the other init-files completers: the subcommands, each subcommand's options (one that is already on the line is not offered again), and for `show`, `restore` and `commands` this host's checkpoint files, newest first, with `latest.json`. `--output` and `--responses` complete paths, and `--keep` and `--message` offer nothing.
+
+The summary, the layout tree and `prune` use the same colours as `browser_profile`: bold headings, cyan session ids and host, green `idle` and yellow `busy`, dim for detail, yellow for a warning. Colour is decoration only, so every word is the same without it. It follows `NO_COLOR` (never), `CLICOLOR_FORCE` (always) and otherwise a terminal whose `TERM` is not `dumb`, decided per stream, so piped output and `--json` stay plain.
+
 ### Limits
 
 - Remote sessions (an iTerm pane running `ssh`, `cesh` or `cmsh` into another host) are not Claude sessions of this host; run `claude_checkpoint` on that host. The pane is restored as a shell in its directory.

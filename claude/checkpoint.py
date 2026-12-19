@@ -71,6 +71,38 @@ DEFAULT_KEEP = 5
 CHECKPOINT_NAME = re.compile(r"^\d{8}-\d{6}(?:-\d{6})?\.json$")
 
 
+def use_color(fd: int = 1) -> bool:
+    """Same rule as lib/error's init_files_use_color: never with NO_COLOR, always with CLICOLOR_FORCE, else only on a
+    terminal whose TERM is not dumb. Colour is decoration only: every word is the same without it."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("CLICOLOR_FORCE", "0") not in ("", "0"):
+        return True
+    if os.environ.get("TERM") == "dumb":
+        return False
+    try:
+        return os.isatty(fd)
+    except OSError:
+        return False
+
+
+def paint(fd: int, code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if use_color(fd) else text
+
+
+# The palette, shared with browser_profile: bold for headings, 36 (cyan) for names, 32 / 33 / 31 for good / caution /
+# bad, 2 (dim) for the detail that is only there to be read when needed.
+def heading(fd: int, text: str) -> str:
+    return paint(fd, "1", text)
+
+
+def dim(fd: int, text: str) -> str:
+    return paint(fd, "2", text)
+
+
+STATUS_COLOR = {"idle": "32", "busy": "33"}
+
+
 def checkpoint_dir() -> Path:
     return Path(os.environ.get("INIT_FILES_CLAUDE_CHECKPOINT_DIR") or Path.home() / "scratch" / "agent-checkpoints")
 
@@ -581,7 +613,7 @@ def orphan_commands(checkpoint: dict[str, Any], commands: dict[str, str] | None 
     return [command for _, command in sorted(found)]
 
 
-def render_layout(checkpoint: dict[str, Any]) -> list[str]:
+def render_layout(checkpoint: dict[str, Any], fd: int = 1) -> list[str]:
     """The recorded iTerm layout as an indented tree, each pane labelled with the Claude session in it (id, launcher,
     name) or else the program it ran, so a dry run shows what restore would rebuild and which command goes where."""
     by_tty = {f"/dev/{s['tty']}": s for s in checkpoint.get("claude_sessions", []) if s.get("tty")}
@@ -591,42 +623,53 @@ def render_layout(checkpoint: dict[str, Any]) -> list[str]:
         if node.get("type") == "pane":
             sess = by_tty.get(node.get("tty") or "")
             if sess:
-                label = f"claude {sess['session_id'][:8]} [{sess['launcher']['command']}] {sess.get('name') or ''}".rstrip()
+                label = (f"claude {paint(fd, '36', sess['session_id'][:8])} [{sess['launcher']['command']}] "
+                         f"{sess.get('name') or ''}").rstrip()
             else:
-                label = f"shell ({node.get('job') or '?'}) in {node.get('cwd') or '?'}"
-            lines.append(f"{indent}- {node.get('cols', 0)}x{node.get('rows', 0)}  {label}")
+                label = dim(fd, f"shell ({node.get('job') or '?'}) in {node.get('cwd') or '?'}")
+            lines.append(f"{indent}- {dim(fd, str(node.get('cols', 0)) + 'x' + str(node.get('rows', 0)))}  {label}")
             return
-        lines.append(f"{indent}{'side by side' if node.get('vertical') else 'stacked'}:")
+        lines.append(f"{indent}{heading(fd, 'side by side' if node.get('vertical') else 'stacked')}:")
         for child in node.get("children", []):
             walk(child, indent + "  ")
 
     layout = checkpoint.get("iterm")
     for w_index, window in enumerate((layout or {}).get("windows", []), start=1):
         frame = window.get("frame", {})
-        lines.append(f"window {w_index}  at {frame.get('x')},{frame.get('y')}  size {frame.get('w')}x{frame.get('h')}")
+        lines.append(
+            f"{heading(fd, f'window {w_index}')}  at {frame.get('x')},{frame.get('y')}"
+            f"  size {frame.get('w')}x{frame.get('h')}"
+        )
         for tab in window.get("tabs", []):
             walk(tab["root"], "    ")
     known = layout_ttys(layout)
     for sess in checkpoint.get("claude_sessions", []):
         if f"/dev/{sess.get('tty')}" not in known:
-            lines.append(f"not in any iTerm window (restored in a window of its own): claude {sess['session_id'][:8]}")
+            lines.append(paint(fd, "33", "not in any iTerm window (restored in a window of its own): claude "
+                                         f"{sess['session_id'][:8]}"))
     return lines
 
 
-def format_summary(checkpoint: dict[str, Any]) -> str:
+def format_summary(checkpoint: dict[str, Any], fd: int = 1) -> str:
     lines = [
-        f"checkpoint {checkpoint.get('created_at')} on {checkpoint.get('host')}"
+        f"{heading(fd, 'checkpoint')} {checkpoint.get('created_at')} on {paint(fd, '36', str(checkpoint.get('host')))}"
         f" ({len(checkpoint.get('claude_sessions', []))} Claude session(s))"
     ]
     for sess in checkpoint.get("claude_sessions", []):
         launcher = sess["launcher"]
+        status = str(sess.get("status") or "?")
+        # Pad first, then colour: the escape codes would otherwise count towards the column width.
+        status_cell = paint(fd, STATUS_COLOR.get(status, "2"), f"{status:<5}")
         lines.append(
-            f"  {sess['session_id'][:8]}  {str(sess.get('status') or '?'):<5} {sess.get('tty') or '-':<8}"
-            f" {launcher['command']} ({launcher['source']})  {sess.get('name') or ''}"
+            f"  {paint(fd, '36', sess['session_id'][:8])}  {status_cell} {sess.get('tty') or '-':<8}"
+            f" {launcher['command']} {dim(fd, '(' + launcher['source'] + ')')}  {sess.get('name') or ''}"
         )
-        lines.append(f"      {sess['restart']['shell_command']}")
+        lines.append(f"      {dim(fd, sess['restart']['shell_command'])}")
         if sess.get("omitted_args"):
-            lines.append(f"      {sess['omitted_args']} argument(s) that looked like credentials were left out: add them back by hand")
+            lines.append(
+                "      " + paint(fd, "33", f"{sess['omitted_args']} argument(s) that looked like credentials were left "
+                                           "out: add them back by hand")
+            )
         reply = sess.get("agent_reply")
         if reply:
             text = reply if isinstance(reply, str) else json.dumps(reply)
@@ -652,14 +695,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
     path = Path(args.output).expanduser() if args.output else default_checkpoint_path(checkpoint["host"], stamp)
     keep = keep_count(args.keep)
     if args.dry_run:
-        print(f"dry run: nothing written; a real save would write {path}")
+        print(f"{heading(1, 'dry run')}: nothing written; a real save would write {path}")
         if not args.output:
             doomed = stale_checkpoints(path.parent, keep, incoming=1)
             print(f"keeps the newest {keep} checkpoints per host; a real save would remove {len(doomed)}"
                   + (": " + ", ".join(p.name for p in doomed) if doomed else ""))
         print(format_summary(checkpoint))
         if checkpoint.get("iterm"):
-            print("\niTerm layout that restore would rebuild:")
+            print(f"\n{heading(1, 'iTerm layout that restore would rebuild')}:")
             print("\n".join(render_layout(checkpoint)))
         if args.json:
             print("\nfull checkpoint JSON:")
@@ -676,7 +719,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if removed:
             print(f"removed {len(removed)} older checkpoint(s), keeping the newest {keep}", file=sys.stderr)
     print(path)
-    print(format_summary(checkpoint), file=sys.stderr)
+    print(format_summary(checkpoint, fd=2), file=sys.stderr)
     return 0
 
 
@@ -687,7 +730,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
     protect = Path(os.readlink(latest)) if latest.is_symlink() else None
     removed = prune_checkpoints(host_dir, keep_count(args.keep), dry_run=args.dry_run, protect=protect)
     verb = "would remove" if args.dry_run else "removed"
-    print(f"{verb} {len(removed)} checkpoint(s) in {host_dir}" + "".join(f"\n  {p.name}" for p in removed))
+    print(f"{heading(1, verb)} {len(removed)} checkpoint(s) in {host_dir}"
+          + "".join(f"\n  {dim(1, p.name)}" for p in removed))
     return 0
 
 
@@ -695,7 +739,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     checkpoint = load_checkpoint(resolve_checkpoint(args.file))
     print(format_summary(checkpoint))
     if args.layout:
-        print("\niTerm layout that restore would rebuild:")
+        print(f"\n{heading(1, 'iTerm layout that restore would rebuild')}:")
         print("\n".join(render_layout(checkpoint)) if checkpoint.get("iterm") else "  (none recorded)")
     return 0
 

@@ -575,7 +575,45 @@ assert_contains 'and show with no argument still finds it' "$("$cc" show 2>&1)" 
 
 printf '\n=== usage and completion know show --layout ===\n'
 assert_contains 'the usage documents it' "$("$cc" --help 2>&1)" 'show [--layout] [FILE]'
-assert_contains 'the completer offers it' "$(sed -n '/^function _init_files_claude_checkpoint_complete()/,/^}/p' "${root}/bashrc")" 'show) words=(--layout)'
+assert_contains 'the completer offers it' "$(sed -n '/^function _init_files_claude_checkpoint_complete()/,/^}/p' "${root}/bashrc")" 'show) flags=(--layout)'
+
+printf '\n=== tab completion ===\n'
+eval "$(sed -n '/^function _init_files_claude_checkpoint_complete()/,/^}/p' "${root}/bashrc")"
+complete_with()
+{
+    # complete_with <word>... — the last word is the one being completed (empty string = a fresh word).
+    COMP_WORDS=(claude_checkpoint "$@")
+    COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 ))
+    COMPREPLY=()
+    _init_files_claude_checkpoint_complete
+    if (( ${#COMPREPLY[@]} )); then printf '%s\n' "${COMPREPLY[@]}"; fi
+}
+comp_dir="${tmp}/comp"
+mkdir -p "${comp_dir}/testhost"
+printf '{}\n' > "${comp_dir}/testhost/20260101-010101.json"
+printf '{}\n' > "${comp_dir}/testhost/20260202-020202.json"
+ln -s 20260202-020202.json "${comp_dir}/testhost/latest.json"
+export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$comp_dir" init_files_host=testhost
+assert_eq 'the subcommands complete' "$(complete_with s | tr '\n' ' ')" 'save setup show '
+assert_eq 'every flag of save is offered' "$(complete_with save -- | tr '\n' ' ')" '--dry-run --json --keep --no-layout --output --responses '
+assert_eq 'a flag already on the line is not offered again' "$(complete_with save --dry-run --j | tr '\n' ' ')" '--json '
+assert_eq 'restore offers its flags' "$(complete_with restore --l | tr '\n' ' ')" '--layout-only '
+assert_contains 'show completes this host checkpoint files' "$(complete_with show "${comp_dir}/testhost/2026")" "${comp_dir}/testhost/20260101-010101.json"
+assert_contains 'and latest.json' "$(complete_with restore "${comp_dir}/testhost/lat")" 'latest.json'
+assert_eq 'after --keep nothing is guessed' "$(complete_with save --keep '' | tr '\n' ' ')" ''
+assert_eq 'prune takes no checkpoint file' "$(complete_with prune '' | tr '\n' ' ')" '--dry-run --keep '
+unset init_files_host
+export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
+
+printf '\n=== colour follows NO_COLOR, CLICOLOR_FORCE and the terminal ===\n'
+assert_eq 'piped output has no escape codes' "$("$cc" save --dry-run --no-layout 2>&1 | grep -c "$(printf '\033')" || true)" '0'
+assert_contains 'CLICOLOR_FORCE=1 colours it' "$(CLICOLOR_FORCE=1 "$cc" save --dry-run --no-layout 2>&1)" "$(printf '\033[')"
+assert_eq 'NO_COLOR wins over CLICOLOR_FORCE' "$(NO_COLOR=1 CLICOLOR_FORCE=1 "$cc" save --dry-run --no-layout 2>&1 | grep -c "$(printf '\033')" || true)" '0'
+# The file name carries the time of the run, so blank it out before comparing two runs.
+unstamp() { sed -E 's/[0-9]{8}-[0-9]{6}-[0-9]{6}\.json/STAMP.json/; s/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:+]{14}/TIME/'; }
+plain="$("$cc" save --dry-run --no-layout 2>&1 | unstamp)"
+coloured="$(CLICOLOR_FORCE=1 "$cc" save --dry-run --no-layout 2>&1 | sed "s/$(printf '\033')\[[0-9;]*m//g" | unstamp)"
+assert_eq 'colour is decoration only: the words are the same without the codes' "$coloured" "$plain"
 
 printf '\n=== restore --no-run types nothing, so running sessions do not block it ===\n'
 out="$("$cc" restore --no-run --dry-run "${tmp}/e.json" 2>&1)" || true

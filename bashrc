@@ -3612,22 +3612,46 @@ function claude_checkpoint()
 
 function _init_files_claude_checkpoint_complete()
 {
-    local cur="${COMP_WORDS[COMP_CWORD]}" cmd="${COMP_WORDS[1]:-}"
-    local -a words=()
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]:-}" cmd="${COMP_WORDS[1]:-}"
+    local dir="${INIT_FILES_CLAUDE_CHECKPOINT_DIR:-$HOME/scratch/agent-checkpoints}"
+    local host="${init_files_host:-}" word f
+    local -a words=() flags=() files=()
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
-        words=(commands notice prune restore save setup show)
-    else
-        case "$cmd" in
-            save) words=(--dry-run --json --keep --no-layout --output --responses) ;;
-            restore) words=(--dry-run --force --layout-only --no-run) ;;
-            prune) words=(--dry-run --keep) ;;
-            notice) words=(--message) ;;
-            show) words=(--layout) ;;
-        esac
+        # shellcheck disable=SC2207
+        COMPREPLY=( $(compgen -W "commands notice prune restore save setup show" -- "$cur") )
+        return 0
     fi
+    # The value of these options is a path (or, for --keep, a number nobody can guess): hand over to file completion.
+    case "$prev" in
+        --output|--responses) compopt -o default 2> /dev/null; return 0 ;;
+        --keep|--message) return 0 ;;
+    esac
+    case "$cmd" in
+        save) flags=(--dry-run --json --keep --no-layout --output --responses) ;;
+        restore) flags=(--dry-run --force --layout-only --no-run) ;;
+        prune) flags=(--dry-run --keep) ;;
+        notice) flags=(--message) ;;
+        show) flags=(--layout) ;;
+    esac
+    # Offer only the flags not already on the line.
+    for word in "${flags[@]}"; do
+        [[ " ${COMP_WORDS[*]} " == *" ${word} "* ]] || words+=("$word")
+    done
+    # show, restore and commands take a checkpoint file: this host's checkpoints, newest first, by file name.
+    case "$cmd" in
+        show|restore|commands)
+            if [[ -d "${dir}/${host}" ]]; then
+                while IFS= read -r f; do
+                    files+=("${dir}/${host}/${f}")
+                done < <(cd "${dir}/${host}" && ls -1t -- [0-9]*.json latest.json 2> /dev/null)
+            fi
+            ;;
+    esac
     # shellcheck disable=SC2207
-    COMPREPLY=( $(compgen -W "${words[*]}" -- "$cur") )
+    COMPREPLY=( $(compgen -W "${words[*]} ${files[*]}" -- "$cur") )
+    # Keep the newest-first order of the checkpoints instead of re-sorting them (bash 4.4 and later).
+    compopt -o nosort 2> /dev/null || true
 }
 
 # Print FILE, then every file its Include lines name (recursively, each file once, at most 8
