@@ -490,12 +490,40 @@ import re, sys
 text = open(sys.argv[1]).read()
 func = text[text.index("function _init_files_claude_launch_record()"):]
 func = func[:func.index("\n}\n")]
-case = func[func.index("case"):func.index("unset")]
+case = func[func.index("case"):func.index("esac")]
 flags = re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?=[|)\\])", case)
 print("\n".join(sorted(set(flags))))
 PY
 )"
 assert_eq 'the bashrc option list equals the Python one' "$sh_flags" "$py_flags"
+
+printf '\n=== scalar options lose themselves with an omitted value; variadic ones keep a later safe value ===\n'
+got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
+cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+print(cp.omit_secret_args(["--settings", "SECRET-token", "fix bug", "--model", "opus"]))
+print(cp.omit_secret_args(["--mcp-config", "SECRET-token", "cfg.json"]))
+PY
+)"
+assert_eq 'a scalar option goes with its omitted value, the prompt stays' "$(sed -n 1p <<< "$got")" "(['fix bug', '--model', 'opus'], 1)"
+assert_eq 'a variadic option keeps the safe value that follows' "$(sed -n 2p <<< "$got")" "(['--mcp-config', 'cfg.json'], 1)"
+_init_files_claude_launch_record _init_files_claude_run --mcp-config SECRET-token cfg.json --settings SECRET-token "fix bug"
+assert_contains 'the bashrc record keeps cfg.json after a dropped variadic value' "$(tr '\0' ' ' < "${INIT_FILES_CLAUDE_LAUNCH_DIR}/$$.rec")" 'arg=--mcp-config arg=cfg.json arg=fix bug'
+_init_files_claude_launch_record_clear
+
+printf '\n=== /proc environ values with spaces are read whole ===\n'
+got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
+cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+orig = Path.read_bytes
+Path.read_bytes = lambda self: b"A=1\0CLAUDE_CONFIG_DIR=/tmp/my claude\0ANTHROPIC_AUTH_TOKEN=x\0" if "environ" in str(self) else orig(self)
+print(cp.proc_env_hints(1))
+PY
+)"
+assert_eq 'a config dir with a space is not truncated' "$got" "{'CLAUDE_CONFIG_DIR': '/tmp/my claude', 'ANTHROPIC_AUTH_TOKEN': True}"
 
 printf '\n=== options after the prompt are kept; a ps line with a credential is dropped whole ===\n'
 got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'

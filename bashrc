@@ -1845,9 +1845,10 @@ function applypatch()
 # profiles (macOS only; see browser_profile). chrome and edge below preset the browser.
 function browser_profile()
 {
-    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py=""
-    # The recorded python3 (the tool-path contract), not whatever the PATH resolves to.
-    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py="${CLAUDE_CHECKPOINT_PYTHON3:-}"
+    # An explicit CLAUDE_CHECKPOINT_PYTHON3 wins; else the recorded python3 (the tool-path contract), not whatever the
+    # PATH resolves to.
+    if [[ -z "$py" && -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
         py="$init_tool_python3"
     fi
     BROWSER_PROFILE_PYTHON3="$py" "${dir}/browser_profile" "$@"
@@ -3240,30 +3241,44 @@ function _init_files_claude_launch_record()
     file="${dir}/${BASHPID:-$$}.rec"
     # An argument that looks like it carries a credential is counted, not written, and the option it was the value of
     # goes with it (a bare `--settings` left behind would swallow the next option on resume). No ${a,,}: bash 3.2.
-    local lower
+    local lower prev pending=-1 n
     local -a kept=()
     for a in "$@"; do
         lower="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
+        n=${#kept[@]}
         if [[ "$lower" =~ $secret_re ]]; then
             omitted=$((omitted + 1))
-            # Only an option that takes a value goes with it (the same list as VALUE_FLAGS / VARIADIC_FLAGS in
-            # claude/checkpoint.py, kept equal by tests/claude-checkpoint.test).
-            if [[ "$a" != -* && ${#kept[@]} -gt 0 ]]; then
-                case "${kept[${#kept[@]}-1]}" in
+            # Same rules as omit_secret_args in claude/checkpoint.py: a scalar option loses itself with its value, a
+            # variadic one stays pending and goes only when no safe value follows (VALUE_FLAGS / VARIADIC_FLAGS are
+            # kept equal by tests/claude-checkpoint.test).
+            if [[ "$a" != -* && $n -gt 0 && $pending -lt 0 ]]; then
+                prev="${kept[n-1]}"
+                case "$prev" in
+                    --add-dir|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--file|--mcp-config|--tools)
+                        pending=$((n - 1)) ;;
                     --agent|--agents|--autocompact|--betas|--cloud|--debug-file|--effort|--environment|--fallback-model|\
                     --input-format|--json-schema|--max-budget-usd|--model|-n|--name|--output-format|--permission-mode|\
                     --permission-prompts|--plugin-dir|--plugin-url|--prompt-suggestions|--remote-control|\
                     --remote-control-session-name-prefix|--setting-sources|--settings|--system-prompt|\
                     --system-prompt-file|--append-system-prompt|--append-system-prompt-file|--system-prompt-snapshot|\
-                    -w|--worktree|-d|--debug|--add-dir|--allowedTools|--allowed-tools|--disallowedTools|\
-                    --disallowed-tools|--file|--mcp-config|--tools)
-                        unset "kept[${#kept[@]}-1]" ;;
+                    -w|--worktree|-d|--debug)
+                        kept=(${kept[@]+"${kept[@]:0:n-1}"}) ;;
                 esac
             fi
             continue
         fi
+        if (( pending >= 0 )); then
+            # Safe value after dropped ones: keep the option. Another option: it had no safe value, drop it.
+            if [[ "$a" == -* ]]; then
+                kept=(${kept[@]+"${kept[@]:0:pending}"} ${kept[@]+"${kept[@]:pending+1}"})
+            fi
+            pending=-1
+        fi
         kept[${#kept[@]}]="$a"
     done
+    if (( pending >= 0 )); then
+        kept=(${kept[@]+"${kept[@]:0:pending}"} ${kept[@]+"${kept[@]:pending+1}"})
+    fi
     # Owner-only from the first byte: the arguments can name private paths and prompts.
     old_umask="$(umask)"
     umask 077
@@ -3606,9 +3621,10 @@ function claude-brk-tech()
 # Checkpoint / restore the Claude Code sessions on this host (and their iTerm layout); see claude/README.md.
 function claude_checkpoint()
 {
-    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py=""
-    # The recorded python3 (the tool-path contract), not whatever the PATH resolves to.
-    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py="${CLAUDE_CHECKPOINT_PYTHON3:-}"
+    # An explicit CLAUDE_CHECKPOINT_PYTHON3 wins; else the recorded python3 (the tool-path contract), not whatever the
+    # PATH resolves to.
+    if [[ -z "$py" && -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
         py="$init_tool_python3"
     fi
     # init_files_host is the per-host scope key every other init-files state uses; the checkpoint directory follows it.
@@ -3654,8 +3670,11 @@ function _init_files_claude_checkpoint_complete()
             fi
             ;;
     esac
-    # shellcheck disable=SC2207
-    COMPREPLY=( $(compgen -W "${words[*]} ${files[*]}" -- "$cur") )
+    # Filter by prefix directly (compgen -W would split a path that contains spaces) and quote what needs it.
+    COMPREPLY=()
+    for word in "${words[@]}" ${files[@]+"${files[@]}"}; do
+        [[ "$word" == "$cur"* ]] && COMPREPLY+=("$(printf '%q' "$word")")
+    done
     # Keep the newest-first order of the checkpoints instead of re-sorting them (bash 4.4 and later).
     compopt -o nosort 2> /dev/null || true
 }

@@ -276,15 +276,22 @@ def ancestors(pid: int, limit: int = 32) -> list[int]:
 def proc_env_hints(pid: int) -> dict[str, Any]:
     """Which launcher-relevant variables a process has. `ps eww` appends the environment to the command line on macOS
     and /proc/<pid>/environ holds it on Linux; both are readable only for our own processes."""
-    text = ""
+    hints: dict[str, Any] = {}
     environ = Path(f"/proc/{pid}/environ")
     try:
-        text = environ.read_bytes().decode(errors="replace").replace("\0", " ")
+        # Entries are NUL-separated, so a value with spaces (CLAUDE_CONFIG_DIR='/tmp/my claude') is read whole.
+        for entry in environ.read_bytes().decode(errors="replace").split("\0"):
+            name, sep, value = entry.partition("=")
+            if sep and name in ENV_PROBES:
+                hints[name] = value if name in NON_SECRET_ENV else True
+        return hints
     except OSError:
-        text = run(["ps", "eww", "-o", "command=", "-p", str(pid)])
-    hints: dict[str, Any] = {}
+        pass
+    # `ps eww` joins the entries with spaces, so a value is certain only when the next word starts another NAME= entry
+    # (or the text ends); an ambiguous one is left out rather than guessed truncated.
+    text = run(["ps", "eww", "-o", "command=", "-p", str(pid)])
     for name in ENV_PROBES:
-        match = re.search(rf"(?:^|\s){name}=(\S*)", text)
+        match = re.search(rf"(?:^|\s){name}=(\S*)(?=$|\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)", text)
         if not match:
             continue
         hints[name] = match.group(1) if name in NON_SECRET_ENV else True
@@ -335,8 +342,10 @@ def omit_secret_args(args: list[str]) -> tuple[list[str], int]:
             dropped += 1
             if arg.startswith("-"):
                 skip_value = "=" not in arg
-            elif kept and (kept[-1] in VALUE_FLAGS or kept[-1] in VARIADIC_FLAGS) and pending is None:
+            elif kept and kept[-1] in VARIADIC_FLAGS and pending is None:
                 pending = len(kept) - 1
+            elif kept and kept[-1] in VALUE_FLAGS:
+                del kept[-1]  # a scalar option has one value; without it the option would swallow the next word
             continue
         if pending is not None:
             if arg.startswith("-"):

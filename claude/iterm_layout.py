@@ -133,15 +133,20 @@ def shell_command(command: str) -> str:
     return "exec bash -ic " + shlex.quote(f"{command}; exec bash -i")
 
 
-def is_live(check: list[str], session_id: str | None) -> bool:
-    """Ask checkpoint.py whether a checkpointed session is running right now (exit 10), just before its command is sent:
-    one that was started by hand while the layout was being built must not be resumed a second time."""
+def is_live(check: list[str], session_id: str | None) -> str | None:
+    """Ask checkpoint.py whether a checkpointed session is running right now, just before its command is sent: one that
+    was started by hand while the layout was being built must not be resumed a second time. Exit 0 means not running
+    (None is returned and the command may go), 10 means running; a probe that fails, times out or exits any other way
+    proves nothing, so that is a reason to skip the pane, never permission to send."""
     if not session_id:
-        return False
+        return None
     try:
-        return subprocess.run([*check, session_id], capture_output=True, timeout=20, check=False).returncode == 10
-    except (OSError, subprocess.SubprocessError):
-        return False
+        code = subprocess.run([*check, session_id], capture_output=True, timeout=20, check=False).returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the live check failed ({type(exc).__name__})"
+    if code == 0:
+        return None
+    return "is running now" if code == 10 else f"the live check exited {code}"
 
 
 async def wait_for_prompt(session: Any, deadline_s: float = 20.0, quiet_s: float = 1.5) -> bool:
@@ -251,8 +256,9 @@ async def build_layout(
     sent = 0
     skipped: list[str] = []
     for session, command in pending:
-        if live_check and session_ids and is_live(live_check, session_ids.get(command)):
-            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} is running now")
+        why = is_live(live_check, session_ids.get(command)) if live_check and session_ids else None
+        if why:
+            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]}: {why}")
             continue
         if not await wait_for_prompt(session):
             skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} has no shell prompt yet")

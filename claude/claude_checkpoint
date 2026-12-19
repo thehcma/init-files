@@ -172,7 +172,7 @@ cc_restore()
     layout_py="$(cc_layout_python)" || init_files_die "claude_checkpoint restore needs 'claude_checkpoint setup' (macOS)"
     local -a build=("${layout_py}" "${cc_script_dir}/iterm_layout.py" build)
     (( run )) || build+=(--no-run)
-    (( ! run )) || build+=(--live-check "$cc_python3" "${cc_script_dir}/checkpoint.py" is-live)
+    (( ! run || force )) || build+=(--live-check "$cc_python3" "${cc_script_dir}/checkpoint.py" is-live)
     (( ! layout_only )) || build+=(--no-orphans)
     "${build[@]}" <<< "$plan"
 }
