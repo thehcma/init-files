@@ -59,6 +59,20 @@ def claude_dir() -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 
 
+def claude_dirs() -> list[Path]:
+    """Every configuration directory whose sessions/ is scanned: this shell's (CLAUDE_CONFIG_DIR, else ~/.claude) and the
+    extra directories named in INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS (colon-separated), so sessions kept in another
+    configuration directory (CLAUDE_CONFIG_DIR set for just that session) are found when the host lists it. A directory
+    that is not named is not scanned: Claude Code gives no way to ask a running process which one it uses."""
+    dirs = [claude_dir()]
+    dirs += [Path(p) for p in os.environ.get("INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS", "").split(":") if p]
+    seen: list[Path] = []
+    for path in dirs:
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
 def state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(base) / "init-files"
@@ -211,7 +225,10 @@ def proc_args(pid: int) -> tuple[list[str], bool]:
     try:
         raw = cmdline.read_bytes()
         if raw:
-            return [a.decode(errors="replace") for a in raw.split(b"\0") if a], True
+            parts = raw.split(b"\0")
+            if parts and parts[-1] == b"":
+                parts.pop()  # only the terminator after the last argument; an empty argument in the middle is real
+            return [a.decode(errors="replace") for a in parts], True
     except OSError:
         pass
     text = proc_field(pid, "args")
@@ -279,8 +296,11 @@ def infer_launcher(hints: dict[str, Any]) -> str:
 
     claude-brk-tech sets AZURE_CONFIG_DIR / BRK_TECH_OPS_DIR on top of the gateway; claude-brk-commons only the gateway;
     claude-bhe and plain `claude` leave no trace (claude-bhe just clears variables), so those read as `claude`."""
-    # BRK_TECH_OPS_DIR is the wrapper's own; AZURE_CONFIG_DIR alone can be inherited by a plain `claude`.
-    if "BRK_TECH_OPS_DIR" in hints:
+    # BRK_TECH_OPS_DIR is the wrapper's own, and so is an AZURE_CONFIG_DIR that is the wrapper's default
+    # (~/.azure-brktech) or BRK_TECH_AZURE_CONFIG_DIR; a different AZURE_CONFIG_DIR alone can be inherited by a plain
+    # `claude`, so it does not count.
+    azure = hints.get("AZURE_CONFIG_DIR")
+    if "BRK_TECH_OPS_DIR" in hints or (isinstance(azure, str) and Path(azure).name == ".azure-brktech"):
         return "claude-brk-tech"
     if "ANTHROPIC_BASE_URL" in hints:
         return "claude-brk-commons"
@@ -548,11 +568,13 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
 def collect_sessions(prune_records: bool = False) -> list[dict[str, Any]]:
     records = read_launch_records(prune=prune_records)
     found: list[dict[str, Any]] = []
-    sessions_dir = claude_dir() / "sessions"
-    for path in sorted(sessions_dir.glob("*.json")):
-        info = describe_session(path, records)
-        if info is not None and info.get("kind") in (None, "interactive"):
-            found.append(info)
+    seen_pids: set[int] = set()
+    for config in claude_dirs():
+        for path in sorted((config / "sessions").glob("*.json")):
+            info = describe_session(path, records)
+            if info is not None and info.get("kind") in (None, "interactive") and info["pid"] not in seen_pids:
+                seen_pids.add(info["pid"])
+                found.append(info)
     found.sort(key=lambda s: (s["tty"], s["pid"]))
     return found
 
@@ -901,6 +923,14 @@ def cmd_conflicts(args: argparse.Namespace) -> int:
     return CONFLICT_EXIT if clash else 0
 
 
+def cmd_omitted(args: argparse.Namespace) -> int:
+    """Session ids (short) of a checkpoint whose arguments were left out, so restore does not type them unattended."""
+    for sess in load_checkpoint(resolve_checkpoint(args.file)).get("claude_sessions", []):
+        if sess.get("omitted_args"):
+            print(sess["session_id"][:8])
+    return 0
+
+
 def cmd_is_live(args: argparse.Namespace) -> int:
     """Exit CONFLICT_EXIT when the given session id is running now, else 0 (used by restore just before it types)."""
     return CONFLICT_EXIT if args.session_id in {s["session_id"] for s in collect_sessions()} else 0
@@ -932,6 +962,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("resolve", cmd_resolve, "print the checkpoint file restore would read"),
         ("commands", cmd_commands, "print the resume command of each session"),
         ("plan", cmd_plan, "print the restore plan as JSON"),
+        ("omitted", cmd_omitted, "list sessions whose arguments were left out"),
         ("conflicts", cmd_conflicts, "list checkpointed sessions that are live now (exit 10 when any)"),
     ):
         p = sub.add_parser(name, help=text)

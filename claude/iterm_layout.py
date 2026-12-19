@@ -126,6 +126,13 @@ async def dump_layout(connection: Any) -> dict[str, Any]:
     return {"windows": windows}
 
 
+def shell_command(command: str) -> str:
+    """The text typed into a pane. The saved commands are functions from init-files' bashrc (claude-bhe, claude-brk-*),
+    so they run in a bash that has loaded it; a default profile that starts zsh would not know them. `bash -ic` loads the
+    interactive bashrc, runs the command, and then `exec bash -i` leaves a normal shell in the pane afterwards."""
+    return "exec bash -ic " + shlex.quote(f"{command}; exec bash -i")
+
+
 def is_live(check: list[str], session_id: str | None) -> bool:
     """Ask checkpoint.py whether a checkpointed session is running right now (exit 10), just before its command is sent:
     one that was started by hand while the layout was being built must not be resumed a second time."""
@@ -251,7 +258,7 @@ async def build_layout(
             skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} has no shell prompt yet")
             continue
         try:
-            await session.async_send_text(command + "\n", suppress_broadcast=True)
+            await session.async_send_text(shell_command(command) + "\n", suppress_broadcast=True)
         except Exception as exc:  # noqa: BLE001
             print(f"iterm_layout: sent {sent} of {len(pending)} commands, then: {exc}", file=sys.stderr)
             return 1

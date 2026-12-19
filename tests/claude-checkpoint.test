@@ -669,6 +669,56 @@ assert_eq 'is-live exits 10 for a running session' "$rc" '10'
 python3 "${root}/claude/checkpoint.py" is-live 00000000-0000-4000-8000-000000000000 > /dev/null 2>&1
 assert_eq 'and 0 for one that is not' "$?" '0'
 
+printf '\n=== second review round ===\n'
+got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
+import importlib.util, os, sys, tempfile, pathlib
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
+cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+print(cp.infer_launcher({"AZURE_CONFIG_DIR": "/Users/u/.azure-brktech"}), cp.infer_launcher({"AZURE_CONFIG_DIR": "/x/.azure"}))
+d = pathlib.Path(tempfile.mkdtemp()); (d / "a.json").write_text("{}"); os.symlink("a.json", d / "latest.json")
+print(cp.resolve_checkpoint(str(d / "latest.json")).name)
+os.environ["INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS"] = "/one:/two"
+print([str(p) for p in cp.claude_dirs()][1:])
+PY
+)"
+assert_eq 'the brk-tech wrapper default Azure directory is a brk-tech hint, a different one is not' "$(sed -n 1p <<< "$got")" 'claude-brk-tech claude'
+assert_eq 'an explicit latest.json is resolved to the timestamped file' "$(sed -n 2p <<< "$got")" 'a.json'
+assert_eq 'extra configuration directories are scanned when the host names them' "$(sed -n 3p <<< "$got")" "['/one', '/two']"
+rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
+start_fake "77777777-aaaa-4bbb-8ccc-dddddddddddd" ANTHROPIC_BASE_URL=https://gateway.example
+write_record "$$" _init_files_claude_run --settings 'a-token-b' --model opus
+python3 "${root}/claude/checkpoint.py" collect --output "${tmp}/lost.json" > /dev/null 2>&1
+assert_contains 'omitted lists the session that lost an argument' "$(python3 "${root}/claude/checkpoint.py" omitted "${tmp}/lost.json")" '77777777'
+# Make the checkpoint describe only that session, then stop every fake so nothing in it is live.
+python3 - "${tmp}/lost.json" << 'PY'
+import json, sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["claude_sessions"] = [s for s in data["claude_sessions"] if s["session_id"].startswith("77777777")]
+json.dump(data, open(path, "w"))
+PY
+for pid in "${fake_pids[@]}"; do kill "$pid" 2> /dev/null || true; done
+wait 2> /dev/null || true
+rc=0
+out="$("$cc" restore "${tmp}/lost.json" 2>&1)" || rc=$?
+assert_exit_nonzero 'restore refuses to type a session that lost an argument' "$rc"
+assert_contains 'and says to use --force or restore it by hand' "$out" 'lost arguments'
+out="$("$cc" restore --force --no-run "${tmp}/lost.json" 2>&1 || true)"
+assert_not_contains 'with --no-run nothing is typed, so lost arguments do not block it' "$out" 'lost arguments'
+assert_contains 'a dry run warns the same' "$("$cc" restore --dry-run "${tmp}/lost.json" 2>&1)" 'need a manual restart'
+assert_contains 'the layout-only restore is not blocked by it' "$("$cc" restore --layout-only --dry-run "${tmp}/lost.json" 2>&1)" 'checkpoint'
+rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
+assert_contains 'the venv is per host' "$(cat "${root}/claude/claude_checkpoint")" 'claude-checkpoint-venv-'
+assert_contains 'restored panes run the command in a bash that loads the wrappers' "$(cat "${root}/claude/iterm_layout.py")" 'exec bash -ic'
+got="$(python3 - "${root}/claude/iterm_layout.py" << 'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("il", sys.argv[1])
+il = importlib.util.module_from_spec(spec); spec.loader.exec_module(il)
+print(il.shell_command("cd /w && claude-bhe --resume X"))
+PY
+)"
+assert_eq 'the typed text starts bash, runs the command, and leaves a bash behind' "$got" "exec bash -ic 'cd /w && claude-bhe --resume X; exec bash -i'"
+
 printf '\n=== an interpreter older than 3.8 is refused with a message ===\n'
 printf '#!/bin/sh\nexit 1\n' > "${tmp}/old-python"
 chmod +x "${tmp}/old-python"

@@ -10,7 +10,10 @@ readonly cc_script_dir
 . "${cc_script_dir}/../lib/error"
 
 cc_python3="${CLAUDE_CHECKPOINT_PYTHON3:-python3}"
-cc_venv="${CLAUDE_CHECKPOINT_VENV:-${HOME}/.local/opt/init-files/claude-checkpoint-venv}"
+# One venv per host: the home directory can be shared (NFS), but a venv embeds the interpreter path and the compiled
+# packages of the Mac that built it. The host key is the wrapper's, else the same ComputerName / hostname rule.
+cc_host="${CLAUDE_CHECKPOINT_HOST:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import checkpoint; print(checkpoint.host_key())' "$(dirname "${BASH_SOURCE[0]}")" 2> /dev/null || hostname -s)}"
+cc_venv="${CLAUDE_CHECKPOINT_VENV:-${HOME}/.local/opt/init-files/claude-checkpoint-venv-${cc_host}}"
 # Pinned: the iTerm Python API client. Bump deliberately; its release must be older than the usual 9-day window.
 readonly cc_iterm2_requirement="iterm2==2.33"
 
@@ -147,6 +150,20 @@ cc_restore()
         fi
     fi
     plan="$(cc_py plan "$file")"
+    # A session whose credential-looking arguments were left out would restart without them, possibly with a weaker
+    # configuration than it had (an inline --settings that also held permission rules). Refuse to type those
+    # automatically; `commands` still lists them for a manual restart.
+    local unsafe
+    unsafe="$(cc_py omitted "$file")"
+    if [[ -n "$unsafe" ]] && (( run )); then
+        if (( dry )); then
+            init_files_warn "claude_checkpoint: restore would refuse, these sessions lost arguments and need a manual restart: ${unsafe//$'\n'/ }"
+        elif (( ! force )); then
+            init_files_die "these sessions lost arguments and would restart differently (use --force, or restore them by hand with 'claude_checkpoint commands'): ${unsafe//$'\n'/ }"
+        else
+            init_files_warn "claude_checkpoint: restoring sessions that lost arguments: ${unsafe//$'\n'/ }"
+        fi
+    fi
     if (( dry )); then
         cc_py show --layout "$file"
         return 0

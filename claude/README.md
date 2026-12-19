@@ -94,6 +94,13 @@ Claude Code documents no way for a script to post into another session: the inbo
 
 The checkpoint directory is named after the same per-host key the rest of init-files uses (`init_files_host`: ComputerName on macOS, `termux-<model>` on Termux, sanitized), which the `claude_checkpoint` function passes in. A launch record is trusted only while the shell that wrote it is still the same process; records of shells that were killed (a closed iTerm window never runs the shell's trap) are removed by the next real `save`, and a dry run leaves them alone.
 
+### Restore safety
+
+- A session whose credential-looking arguments were left out is **not** typed automatically (it would restart without them, possibly with a weaker configuration, for example an inline `--settings` that also held permission rules). `restore` refuses unless `--force` is given, and `claude_checkpoint commands` lists the commands for a manual restart; `--layout-only` and `--no-run` are not affected.
+- Each restored pane runs its command as `exec bash -ic '<command>; exec bash -i'`, so it runs in a bash that has loaded the init-files wrappers (`claude-bhe`, `claude-brk-*` are bash functions) even when the iTerm profile starts zsh, and leaves a normal bash behind when the session ends.
+- Sessions are found in this shell's `CLAUDE_CONFIG_DIR` (else `~/.claude`) and in any directory listed in `INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS` (colon-separated): Claude Code gives no way to ask a running process which one it uses. A session's own `CLAUDE_CONFIG_DIR` is kept in its resume command.
+- The iTerm client's virtual environment is per host (`~/.local/opt/init-files/claude-checkpoint-venv-<host>`), because a shared home directory would otherwise hold one Mac's interpreter path for all of them. A venv from before this change at the old path is not used; run `claude_checkpoint setup` once.
+
 ### Tab completion and colour
 
 Tab completion is registered with the other init-files completers: the subcommands, each subcommand's options (one that is already on the line is not offered again), and for `show`, `restore` and `commands` this host's checkpoint files, newest first, with `latest.json`. `--output` and `--responses` complete paths, and `--keep` and `--message` offer nothing.
