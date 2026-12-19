@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# claude_checkpoint — checkpoint every Claude Code session running on this host (identity, state, how each was
+# launched, where each sat in iTerm) into one JSON file, and restore them: reopen iTerm with the same windows, tabs and
+# splits and resume each session with the launcher it was started with. See claude/README.md ("Checkpoint and restore").
+set -euo pipefail
+
+cc_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly cc_script_dir
+# shellcheck disable=SC1091
+. "${cc_script_dir}/../lib/error"
+
+cc_python3="${CLAUDE_CHECKPOINT_PYTHON3:-python3}"
+# One venv per host: the home directory can be shared (NFS), but a venv embeds the interpreter path and the compiled
+# packages of the Mac that built it. The host key is the wrapper's, else the same ComputerName / hostname rule.
+cc_host="${CLAUDE_CHECKPOINT_HOST:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import checkpoint; print(checkpoint.host_key())' "$(dirname "${BASH_SOURCE[0]}")" 2> /dev/null || hostname -s)}"
+cc_venv="${CLAUDE_CHECKPOINT_VENV:-${HOME}/.local/opt/init-files/claude-checkpoint-venv-${cc_host}}"
+# Pinned: the iTerm Python API client. Bump deliberately; its release must be older than the usual 9-day window.
+readonly cc_iterm2_requirement="iterm2==2.33"
+
+cc_usage()
+{
+    cat <<'USAGE'
+Usage: claude_checkpoint COMMAND [ARGS]
+
+  notice [--message TEXT]    print, as JSON, the shutdown notice and the live sessions to deliver it to. Delivery is
+                             done by the agent that runs this (SendMessage); a script cannot post into another session
+  save [--dry-run [--json]] [--keep N] [--output FILE] [--responses FILE] [--no-layout]
+                             write a checkpoint of every live session and of the iTerm layout to
+                             ~/scratch/agent-checkpoints/<host>/<date>-<time>-<microseconds>.json (plus a `latest.json` link), or FILE.
+                             Only the newest N (default 5, INIT_FILES_CLAUDE_CHECKPOINT_KEEP) are kept per host; older
+                             ones are removed after a save (never with --output). --responses is a JSON file {session id: reply} with what the
+                             agents answered to the notice. --dry-run shows what would be saved (the sessions, the
+                             iTerm layout as a tree, with --json the whole file) and writes nothing; it only reads
+  prune [--keep N] [--dry-run]
+                             remove this host's checkpoints beyond the newest N now
+  show [--layout] [FILE]     summarize a checkpoint (default: the latest for this host); --layout adds the iTerm tree
+  commands [FILE]            print the shell command that resumes each session
+  restore [FILE] [--dry-run] [--layout-only] [--no-run] [--force]
+                             reopen iTerm with the recorded windows, tabs and splits and resume each session. Refuses
+                             while any checkpointed session is still running (resuming one twice runs the same
+                             conversation in two terminals); --force overrides. --layout-only reopens only the
+                             geometry: a new window for each recorded window, with its tabs and splits and a bare shell in each
+                             pane (nothing typed, no session resumed, so it never clashes with running ones);
+                             --no-run is the same, except that it keeps the extra window for sessions that were in no iTerm
+                             window and, like --layout-only, never asks about running sessions; --dry-run shows the sessions and the layout tree that would be rebuilt
+  setup                      create the private venv with the iTerm Python API client (macOS)
+
+The iTerm layout needs iTerm's Python API (Settings > General > Magic) and `setup` once; without them a checkpoint
+still records the sessions and `commands` still prints how to resume them.
+USAGE
+}
+
+cc_py()
+{
+    # checkpoint.py needs Python 3.8 or newer (from __future__ annotations, Path.unlink(missing_ok=)); an older distro
+    # python3 (Rocky 8 ships 3.6) would otherwise die with a SyntaxError before any message.
+    if ! "$cc_python3" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2> /dev/null; then
+        init_files_die "claude_checkpoint needs Python 3.8 or newer; $cc_python3 is older or missing (set CLAUDE_CHECKPOINT_PYTHON3)"
+    fi
+    "$cc_python3" "${cc_script_dir}/checkpoint.py" "$@"
+}
+
+cc_layout_python()
+{
+    [[ "$(uname -s)" == Darwin ]] || return 1
+    [[ -x "${cc_venv}/bin/python" ]] || return 1
+    printf '%s\n' "${cc_venv}/bin/python"
+}
+
+cc_setup()
+{
+    [[ "$(uname -s)" == Darwin ]] || init_files_die "claude_checkpoint setup: the iTerm layout is macOS only"
+    mkdir -p "$(dirname "$cc_venv")"
+    "$cc_python3" -m venv "$cc_venv"
+    "${cc_venv}/bin/python" -m pip install --quiet --disable-pip-version-check "$cc_iterm2_requirement"
+    init_files_log "claude_checkpoint: installed ${cc_iterm2_requirement} into ${cc_venv}"
+}
+
+cc_save()
+{
+    local output="" responses="" layout=1 layout_file="" layout_py err_file
+    local -a extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --output) output="${2:?--output needs a file}"; shift 2 ;;
+            --responses) responses="${2:?--responses needs a file}"; shift 2 ;;
+            --no-layout) layout=0; shift ;;
+            --keep) extra+=(--keep "${2:?--keep needs a number}"); shift 2 ;;
+            --dry-run) extra+=(--dry-run); shift ;;
+            --json) extra+=(--json); shift ;;
+            *) init_files_die "claude_checkpoint save: unknown argument: $1" ;;
+        esac
+    done
+    # ${extra[@]+...}: an empty array is an unbound variable under `set -u` in bash older than 4.4 (macOS /bin/bash 3.2).
+    local -a args=(collect ${extra[@]+"${extra[@]}"})
+    [[ -n "$output" ]] && args+=(--output "$output")
+    [[ -n "$responses" ]] && args+=(--responses "$responses")
+    if (( layout )); then
+        if layout_py="$(cc_layout_python)"; then
+            layout_file="$(mktemp)"
+            err_file="$(mktemp)"
+            if "$layout_py" "${cc_script_dir}/iterm_layout.py" dump > "$layout_file" 2> "$err_file"; then
+                args+=(--layout-file "$layout_file")
+            else
+                init_files_warn "claude_checkpoint: iTerm layout not recorded: $(cat "$err_file")"
+            fi
+            rm -f "$err_file"
+        else
+            init_files_warn "claude_checkpoint: iTerm layout not recorded (run 'claude_checkpoint setup' on macOS)"
+        fi
+    fi
+    local rc=0
+    cc_py "${args[@]}" || rc=$?
+    [[ -n "$layout_file" ]] && rm -f "$layout_file"
+    return "$rc"
+}
+
+cc_restore()
+{
+    local file="" dry=0 run=1 force=0 layout_only=0 layout_py clash plan
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) dry=1; shift ;;
+            --no-run) run=0; shift ;;
+            --layout-only) layout_only=1; run=0; shift ;;
+            --force) force=1; shift ;;
+            -*) init_files_die "claude_checkpoint restore: unknown argument: $1" ;;
+            *) file="$1"; shift ;;
+        esac
+    done
+    local clash_rc=0 clash=""
+    # Resolve the checkpoint once: the conflict check, the plan and the preview all read this one file, so a save that
+    # lands in between cannot make them disagree.
+    file="$(cc_py resolve ${file:+"$file"} 2>&1)" || init_files_die "claude_checkpoint restore: cannot read the checkpoint: ${file}"
+    # Only a restore that types commands can clash with running sessions; the layout alone never does.
+    if (( run )); then
+        clash="$(cc_py conflicts "$file")" || clash_rc=$?
+        # 10 is a real clash; any other failure (a missing or unreadable checkpoint) is that error, not a clash.
+        if (( clash_rc != 0 && clash_rc != 10 )); then
+            init_files_die "claude_checkpoint restore: cannot read the checkpoint $file"
+        fi
+    fi
+    if (( clash_rc == 10 )); then
+        if (( dry )); then
+            init_files_warn "claude_checkpoint: restore would refuse, these sessions are running now: ${clash//$'\n'/ }"
+        elif (( force )); then
+            init_files_warn "claude_checkpoint: resuming sessions that are running now: ${clash//$'\n'/ }"
+        else
+            init_files_die "these checkpointed sessions are running now (use --force to resume them anyway): ${clash//$'\n'/ }"
+        fi
+    fi
+    plan="$(cc_py plan "$file")"
+    # A session whose credential-looking arguments were left out would restart without them, possibly with a weaker
+    # configuration than it had (an inline --settings that also held permission rules). Refuse to type those
+    # automatically; `commands` still lists them for a manual restart.
+    local unsafe
+    unsafe="$(cc_py omitted "$file")"
+    if [[ -n "$unsafe" ]] && (( run )); then
+        if (( dry )); then
+            init_files_warn "claude_checkpoint: restore would refuse, these sessions lost arguments and need a manual restart: ${unsafe//$'\n'/ }"
+        elif (( ! force )); then
+            init_files_die "these sessions lost arguments and would restart differently (use --force, or restore them by hand with 'claude_checkpoint commands'): ${unsafe//$'\n'/ }"
+        else
+            init_files_warn "claude_checkpoint: restoring sessions that lost arguments: ${unsafe//$'\n'/ }"
+        fi
+    fi
+    if (( dry )); then
+        cc_py show --layout "$file"
+        return 0
+    fi
+    [[ "$plan" == *'"layout": null'* ]] && init_files_die "this checkpoint has no iTerm layout; use 'claude_checkpoint commands'"
+    layout_py="$(cc_layout_python)" || init_files_die "claude_checkpoint restore needs 'claude_checkpoint setup' (macOS)"
+    local -a build=("${layout_py}" "${cc_script_dir}/iterm_layout.py" build)
+    (( run )) || build+=(--no-run)
+    (( ! run || force )) || build+=(--live-check "$cc_python3" "${cc_script_dir}/checkpoint.py" is-live)
+    (( ! layout_only )) || build+=(--no-orphans)
+    "${build[@]}" <<< "$plan"
+}
+
+main()
+{
+    local command="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$command" in
+        notice) cc_py notice "$@" ;;
+        save) cc_save "$@" ;;
+        prune) cc_py prune "$@" ;;
+        show) cc_py show "$@" ;;
+        commands) cc_py commands "$@" ;;
+        restore) cc_restore "$@" ;;
+        setup) cc_setup ;;
+        "" | -h | --help | help) cc_usage ;;
+        *) init_files_die "claude_checkpoint: unknown command: ${command} (try --help)" ;;
+    esac
+}
+
+main "$@"
