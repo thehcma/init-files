@@ -512,6 +512,27 @@ _init_files_claude_launch_record _init_files_claude_run --mcp-config SECRET-toke
 assert_contains 'the bashrc record keeps cfg.json after a dropped variadic value' "$(tr '\0' ' ' < "${INIT_FILES_CLAUDE_LAUNCH_DIR}/$$.rec")" 'arg=--mcp-config arg=cfg.json arg=fix bug'
 _init_files_claude_launch_record_clear
 
+printf '\n=== a custom brk-tech Azure dir is recognised and restored under the wrapper input names ===\n'
+got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
+cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+h = {"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_AZURE_CONFIG_DIR": "/x/az"}
+print(cp.infer_launcher(h))
+print(cp.infer_launcher({"AZURE_CONFIG_DIR": "/x/other"}))
+print(cp.restart_env({"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_OPS_DIR": "/ops"}, "claude-brk-tech"))
+print(cp.restart_env({"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_OPS_DIR": "/ops"}, "claude"))
+PY
+)"
+assert_eq 'AZURE_CONFIG_DIR equal to BRK_TECH_AZURE_CONFIG_DIR reads as claude-brk-tech' "$(sed -n 1p <<< "$got")" 'claude-brk-tech'
+assert_eq 'an unrelated inherited AZURE_CONFIG_DIR still reads as claude' "$(sed -n 2p <<< "$got")" 'claude'
+assert_eq 'brk-tech restores its ops dir and azure dir under its input names' "$(sed -n 3p <<< "$got")" "{'BRK_TECH_OPS_DIR': '/ops', 'BRK_TECH_AZURE_CONFIG_DIR': '/x/az'}"
+assert_eq 'other launchers restore neither' "$(sed -n 4p <<< "$got")" '{}'
+_init_files_claude_launch_record _init_files_claude_run --token abc123 --model opus
+assert_contains 'the bashrc record drops the value of a secret-named option' "$(tr '\0' ' ' < "${INIT_FILES_CLAUDE_LAUNCH_DIR}/$$.rec")" 'arg=--model arg=opus'
+assert_eq 'and does not write it' "$(tr '\0' ' ' < "${INIT_FILES_CLAUDE_LAUNCH_DIR}/$$.rec" | grep -c abc123 || true)" '0'
+_init_files_claude_launch_record_clear
+
 printf '\n=== /proc environ values with spaces are read whole ===\n'
 got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
 import importlib.util, sys

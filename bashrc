@@ -1845,10 +1845,9 @@ function applypatch()
 # profiles (macOS only; see browser_profile). chrome and edge below preset the browser.
 function browser_profile()
 {
-    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py="${CLAUDE_CHECKPOINT_PYTHON3:-}"
-    # An explicit CLAUDE_CHECKPOINT_PYTHON3 wins; else the recorded python3 (the tool-path contract), not whatever the
-    # PATH resolves to.
-    if [[ -z "$py" && -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
+    local dir="${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}" py=""
+    # The recorded python3 (the tool-path contract), not whatever the PATH resolves to.
+    if [[ -n "${init_tool_python3:-}" ]] && init_files_verify_tool_path "$init_tool_python3" 2> /dev/null; then
         py="$init_tool_python3"
     fi
     BROWSER_PROFILE_PYTHON3="$py" "${dir}/browser_profile" "$@"
@@ -3241,13 +3240,22 @@ function _init_files_claude_launch_record()
     file="${dir}/${BASHPID:-$$}.rec"
     # An argument that looks like it carries a credential is counted, not written, and the option it was the value of
     # goes with it (a bare `--settings` left behind would swallow the next option on resume). No ${a,,}: bash 3.2.
-    local lower prev pending=-1 n
+    local lower prev pending=-1 n skip_value=0
     local -a kept=()
     for a in "$@"; do
+        if (( skip_value )); then
+            skip_value=0
+            [[ "$a" == -* ]] || { omitted=$((omitted + 1)); continue; }
+        fi
         lower="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
         n=${#kept[@]}
         if [[ "$lower" =~ $secret_re ]]; then
             omitted=$((omitted + 1))
+            # A secret-named option takes its separate value with it (--token VALUE).
+            if [[ "$a" == -* && "$a" != *=* ]]; then
+                skip_value=1
+                continue
+            fi
             # Same rules as omit_secret_args in claude/checkpoint.py: a scalar option loses itself with its value, a
             # variadic one stays pending and goes only when no safe value follows (VALUE_FLAGS / VARIADIC_FLAGS are
             # kept equal by tests/claude-checkpoint.test).

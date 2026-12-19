@@ -51,8 +51,9 @@ SESSION_SELECTING_FLAGS = ("--session-id", "--resume", "-r", "--continue", "-c",
 SESSION_SELECTING_WITH_VALUE = frozenset({"--session-id", "--resume", "-r", "--from-pr", "--teleport"})
 
 # Environment names read from a process only to tell the launchers apart. Values are kept only for NON_SECRET.
-ENV_PROBES = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR", "CLAUDE_CONFIG_DIR")
-NON_SECRET_ENV = frozenset({"AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR", "CLAUDE_CONFIG_DIR"})
+ENV_PROBES = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "AZURE_CONFIG_DIR", "BRK_TECH_AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR",
+              "CLAUDE_CONFIG_DIR")
+NON_SECRET_ENV = frozenset({"AZURE_CONFIG_DIR", "BRK_TECH_AZURE_CONFIG_DIR", "BRK_TECH_OPS_DIR", "CLAUDE_CONFIG_DIR"})
 
 
 def claude_dir() -> Path:
@@ -307,7 +308,11 @@ def infer_launcher(hints: dict[str, Any]) -> str:
     # (~/.azure-brktech) or BRK_TECH_AZURE_CONFIG_DIR; a different AZURE_CONFIG_DIR alone can be inherited by a plain
     # `claude`, so it does not count.
     azure = hints.get("AZURE_CONFIG_DIR")
-    if "BRK_TECH_OPS_DIR" in hints or (isinstance(azure, str) and Path(azure).name == ".azure-brktech"):
+    own = hints.get("BRK_TECH_AZURE_CONFIG_DIR")
+    if (
+        "BRK_TECH_OPS_DIR" in hints
+        or (isinstance(azure, str) and (Path(azure).name == ".azure-brktech" or (isinstance(own, str) and azure == own)))
+    ):
         return "claude-brk-tech"
     if "ANTHROPIC_BASE_URL" in hints:
         return "claude-brk-commons"
@@ -373,9 +378,22 @@ VARIADIC_FLAGS = frozenset({
 })
 
 
-def restart_env(hints: dict[str, Any]) -> dict[str, str]:
+def restart_env(hints: dict[str, Any], launcher: str = "claude") -> dict[str, str]:
+    """The non-secret variables a resume needs. claude-brk-tech reads its own inputs (BRK_TECH_OPS_DIR, and
+    BRK_TECH_AZURE_CONFIG_DIR, which it exports as AZURE_CONFIG_DIR), so the running session's values go back under
+    those names: otherwise the wrapper picks its defaults and its own `cd` overrides the saved working directory."""
+    env: dict[str, str] = {}
     value = hints.get("CLAUDE_CONFIG_DIR")
-    return {"CLAUDE_CONFIG_DIR": value} if isinstance(value, str) and value else {}
+    if isinstance(value, str) and value:
+        env["CLAUDE_CONFIG_DIR"] = value
+    if launcher == "claude-brk-tech":
+        ops = hints.get("BRK_TECH_OPS_DIR")
+        if isinstance(ops, str) and ops:
+            env["BRK_TECH_OPS_DIR"] = ops
+        azure = hints.get("AZURE_CONFIG_DIR")
+        if isinstance(azure, str) and azure:
+            env["BRK_TECH_AZURE_CONFIG_DIR"] = azure
+    return env
 
 
 def strip_session_flags(args: list[str]) -> list[str]:
@@ -570,7 +588,7 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
         "process_args": process_args,
         "omitted_args": dropped + omitted_by_record,
         "launcher": {"command": launcher, "source": source, "args": extra, "env_hints": hints},
-        "restart": {"cwd": cwd, "shell_command": restart_command(launcher, extra, session_id, cwd, restart_env(hints))},
+        "restart": {"cwd": cwd, "shell_command": restart_command(launcher, extra, session_id, cwd, restart_env(hints, launcher))},
     }
 
 
