@@ -37,8 +37,9 @@ export CLAUDE_CHECKPOINT_PYTHON3="python3"
 unset CLAUDE_CODE_MESSAGING_SOCKET
 mkdir -p "${CLAUDE_CONFIG_DIR}/sessions" "$INIT_FILES_CLAUDE_LAUNCH_DIR" "${tmp}/bin"
 
-# A process whose command name is `claude`: a copy of sleep, so ps and /proc report it like the real CLI.
-cp "$(command -v sleep)" "${tmp}/bin/claude"
+# The fake `claude` is bash started with argv[0] set to `claude` (exec -a), so ps and /proc report it like the real CLI.
+# Not sleep: the coreutils multi-call binary on Ubuntu reads argv[0] as the program name and refuses `claude`. The `; :`
+# keeps bash from exec-ing the sleep in place, which would replace argv[0] again.
 
 # start_fake <session id> [env assignments...] — starts the fake in the background, writes its session file, and sets
 # fake_pid. The fake is a direct child of this test shell, so this shell is its ancestor (what a launch record names).
@@ -46,7 +47,8 @@ start_fake()
 {
     local id="$1"
     shift
-    env "$@" "${tmp}/bin/claude" 60 &
+    # The inner $BASH is expanded by the outer shell (double quotes), so the single-quoted-script warning does not apply.
+    env "$@" bash -c "exec -a claude \"$BASH\" -c 'sleep 60; :'" &
     fake_pid=$!
     fake_pids+=("$fake_pid")
     printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle","name":"test %s","messagingSocketPath":"/tmp/cc-socks/%s.sock"}\n' \
