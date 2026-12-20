@@ -915,16 +915,23 @@ section_offer
 pty_run()
 {
     python3 -I - "$@" <<'PY'
-import os, pty, sys, select
+import os, pty, signal, subprocess, sys, select, time
 data, argv = sys.argv[1].encode().decode('unicode_escape').encode(), sys.argv[2:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(argv[0], argv)
 out = b""
 sent = False
+deadline = time.time() + 60  # a hung child ends the helper, never the whole suite
+timed_out = False
 while True:
-    r, _, _ = select.select([fd], [], [], 20)
+    left = deadline - time.time()
+    if left <= 0:
+        timed_out = True
+        break
+    r, _, _ = select.select([fd], [], [], min(left, 20))
     if not r:
+        timed_out = True
         break
     try:
         chunk = os.read(fd, 4096)
@@ -936,9 +943,16 @@ while True:
     if not sent and b"[Y/n]" in out:
         hook = os.environ.get("PTY_ON_PROMPT")
         if hook:
-            os.system(hook)
+            try:
+                subprocess.run(hook, shell=True, timeout=20, check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                pass
         os.write(fd, data)
         sent = True
+if timed_out:
+    os.kill(pid, signal.SIGKILL)
+    out += b"\n[pty_run: timed out, child killed]\n"
 os.waitpid(pid, 0)
 sys.stdout.write(out.decode(errors="replace"))
 PY
