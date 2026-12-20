@@ -2027,6 +2027,28 @@ assert_contains 'and says so' "$out" 'settled'
 if [[ ! -e "$pend_k" ]]; then pass_case 'and the note is gone'; else fail_case 'and the note is gone'; fi
 run delete unsettled@corp.test --yes
 
+printf '\n=== delete: a stale entry (no folder) whose edit fails and list is unreadable moves nothing ===\n'
+add_profile 'Profile 36' 'Stale' 'stale@corp.test'
+rm -rf "${chrome_root}/Profile 36"
+rm -f "${work}/delete-failed" "$pend_k"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then touch "${work}/delete-failed"; exit 1; fi
+if [[ "\$4" == list && -e "${work}/delete-failed" ]]; then exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+touch "${work}/running"
+: > "${work}/open.log"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete stale@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed edit of a stale entry fails the delete' "$rc"
+assert_not_contains 'without sending the user to recover' "$out" 'recover'
+assert_eq 'and the browser is reopened (nothing was moved)' "$(last_open)" 'open|-na|Google Chrome'
+if [[ ! -e "$pend_k" ]]; then pass_case 'and no note exists'; else fail_case 'and no note exists'; fi
+rm -f "${work}/pystub/python3" "${work}/delete-failed" "${work}/running"
+run delete stale@corp.test --yes
+
 printf '\n=== recovery is named for the browsers a run does not recover ===\n'
 pend_edge="${home}/.local/state/init-files/browser-profile.edge.pending"
 mkdir -p "${home}/.local/state/init-files"
