@@ -1316,6 +1316,10 @@ bp_cmd_recover()
     local had=0
     [[ -f "${HOME}/.local/state/init-files/browser-profile.${bp_browser}.pending" ]] && had=1
     bp_lock
+    # A flush that failed keeps the note (bp_drop_pending only warns): that is not "settled", so say so and fail.
+    if [[ "$had" -eq 1 && -f "$bp_pending" ]]; then
+        init_files_die "the interrupted ${bp_app} delete was undone but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
+    fi
     if [[ "$had" -eq 1 ]]; then
         bp_ok "the interrupted ${bp_app} delete is settled"
     else

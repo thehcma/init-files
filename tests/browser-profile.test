@@ -1988,6 +1988,39 @@ if [[ -d "${chrome_root}/Profile 33" && ! -e "$pend_k" ]]; then pass_case 'the f
 run delete unsure@corp.test --yes
 assert_exit_0 'and the profile can be deleted normally afterwards' "$rc"
 
+printf '\n=== recover: a flush that fails keeps the note and is not reported as settled ===\n'
+add_profile 'Profile 35' 'Unsettled' 'unsettled@corp.test'
+rm -f "${work}/delete-failed"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then touch "${work}/delete-failed"; exit 1; fi
+if [[ "\$4" == list && -e "${work}/delete-failed" ]]; then exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unsettled@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'the setup delete leaves an interrupted delete' "$rc"
+assert_contains 'with its list unreadable' "$out" 'could not be re-read'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+[[ "\$4" == syncdirs ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" recover 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'recover fails when its changes could not be flushed' "$rc"
+assert_not_contains 'and does not call it settled' "$out" 'is settled'
+assert_contains 'and says the note is kept' "$out" 'recovery note'
+if [[ -f "$pend_k" && -d "${chrome_root}/Profile 35" ]]; then pass_case 'the folder is back and the note stays'; else fail_case 'the folder is back and the note stays'; fi
+rm -f "${work}/pystub/python3" "${work}/delete-failed"
+run recover
+assert_exit_0 'a later recover with a working flush settles it' "$rc"
+assert_contains 'and says so' "$out" 'settled'
+if [[ ! -e "$pend_k" ]]; then pass_case 'and the note is gone'; else fail_case 'and the note is gone'; fi
+run delete unsettled@corp.test --yes
+
 printf '\n=== recovery is named for the browsers a run does not recover ===\n'
 pend_edge="${home}/.local/state/init-files/browser-profile.edge.pending"
 mkdir -p "${home}/.local/state/init-files"
@@ -2075,6 +2108,7 @@ cat > "${work}/pystub/python3" <<STUB
 [[ "\$4" == syncdirs ]] && exit 1
 exec "${real_python}" "\$@"
 STUB
+chmod +x "${work}/pystub/python3"
 chmod +x "${work}/pystub/python3"
 rm -f "$pend_k"
 rc=0
