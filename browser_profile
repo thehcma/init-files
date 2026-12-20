@@ -477,14 +477,22 @@ elif mode == 'rename':
     undo = stage_bytes(ls_path, ls_before)
     entry['name'] = name
     entry['is_using_default_name'] = False
-    state = {'committed': False}
+    state = {'committed': False, 'prefs_done': prefs is None}
     try:
         write_json(ls_path, ls, lambda: state.update(committed=True))
         # The profile's own Preferences carries the name too; keep them in step so the browser
         # does not overwrite the list from it on the next start.
         if prefs is not None:
-            write_json(pref_path, prefs)
+            write_json(pref_path, prefs, lambda: state.update(prefs_done=True))
     except BaseException:
+        if state['committed'] and state['prefs_done']:
+            # Both files are replaced (an interrupt landed in a later flush): the two agree on the new name, and
+            # undoing only Local State would split them. Nothing to roll back.
+            try:
+                os.unlink(undo)
+            except OSError:
+                pass
+            raise
         if not state['committed']:
             # Local State was never replaced: nothing to undo, so report the original failure.
             try:

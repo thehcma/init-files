@@ -2140,6 +2140,30 @@ PYT
 if grep -q 'OldName' "${rn_root}/Local State" && ! grep -q 'NewName' "${rn_root}/Local State"; then pass_case 'Local State is back on the old name'; else fail_case 'Local State is back on the old name'; fi
 if grep -q 'OldName' "${rn_root}/Profile 1/Preferences"; then pass_case 'and Preferences kept it, so the two agree'; else fail_case 'and Preferences kept it, so the two agree'; fi
 
+printf '\n=== an interrupt in the Preferences flush leaves both files on the new name ===\n'
+write_state "$rn_root" 'Default|D|d@x.test' 'Profile 1|OldName|p@x.test'
+printf '{"profile":{"name":"OldName"}}' > "${rn_root}/Profile 1/Preferences"
+py_rc=0
+python3 -I - "$py_src" "$rn_root" > /dev/null 2>&1 <<'PYT' || py_rc=$?
+import os, sys
+src, root = sys.argv[1], sys.argv[2]
+real_open, real_replace = os.open, os.replace
+seen = {'prefs': False}
+def replace(a, b):
+    real_replace(a, b)
+    if b.endswith('Preferences'):
+        seen['prefs'] = True
+def failing_open(path, flags, *a, **k):
+    # The flush of the directory after the Preferences replace is the one interrupted.
+    if seen['prefs'] and os.path.isdir(path):
+        raise KeyboardInterrupt()
+    return real_open(path, flags, *a, **k)
+os.replace, os.open = replace, failing_open
+sys.argv = ['-c', 'rename', root, 'Profile 1', 'NewName']
+exec(compile(src, 'bp', 'exec'))
+PYT
+if grep -q 'NewName' "${rn_root}/Local State" && grep -q 'NewName' "${rn_root}/Profile 1/Preferences"; then pass_case 'Local State and Preferences both carry the new name'; else fail_case 'Local State and Preferences both carry the new name'; fi
+
 printf '\n=== recover judges the note after the lock, not by an earlier look ===\n'
 rm -f "$pend_k"
 # No note exists when recover starts; one appears while it holds the lock (a delete finished with a kept note), and
