@@ -823,7 +823,7 @@ PY
 # caller; used to start a session while a prompt is waiting. Its pid goes to ${tmp}/late-pids for the cleanup.
 cat > "${tmp}/late-start" <<LATE
 #!/usr/bin/env bash
-bash -c "exec -a claude \"$BASH\" -c 'sleep 60; :'" &
+bash -c "exec -a claude \"$BASH\" -c 'sleep 60; :'" > /dev/null 2>&1 < /dev/null &
 pid=\$!
 printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle","name":"late","messagingSocketPath":"/tmp/cc-socks/%s.sock"}\n' \
     "\$pid" "\$1" "${tmp}" "\$pid" > "${CLAUDE_CONFIG_DIR}/sessions/\${pid}.json"
@@ -991,6 +991,10 @@ HARNESS
     sleep 0.3
     out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore)"
     assert_contains 'a session that started during the question stops the restore' "$out" 'started while the question waited (use --force'
+    # the first run's late session is still alive: stop it, so this run starts it afresh during the question
+    while read -r pid; do kill "$pid" 2> /dev/null || true; done < "${tmp}/late-pids"
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    sleep 0.3
     out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore --force)"
     assert_contains 'with --force it only warns' "$out" 'resuming sessions that started while the question waited'
     assert_not_contains 'and does not claim a session that was already running' "$out" 'cannot read'
