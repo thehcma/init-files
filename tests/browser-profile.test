@@ -2140,6 +2140,29 @@ PYT
 if grep -q 'OldName' "${rn_root}/Local State" && ! grep -q 'NewName' "${rn_root}/Local State"; then pass_case 'Local State is back on the old name'; else fail_case 'Local State is back on the old name'; fi
 if grep -q 'OldName' "${rn_root}/Profile 1/Preferences"; then pass_case 'and Preferences kept it, so the two agree'; else fail_case 'and Preferences kept it, so the two agree'; fi
 
+printf '\n=== recover judges the note after the lock, not by an earlier look ===\n'
+rm -f "$pend_k"
+# No note exists when recover starts; one appears while it holds the lock (a delete finished with a kept note), and
+# the flush keeps failing, so recovery cannot clear it.
+# scutil runs inside bp_lock before recovery: it plants the note there, after recover's first look.
+cat > "${work}/pystub/scutil" <<STUB
+#!/usr/bin/env bash
+printf 'Default\t%s\n' "${home}/.Trash/Google Chrome Default 20000101-000000" > "${pend_k}"
+printf 'testhost\n'
+STUB
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+[[ "\$4" == syncdirs && "\$*" == *.Trash* ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3" "${work}/pystub/scutil"
+mkdir -p "${home}/.Trash"
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" recover 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'recover does not report success over a note that appeared after its first look' "$rc"
+assert_not_contains 'and does not say there is nothing to recover' "$out" 'no interrupted'
+rm -f "${work}/pystub/python3" "${work}/pystub/scutil" "$pend_k"
+
 printf '\n=== a Trash created by the delete is flushed in the home directory first ===\n'
 add_profile 'Profile 38' 'FreshTrash' 'freshtrash@corp.test'
 mv "${home}/.Trash" "${work}/trash-aside2" 2> /dev/null || true

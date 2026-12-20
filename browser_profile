@@ -1348,7 +1348,8 @@ bp_cmd_recover()
     bp_lock_keep_ok=1
     bp_lock
     # A flush that failed keeps the note (bp_drop_pending only warns): that is not "settled", so say so and fail.
-    if [[ "$had" -eq 1 && -f "$bp_pending" ]]; then
+    # Judged by what is there after the lock, not by the look taken before it: a note can appear in between.
+    if [[ -f "$bp_pending" ]]; then
         init_files_die "the interrupted ${bp_app} delete was dealt with, but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
     fi
     if [[ "$had" -eq 1 ]]; then
