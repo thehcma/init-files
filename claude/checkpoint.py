@@ -886,7 +886,12 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         raise SystemExit(f"claude_checkpoint: no checkpoint for this host yet ({host_dir / 'latest.json'} is missing)")
     with host_lock(host_dir):
         src = resolve_checkpoint(None)
-        shutil.copyfile(src, args.to)
+        # Owner-only whatever the umask and whatever mode an existing destination had: the file holds private paths and
+        # launch arguments.
+        fd = os.open(args.to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as dst, open(src, "rb") as src_file:
+            os.fchmod(dst.fileno(), 0o600)
+            shutil.copyfileobj(src_file, dst)
     print(src)
     return 0
 

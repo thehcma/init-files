@@ -973,6 +973,13 @@ section_interactive()
     out="$("$cc" show > /dev/null; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/snap.json")"
     assert_contains 'snapshot names the checkpoint it copied' "$out" 'ptyhost'
     assert_eq 'and the copy is identical' "$(cmp -s "${tmp}/snap.json" "${dir}/ptyhost/latest.json" && echo same)" same
+    # the snapshot is owner-only whatever the umask, and an existing looser destination is tightened
+    rm -f "${tmp}/perm.json"
+    (umask 022; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/perm.json" > /dev/null)
+    assert_eq 'a new snapshot is 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
+    chmod 644 "${tmp}/perm.json"
+    python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/perm.json" > /dev/null
+    assert_eq 'an existing 0644 destination is tightened to 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
     # snapshot waits for the writer's lock: while another process holds it the copy does not happen
     out="$(waits_for_lock "${dir}/ptyhost" "${tmp}/locked.json" snapshot --to "${tmp}/locked.json")"
     assert_eq 'snapshot waits for the host lock' "$out" waited
