@@ -1183,6 +1183,11 @@ bp_lock()
     trap bp_unlock EXIT
     bp_pending="${state}/browser-profile.${bp_browser}.pending"
     bp_recover_pending
+    # A note that is still there means the earlier delete is not durable yet (its flush failed again): another
+    # mutation would overwrite it, so stop. Checked under the lock, not from an earlier look.
+    if [[ -f "$bp_pending" ]]; then
+        init_files_die "an earlier ${bp_app} delete is not on disk yet (its directories could not be flushed); the recovery note ${bp_pending} is kept. Run browser_profile --${bp_browser} recover once the disk accepts the flush"
+    fi
     # This run recovers its own browser's note; the other browser's is only named.
     if [[ "$bp_browser" == chrome ]]; then bp_note_pending edge; else bp_note_pending chrome; fi
 }
@@ -1235,17 +1240,17 @@ bp_recover_pending()
             # show the delete was committed: keep the note.
             init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State lists no profiles; its folder is in the Trash (${dest}). Restore Local State, then run again"
         fi
-        if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+        if ! printf '%s\n' "$listing" | BP_DIR="$dir" awk -F'\t' '$1 == ENVIRON["BP_DIR"] { f = 1 } END { exit !f }'; then
             # Committed, but a note kept after a failed flush may be all that protects it: flush first.
-            bp_drop_pending "$bp_root" "${dest%/*}"
+            bp_drop_pending_existing "$bp_root" "${dest%/*}"
             return 0
         fi
     fi
     # Not moved yet (the run died right after writing this note): nothing to do.
     if [[ ! -e "$dest" ]]; then
         if [[ -d "${bp_root}/${dir}" ]]; then
-            # Nothing was moved, so only the profile root has anything to flush.
-            bp_drop_pending "$bp_root"
+            # A Trash that exists is flushed too (an earlier restore may have left that flush failing).
+            bp_drop_pending_existing "$bp_root" "${dest%/*}"
             return 0
         fi
         # Neither copy exists: the data was moved or removed since. Say so, keep the note.
@@ -1257,7 +1262,7 @@ bp_recover_pending()
         init_files_die "an earlier delete of ${dir} was interrupted; ${bp_root}/${dir} exists again while the original is in the Trash (${dest}). Decide which to keep (move the Trash copy over it, or delete the note ${bp_pending}), then run again"
     fi
     if bp_move_new "$dest" "${bp_root}/${dir}"; then
-        bp_drop_pending "$bp_root" "${dest%/*}"
+        bp_drop_pending_existing "$bp_root" "${dest%/*}"
         init_files_warn "an earlier delete of ${dir} was interrupted; its folder was put back from the Trash"
         return 0
     fi
@@ -1294,6 +1299,8 @@ bp_cmd_list()
     if [[ "$mode" != table && ! -f "${bp_root}/Local State" ]]; then
         return 0
     fi
+    # Named before the data check: a browser that was never started must not hide the other one's note.
+    [[ "$mode" != table ]] || bp_note_pending chrome edge
     bp_require_data
     case "$mode" in
         accounts)
@@ -1305,7 +1312,6 @@ bp_cmd_list()
             bp_py complete
             ;;
         table)
-            bp_note_pending chrome edge
             {
                 printf 'ACCOUNT\tNAME\tPATH\n'
                 bp_py list | while IFS=$'\t' read -r d n a; do
@@ -1639,6 +1645,16 @@ bp_sync_dirs()
     bp_py syncdirs "$@" 2> /dev/null
 }
 
+# Like bp_drop_pending, but a directory that is not there (a Trash that never existed) is not asked to flush; one
+# that is there is, so an earlier failed Trash flush is retried rather than bypassed.
+bp_drop_pending_existing()
+{
+    local -a dirs=()
+    local d
+    for d in "$@"; do [[ -d "$d" ]] && dirs+=("$d"); done
+    bp_drop_pending "${dirs[@]}"
+}
+
 # Removes the recovery note once the directories it protected (the profile root, the Trash) are durable.
 bp_drop_pending()
 {
@@ -1727,7 +1743,7 @@ bp_do_delete()
         init_files_warn "its folder is in the Trash: ${dest}"
         return 10
     fi
-    if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+    if ! printf '%s\n' "$listing" | BP_DIR="$dir" awk -F'\t' '$1 == ENVIRON["BP_DIR"] { f = 1 } END { exit !f }'; then
         init_files_warn "the edit of the ${bp_app} profile list was interrupted after it was saved; ${dir} is deleted"
         if [[ -n "$dest" ]]; then bp_delete_moved=1; bp_drop_pending "$bp_root" "$trash"; fi
         return 0
@@ -1878,7 +1894,7 @@ bp_cmd_delete()
         [[ "$other_dir" != "$dir" && -d "${bp_root}/${other_dir}" ]] && others=$((others + 1))
     done < <(bp_py list)
     [[ "$others" -ge 1 ]] || init_files_die "refusing to delete the only profile"
-    row="$(bp_py list | awk -F'\t' -v d="$dir" '$1 == d { print }')"
+    row="$(bp_py list | BP_DIR="$dir" awk -F'\t' '$1 == ENVIRON["BP_DIR"] { print }')"
     name="$(cut -f2 <<< "$row")"
     account="$(cut -f3 <<< "$row")"
     bp_fd=2

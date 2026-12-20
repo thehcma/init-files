@@ -2059,6 +2059,59 @@ assert_contains 'and says it is settled' "$out" 'settled'
 if [[ ! -e "$pend_k" && -d "${chrome_root}/Profile 37" ]]; then pass_case 'the note is gone and the folder is untouched'; else fail_case 'the note is gone and the folder is untouched'; fi
 [[ -d "${home}/.Trash" ]] || mv "${work}/trash-aside" "${home}/.Trash" 2> /dev/null || mkdir -p "${home}/.Trash"
 
+printf '\n=== a Trash that exists is still flushed when the move never happened ===\n'
+mkdir -p "${home}/.Trash"
+printf 'Profile 37\t%s\n' "${home}/.Trash/Google Chrome Profile 37 20000101-000000" > "$pend_k"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Only a flush that includes the Trash fails: the profile root alone flushes fine.
+[[ "\$4" == syncdirs && "\$*" == *.Trash* ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" recover 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a Trash that cannot be flushed keeps the note' "$rc"
+if [[ -f "$pend_k" ]]; then pass_case 'and the note stays'; else fail_case 'and the note stays'; fi
+
+printf '\n=== another mutation does not overwrite a kept note ===\n'
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unsettled@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a delete is refused while an earlier note cannot be cleared' "$rc"
+assert_contains 'and says the earlier delete is not on disk yet' "$out" 'not on disk yet'
+assert_eq 'and the note is the earlier one' "$(cut -f1 "$pend_k")" 'Profile 37'
+rm -f "${work}/pystub/python3" "$pend_k"
+
+printf '\n=== a folder name with a backslash is matched literally ===\n'
+add_profile 'Work\test' 'Backslash' 'backslash@corp.test'
+add_profile 'Other 1' 'Other' 'other1@corp.test'
+rm -f "${work}/delete-failed"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete backslash@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed edit of a backslash-named profile fails the delete' "$rc"
+assert_contains 'the folder is put back, not treated as deleted' "$out" 'put back'
+assert_contains 'and its name and account were shown' "$out" 'backslash@corp.test'
+if [[ -d "${chrome_root}/Work\\test" ]]; then pass_case 'the folder is back'; else fail_case 'the folder is back'; fi
+rm -f "${work}/pystub/python3" "$pend_k"
+run delete backslash@corp.test --yes
+run delete other1@corp.test --yes
+
+printf '\n=== list names the other browser note even when this one has no data ===\n'
+pend_edge="${home}/.local/state/init-files/browser-profile.edge.pending"
+printf 'GoneEdge\t%s\n' "${home}/.Trash/x" > "$pend_edge"
+mv "${chrome_root}/Local State" "${work}/ls-aside"
+run list --chrome
+assert_exit_nonzero 'list for a browser with no data still fails' "$rc"
+assert_contains 'but names the Edge note first' "$out" 'an earlier delete of GoneEdge (edge)'
+mv "${work}/ls-aside" "${chrome_root}/Local State"
+rm -f "$pend_edge"
+
 printf '\n=== delete: an unreadable Local State is not reported as a missing profile ===\n'
 py_rc=0
 mkdir -p "${work}/badls"
