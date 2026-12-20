@@ -3306,6 +3306,21 @@ function _init_files_claude_launch_record_clear()
     return 0
 }
 
+# Whether this claude option consumes the next argument (the same list as the launch record's, tests keep them equal).
+function _init_files_claude_option_takes_value()
+{
+    case "$1" in
+        --add-dir | --allowedTools | --allowed-tools | --disallowedTools | --disallowed-tools | --file | --mcp-config | --tools | \
+        --agent | --agents | --autocompact | --betas | --cloud | --debug-file | --effort | --environment | --fallback-model | \
+        --input-format | --json-schema | --max-budget-usd | --model | -n | --name | --output-format | --permission-mode | \
+        --permission-prompts | --plugin-dir | --plugin-url | --prompt-suggestions | --remote-control | \
+        --remote-control-session-name-prefix | --setting-sources | --settings | --system-prompt | \
+        --system-prompt-file | --append-system-prompt | --append-system-prompt-file | --system-prompt-snapshot | \
+        -w | --worktree | -d | --debug) return 0 ;;
+    esac
+    return 1
+}
+
 # When an interactive Claude session ends and others are still running on this host, offer to checkpoint them. Asked only
 # when the newest checkpoint is over 30 minutes old (or none exists) and no offer was declined in the last 30 minutes
 # (the decline stamp), so it does not nag. INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0 silences it. Non-session calls (-p,
@@ -3322,9 +3337,19 @@ function _init_files_claude_checkpoint_offer()
             --) break ;;
         esac
     done
-    case "${1:-}" in
-        agents | auth | config | doctor | install | mcp | plugin | plugins | setup-token | update | upgrade) return 0 ;;
-    esac
+    # The first word that is neither an option nor an option's value is the subcommand, if any (`claude --continue mcp`,
+    # `claude --model sonnet mcp`); a word after `--`, or one that is not a subcommand, is a prompt: a session.
+    local skip=0
+    for a in "$@"; do
+        if (( skip )); then skip=0; continue; fi
+        case "$a" in
+            --) break ;;
+            --*=*) ;;
+            -*) _init_files_claude_option_takes_value "$a" && skip=1 ;;
+            agents | auth | config | doctor | install | mcp | plugin | plugins | setup-token | update | upgrade) return 0 ;;
+            *) break ;;
+        esac
+    done
     type claude_checkpoint > /dev/null 2>&1 || return 0
     stamp="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-checkpoint-declined.${init_files_host:-host}"
     [[ -z "$(find "$stamp" -mmin -30 2> /dev/null)" ]] || return 0

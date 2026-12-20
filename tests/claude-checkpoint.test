@@ -503,6 +503,17 @@ print("\n".join(sorted(set(flags))))
 PY
 )"
 assert_eq 'the bashrc option list equals the Python one' "$sh_flags" "$py_flags"
+sh_flags2="$(python3 - "${root}/bashrc" << 'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+func = text[text.index("function _init_files_claude_option_takes_value()"):]
+func = func[:func.index("\n}\n")]
+case = func[func.index("case"):func.index("esac")]
+flags = re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?=[|)\\\s])", case)
+print("\n".join(sorted(set(flags))))
+PY
+)"
+assert_eq 'the offer option list equals the Python one' "$sh_flags2" "$py_flags"
 
 printf '\n=== scalar options lose themselves with an omitted value; variadic ones keep a later safe value ===\n'
 got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
@@ -955,7 +966,7 @@ section_interactive()
     out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
     assert_not_contains 'a named FILE is not asked about' "$out" '[Y/n]'
     # the end-of-session helper, run for real with a stub claude_checkpoint
-    fn="$(sed -n '/^function _init_files_claude_checkpoint_offer()/,/^}/p' "${root}/bashrc")"
+    fn="$(sed -n '/^function _init_files_claude_option_takes_value()/,/^}/p;/^function _init_files_claude_checkpoint_offer()/,/^}/p' "${root}/bashrc")"
     cat > "${tmp}/offer-harness" <<HARNESS
 $fn
 claude_checkpoint() { case "\$1" in offer) echo "1 Claude session still running, no checkpoint yet";; save) echo SAVED;; esac; }
@@ -974,10 +985,14 @@ HARNESS
     out="$(pty_run 'y\n' bash "${tmp}/offer-harness")"
     assert_not_contains 'a recent decline is not asked again' "$out" '[Y/n]'
     rm -f "$stamp"
-    for out in "-p hi" "--version" "--help" "mcp list"; do
+    for out in "-p hi" "--version" "--help" "mcp list" "--continue mcp list" "--model sonnet mcp list" "--name x doctor"; do
         # shellcheck disable=SC2086
         assert_not_contains "claude $out never asks" "$(pty_run 'y\n' bash "${tmp}/offer-harness" $out)" '[Y/n]'
     done
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" --model mcp fix the bug)"
+    assert_contains 'a value named like a subcommand is not a subcommand' "$out" '[Y/n]'
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" -- mcp)"
+    assert_contains 'a word after -- is a prompt' "$out" '[Y/n]'
     out="$(pty_run 'y\n' bash "${tmp}/offer-harness" fix the bug)"
     assert_contains 'an initial prompt is still a session' "$out" '[Y/n]'
     # a checkpointed session that starts while the question waits stops the restore (and only warns with --force)
