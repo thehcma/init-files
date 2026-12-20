@@ -1223,14 +1223,15 @@ bp_recover_pending()
             init_files_die "an earlier delete of ${dir} was interrupted and ${bp_root}/Local State lists no profiles; its folder is in the Trash (${dest}). Restore Local State, then run again"
         fi
         if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
-            rm -f "$bp_pending"
+            # Committed, but a note kept after a failed flush may be all that protects it: flush first.
+            bp_drop_pending "$bp_root" "${dest%/*}"
             return 0
         fi
     fi
     # Not moved yet (the run died right after writing this note): nothing to do.
     if [[ ! -e "$dest" ]]; then
         if [[ -d "${bp_root}/${dir}" ]]; then
-            rm -f "$bp_pending"
+            bp_drop_pending "$bp_root" "${dest%/*}"
             return 0
         fi
         # Neither copy exists: the data was moved or removed since. Say so, keep the note.
