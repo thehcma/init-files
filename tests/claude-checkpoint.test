@@ -872,6 +872,10 @@ section_interactive()
     assert_contains 'restore shows the latest checkpoint' "$out" 'Latest checkpoint:'
     assert_contains 'restore asks' "$out" 'Restore this checkpoint? [Y/n]'
     assert_contains 'declining restores nothing' "$out" 'nothing restored'
+    # the snapshot is a copy of the latest taken under the writer's lock, and names the file it was
+    out="$("$cc" show > /dev/null; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/snap.json")"
+    assert_contains 'snapshot names the checkpoint it copied' "$out" 'ptyhost'
+    assert_eq 'and the copy is identical' "$(cmp -s "${tmp}/snap.json" "${dir}/ptyhost/latest.json" && echo same)" same
     # a FILE on the command line is already a decision: no question
     out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
     assert_not_contains 'a named FILE is not asked about' "$out" '[Y/n]'

@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -877,6 +878,19 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """Copy the latest checkpoint to --to and print the file it was, resolving and copying under the writer's lock, so a
+    save that publishes a newer latest.json and prunes the old one cannot slip in between."""
+    host_dir = checkpoint_dir() / host_key()
+    if not host_dir.is_dir():
+        raise SystemExit(f"claude_checkpoint: no checkpoint for this host yet ({host_dir / 'latest.json'} is missing)")
+    with host_lock(host_dir):
+        src = resolve_checkpoint(None)
+        shutil.copyfile(src, args.to)
+    print(src)
+    return 0
+
+
 def cmd_commands(args: argparse.Namespace) -> int:
     for sess in load_checkpoint(resolve_checkpoint(args.file)).get("claude_sessions", []):
         print(sess["restart"]["shell_command"])
@@ -999,6 +1013,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_live = sub.add_parser("is-live", help="exit 10 when a session id is running now")
     p_live.add_argument("session_id")
     p_live.set_defaults(func=cmd_is_live)
+    p_snap = sub.add_parser("snapshot", help="copy the latest checkpoint to --to under the writer's lock; print its path")
+    p_snap.add_argument("--to", required=True)
+    p_snap.set_defaults(func=cmd_snapshot)
     p_offer = sub.add_parser("offer", help="exit 0 when a checkpoint is worth offering now (end of a session)")
     p_offer.add_argument("--min-age", type=int, default=1800, help="seconds since the last checkpoint (default 1800)")
     p_offer.set_defaults(func=cmd_offer)
