@@ -2049,6 +2049,23 @@ if [[ ! -e "$pend_k" ]]; then pass_case 'and no note exists'; else fail_case 'an
 rm -f "${work}/pystub/python3" "${work}/delete-failed" "${work}/running"
 run delete stale@corp.test --yes
 
+printf '\n=== a note written before the move, with no Trash yet, is cleared ===\n'
+add_profile 'Profile 37' 'NoTrash' 'notrash@corp.test'
+mv "${home}/.Trash" "${work}/trash-aside" 2> /dev/null || true
+printf 'Profile 37\t%s\n' "${home}/.Trash/Google Chrome Profile 37 20000101-000000" > "$pend_k"
+run recover
+assert_exit_0 'recover clears a note whose move never started (no Trash directory)' "$rc"
+assert_contains 'and says it is settled' "$out" 'settled'
+if [[ ! -e "$pend_k" && -d "${chrome_root}/Profile 37" ]]; then pass_case 'the note is gone and the folder is untouched'; else fail_case 'the note is gone and the folder is untouched'; fi
+[[ -d "${home}/.Trash" ]] || mv "${work}/trash-aside" "${home}/.Trash" 2> /dev/null || mkdir -p "${home}/.Trash"
+
+printf '\n=== delete: an unreadable Local State is not reported as a missing profile ===\n'
+py_rc=0
+mkdir -p "${work}/badls"
+printf 'not json' > "${work}/badls/Local State"
+python3 -I -c "$py_src" accountmatch "${work}/badls" 'Profile 1' x@y.test > /dev/null 2>&1 || py_rc=$?
+assert_eq 'accountmatch gives a read failure its own exit code' "$py_rc" 2
+
 printf '\n=== recovery is named for the browsers a run does not recover ===\n'
 pend_edge="${home}/.local/state/init-files/browser-profile.edge.pending"
 mkdir -p "${home}/.local/state/init-files"

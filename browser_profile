@@ -426,7 +426,11 @@ elif mode == 'account':
 elif mode == 'accountmatch':
     # Prints the profile's account; exits 1 when the list no longer has it, 8 when it is not the expected one
     # (compared the way the delete editor compares it, so the two checks cannot disagree).
-    for r in profiles(root):
+    try:
+        rows = list(profiles(root))
+    except Exception:
+        sys.exit(2)  # the list cannot be read: not the same as "the profile is gone"
+    for r in rows:
         if r[0] == sys.argv[3]:
             print(r[2])
             sys.exit(0 if clean(r[2]).lower() == clean(sys.argv[4]).lower() else 8)
@@ -1240,7 +1244,8 @@ bp_recover_pending()
     # Not moved yet (the run died right after writing this note): nothing to do.
     if [[ ! -e "$dest" ]]; then
         if [[ -d "${bp_root}/${dir}" ]]; then
-            bp_drop_pending "$bp_root" "${dest%/*}"
+            # Nothing was moved, so only the profile root has anything to flush.
+            bp_drop_pending "$bp_root"
             return 0
         fi
         # Neither copy exists: the data was moved or removed since. Say so, keep the note.
@@ -1657,6 +1662,9 @@ bp_do_delete()
         if [[ "$now_rc" -eq 8 ]]; then
             init_files_warn "${dir} is no longer signed in as ${bp_expect_delete:--} (it is ${now:--} now; it changed while ${bp_app} was closing); nothing was deleted"
             return 1
+        elif [[ "$now_rc" -eq 2 ]]; then
+            init_files_warn "the ${bp_app} profile list cannot be read (${bp_root}/Local State); nothing was deleted"
+            return 1
         elif [[ "$now_rc" -ne 0 ]]; then
             init_files_warn "${dir} is no longer in the ${bp_app} profile list (it changed while ${bp_app} was closing); nothing was deleted"
             return 1
@@ -1672,6 +1680,11 @@ bp_do_delete()
             n=$((n + 1))
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
+        # The Trash must exist before the note does: a recovery that flushes it needs it to be there.
+        if ! mkdir -p "$trash"; then
+            init_files_warn "could not create ${trash}; nothing was changed"
+            return 1
+        fi
         # Written before the move, removed when the list edit is done or the move is undone.
         if [[ -n "$bp_pending" ]] && ! bp_py writenote "$bp_pending" "$(printf '%s\t%s' "$dir" "$dest")"$'\n'; then
             rm -f "$bp_pending"
