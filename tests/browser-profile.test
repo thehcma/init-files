@@ -2112,6 +2112,25 @@ assert_contains 'but names the Edge note first' "$out" 'an earlier delete of Gon
 mv "${work}/ls-aside" "${chrome_root}/Local State"
 rm -f "$pend_edge"
 
+printf '\n=== a Trash created by the delete is flushed in the home directory first ===\n'
+add_profile 'Profile 38' 'FreshTrash' 'freshtrash@corp.test'
+mv "${home}/.Trash" "${work}/trash-aside2" 2> /dev/null || true
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+[[ "\$4" == syncdirs && "\${!#}" == "${home}" ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete freshtrash@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a delete stops when the new Trash entry cannot be flushed' "$rc"
+assert_contains 'and says nothing was changed' "$out" 'nothing was changed'
+if [[ -d "${chrome_root}/Profile 38" && ! -e "$pend_k" ]]; then pass_case 'the folder is in place and no note was written'; else fail_case 'the folder is in place and no note was written'; fi
+rm -f "${work}/pystub/python3"
+[[ -d "${home}/.Trash" ]] || mkdir -p "${home}/.Trash"
+rm -rf "${work}/trash-aside2"
+run delete freshtrash@corp.test --yes
+
 printf '\n=== delete: an unreadable Local State is not reported as a missing profile ===\n'
 py_rc=0
 mkdir -p "${work}/badls"
@@ -2199,6 +2218,77 @@ assert_eq 'syncdirs flushes directories' "$py_rc" 0
 py_rc=0
 python3 -I -c "$py_src" syncdirs "$fs_root" "${fs_root}/nothing-here" || py_rc=$?
 assert_eq 'and reports a directory it cannot flush' "$py_rc" 1
+
+printf '\n=== the delete editor refuses a changed account itself ===\n'
+write_state "$fs_root" 'Default|D|d@x.test' 'Profile 1|P|p@x.test'
+cp "${fs_root}/Local State" "${work}/ls-before"
+py_rc=0
+python3 -I -c "$py_src" delete "$fs_root" 'Profile 1' 'someone-else@x.test' > /dev/null 2>&1 || py_rc=$?
+assert_eq 'a wrong expected account exits 8' "$py_rc" 8
+py_rc=0
+python3 -I -c "$py_src" delete "$fs_root" 'Profile 1' '' > /dev/null 2>&1 || py_rc=$?
+assert_eq 'an empty expected account against a signed-in profile exits 8' "$py_rc" 8
+if cmp -s "${fs_root}/Local State" "${work}/ls-before"; then pass_case 'and Local State is unchanged'; else fail_case 'and Local State is unchanged'; fi
+py_rc=0
+python3 -I -c "$py_src" delete "$fs_root" 'Profile 1' 'P@X.test' > /dev/null 2>&1 || py_rc=$?
+assert_eq 'the matching account (any case) deletes' "$py_rc" 0
+
+printf '\n=== a real F_FULLFSYNC failure is not hidden by a plain fsync ===\n'
+py_rc=0
+python3 -I - "$py_src" "$fs_root" > /dev/null 2>&1 <<'PYT' || py_rc=$?
+import errno, fcntl, os, sys
+src, root = sys.argv[1], sys.argv[2]
+def fcntl_(fd, op, *a):
+    if op == getattr(fcntl, 'F_FULLFSYNC', None):
+        raise OSError(errno.EIO, 'disk error')
+    return real(fd, op, *a)
+real = fcntl.fcntl
+fcntl.fcntl = fcntl_
+if not hasattr(fcntl, 'F_FULLFSYNC'):
+    fcntl.F_FULLFSYNC = 51
+sys.argv = ['-c', 'syncdirs', root, root]
+exec(compile(src, 'bp', 'exec'))
+PYT
+assert_eq 'syncdirs reports a failed full flush' "$py_rc" 1
+py_rc=0
+python3 -I - "$py_src" "$fs_root" > /dev/null 2>&1 <<'PYT' || py_rc=$?
+import errno, fcntl, os, sys
+src, root = sys.argv[1], sys.argv[2]
+real = fcntl.fcntl
+def fcntl_(fd, op, *a):
+    if op == getattr(fcntl, 'F_FULLFSYNC', None):
+        raise OSError(errno.ENOTSUP, 'not offered')
+    return real(fd, op, *a)
+fcntl.fcntl = fcntl_
+if not hasattr(fcntl, 'F_FULLFSYNC'):
+    fcntl.F_FULLFSYNC = 51
+sys.argv = ['-c', 'syncdirs', root, root]
+exec(compile(src, 'bp', 'exec'))
+PYT
+assert_eq 'an unsupported full flush falls back to fsync' "$py_rc" 0
+
+printf '\n=== the recovery note is written with the full flush ===\n'
+seq="$(python3 -I - "$py_src" "$fs_root" <<'PYT'
+import fcntl, os, stat, sys
+src, root = sys.argv[1], sys.argv[2]
+events = []
+real_fsync, real_fcntl = os.fsync, fcntl.fcntl
+def kind(fd):
+    return 'dir' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file'
+def fcntl_(fd, op, *a):
+    if op == getattr(fcntl, 'F_FULLFSYNC', None):
+        events.append('full-' + kind(fd))
+    return real_fcntl(fd, op, *a)
+fcntl.fcntl = fcntl_
+if not hasattr(fcntl, 'F_FULLFSYNC'):
+    fcntl.F_FULLFSYNC = 51
+sys.argv = ['-c', 'writenote', root, os.path.join(root, 'note'), 'x\n']
+exec(compile(src, 'bp', 'exec'))
+print(','.join(events))
+PYT
+)"
+assert_eq 'writenote flushes the note and its directory fully' "$seq" 'full-file,full-dir'
+rm -f "${fs_root}/note"
 
 add_profile 'Profile 34' 'Unflushed' 'unflushed@corp.test'
 cat > "${work}/pystub/python3" <<STUB

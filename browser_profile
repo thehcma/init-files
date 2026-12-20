@@ -226,7 +226,14 @@ def sync_fd(fd):
     try:
         import fcntl
         fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    except (ImportError, AttributeError, OSError):
+    except (ImportError, AttributeError):
+        os.fsync(fd)
+    except OSError as exc:
+        # Only "not offered here" falls back; a real failure (EIO, ...) must not be papered over by the weaker flush.
+        import errno
+        unsupported = [getattr(errno, n) for n in ('ENOTSUP', 'EOPNOTSUPP', 'ENOTTY', 'EINVAL', 'ENOSYS') if hasattr(errno, n)]
+        if exc.errno not in unsupported:
+            raise
         os.fsync(fd)
 
 def sync_dir(path):
@@ -763,12 +770,8 @@ elif mode == 'writenote':
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         f.write(text)
         f.flush()
-        os.fsync(f.fileno())
-    dfd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+        sync_fd(f.fileno())
+    sync_dir(os.path.dirname(path) or '.')
 
 elif mode == 'movenew':
     # Rename directory SRC to DST (argv[3], argv[4]) atomically, refusing when DST exists: mv -n
@@ -1697,8 +1700,15 @@ bp_do_delete()
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
         # The Trash must exist before the note does: a recovery that flushes it needs it to be there.
+        local trash_new=0
+        [[ -d "$trash" ]] || trash_new=1
         if ! mkdir -p "$trash"; then
             init_files_warn "could not create ${trash}; nothing was changed"
+            return 1
+        fi
+        # A Trash made just now is an entry in $HOME: flush that before anything is recorded or moved.
+        if [[ "$trash_new" -eq 1 ]] && ! bp_sync_dirs "$HOME"; then
+            init_files_warn "could not flush ${HOME} after creating ${trash}; nothing was changed"
             return 1
         fi
         # Written before the move, removed when the list edit is done or the move is undone.
