@@ -2022,7 +2022,7 @@ function _init_files_browser_profile_complete()
             if [[ "$cur" == -* ]]; then
                 list='--chrome --edge --help'
             else
-                list='list new rename open delete add-search help'
+                list='list new rename open delete add-search recover help'
             fi
             ;;
         list) list='--accounts --complete --chrome --edge' ;;
@@ -2060,6 +2060,9 @@ function _init_files_browser_profile_complete()
                     *) _init_files_browser_profile_reply "$script" "--$browser" list --complete ;;
                 esac
             fi
+            ;;
+        recover)
+            list='--chrome --edge'
             ;;
         open)
             if [[ "$cur" == -* ]]; then

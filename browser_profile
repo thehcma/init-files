@@ -55,6 +55,10 @@ folder (Default, Profile 3, or the full path `list` prints). Everything after PR
   delete PROFILE [--yes]   remove a profile from the browser and move its folder to the Trash
                            (asks first; closes the whole browser like rename, then reopens it on
                            its last-used profile; never the Default profile)
+  recover                  finish or undo a delete that was interrupted (a kill, a power cut): the
+                           folder is put back from the Trash unless the profile list no longer names
+                           it. Any action that takes the lock does this first; `list` and `help` only
+                           say that one is pending
 
 Options:
       --chrome            Google Chrome (default)
@@ -216,6 +220,23 @@ import json, os, re, sys, tempfile
 def clean(s):
     return re.sub(r'[\t\r\n]+', ' ', s or '')
 
+def sync_fd(fd):
+    # On macOS fsync() leaves the data in the drive's cache; F_FULLFSYNC asks the drive to flush it. Where it is
+    # not offered (or refused for this kind of file) a plain fsync is the best there is.
+    try:
+        import fcntl
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    except (ImportError, AttributeError, OSError):
+        os.fsync(fd)
+
+def sync_dir(path):
+    # The directory entry (a rename or a removal) is only durable once its directory is flushed.
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        sync_fd(fd)
+    finally:
+        os.close(fd)
+
 def read_json(path):
     try:
         with open(path, encoding='utf-8') as f:
@@ -248,8 +269,14 @@ def write_json(path, obj):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(obj, f, separators=(',', ':'), ensure_ascii=False)
+            # The replacement is on disk before it takes the old file's place, and its directory is flushed
+            # after: a power cut then leaves the old list or the new one, never an empty file or the old one
+            # again under a recovery note that has already been removed.
+            f.flush()
+            sync_fd(f.fileno())
         os.chmod(tmp, st.st_mode & 0o777)
         os.replace(tmp, path)
+        sync_dir(os.path.dirname(path))
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -448,13 +475,30 @@ elif mode == 'rename':
         # Both files carry the new name: the rename happened. A leftover temp file is only noise.
         sys.stderr.write('could not remove the temporary file %s\n' % undo)
 
+elif mode == 'syncdirs':
+    # Flush each directory given (the profile root, the Trash) so a rename or removal in it is durable; exit 1 when
+    # one cannot be, so the caller keeps its recovery note.
+    bad = 0
+    for path in sys.argv[3:]:
+        try:
+            sync_dir(path)
+        except OSError:
+            bad = 1
+    sys.exit(bad)
+
 elif mode == 'delete':
     d = sys.argv[3]
+    # The account the caller confirmed (empty = a profile with none): present only when the caller checks it.
+    expect = sys.argv[4] if len(sys.argv) > 4 else None
     ls_path = os.path.join(root, 'Local State')
     ls = read_json(ls_path)
     prof = ls.get('profile', {})
     if d not in prof.get('info_cache', {}):
         sys.exit(1)
+    # The question was asked before the browser was closed, and a browser can save another account (or a signed-out
+    # state) when it quits: what was confirmed must still be what is deleted.
+    if expect is not None and (prof['info_cache'][d].get('user_name') or '').lower() != expect.lower():
+        sys.exit(8)
     # What is left is judged by the folders that exist: a cached entry whose folder is gone is not a
     # profile the browser can open, so it neither makes this "not the last one" nor a fallback.
     existing = [k for k in prof['info_cache'] if k != d and os.path.isdir(os.path.join(root, k))]
@@ -1120,15 +1164,34 @@ bp_lock()
     trap bp_unlock EXIT
     bp_pending="${state}/browser-profile.${bp_browser}.pending"
     bp_recover_pending
+    # This run recovers its own browser's note; the other browser's is only named.
+    if [[ "$bp_browser" == chrome ]]; then bp_note_pending edge; else bp_note_pending chrome; fi
+}
+
+# Names (never acts on) an interrupted delete of a browser this run does not hold the lock for: `list` and `help`
+# take no lock, and a run for one browser recovers only that browser's note. Recovery needs that browser's lock,
+# so the warning gives the command that takes it. $@ = the browsers to look at (chrome, edge).
+bp_note_pending()
+{
+    local b file dir dest
+    for b in "$@"; do
+        file="${HOME}/.local/state/init-files/browser-profile.${b}.pending"
+        [[ -f "$file" ]] || continue
+        dir="" dest=""
+        IFS=$'\t' read -r dir dest < "$file" || true
+        [[ -n "$dir" ]] || continue
+        init_files_warn "an earlier delete of ${dir} (${b}) was interrupted; its folder may be in the Trash (${dest:-unknown}). Run: browser_profile --${b} recover"
+    done
 }
 
 # A delete moves the folder to the Trash and then edits the list. A run that dies between the two
 # (a kill, a power cut) leaves the list naming a profile whose data is in the Trash, and a browser
 # started then would recreate an empty one. The move is therefore written down first
 # (<dir> TAB <trash path>); every later run that takes the lock (`new`, `rename`, `delete`, and
-# `open`) finishes or undoes it before doing anything else. The read-only actions (`list`, the
-# completion modes) do not take the lock and so do not recover: until the next such run they show
-# the profile list as it stands.
+# `open`, `recover`) finishes or undoes it before doing anything else. The read-only actions (`list`,
+# the completion modes) do not take the lock and so do not recover: until the next such run they show
+# the profile list as it stands, and `list` and `help` say so (bp_note_pending). A run for one browser
+# recovers only that browser's note and names the other browser's.
 bp_pending=""
 bp_recover_pending()
 {
@@ -1173,7 +1236,7 @@ bp_recover_pending()
         init_files_die "an earlier delete of ${dir} was interrupted; ${bp_root}/${dir} exists again while the original is in the Trash (${dest}). Decide which to keep (move the Trash copy over it, or delete the note ${bp_pending}), then run again"
     fi
     if bp_move_new "$dest" "${bp_root}/${dir}"; then
-        rm -f "$bp_pending"
+        bp_drop_pending "$bp_root" "${dest%/*}"
         init_files_warn "an earlier delete of ${dir} was interrupted; its folder was put back from the Trash"
         return 0
     fi
@@ -1221,6 +1284,7 @@ bp_cmd_list()
             bp_py complete
             ;;
         table)
+            bp_note_pending chrome edge
             {
                 printf 'ACCOUNT\tNAME\tPATH\n'
                 bp_py list | while IFS=$'\t' read -r d n a; do
@@ -1229,6 +1293,28 @@ bp_cmd_list()
             } | column -t -s "$(printf '\t')" | bp_bold_header
             ;;
     esac
+}
+
+# Finishes or undoes an interrupted delete of this browser: taking the lock does that before anything else.
+bp_cmd_recover()
+{
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --chrome) bp_select_browser chrome ;;
+            --edge) bp_select_browser edge ;;
+            -h | --help) bp_usage; exit 0 ;;
+            *) init_files_die "recover: unexpected argument: $1" ;;
+        esac
+        shift
+    done
+    local had=0
+    [[ -f "${HOME}/.local/state/init-files/browser-profile.${bp_browser}.pending" ]] && had=1
+    bp_lock
+    if [[ "$had" -eq 1 ]]; then
+        bp_ok "the interrupted ${bp_app} delete is settled"
+    else
+        bp_ok "no interrupted ${bp_app} delete to recover"
+    fi
 }
 
 # Open PROFILE (or the last-used one with none), then pass the rest to the browser.
@@ -1302,7 +1388,7 @@ bp_with_browser_closed()
     [[ "$op" -eq 0 ]] || rc=2
     # An undo that failed leaves the profile list inconsistent: the browser stays closed (reopening
     # it would let it rewrite that list), and the caller says how to recover.
-    if [[ "$op" -eq 7 || "$op" -eq 9 ]]; then
+    if [[ "$op" -eq 7 || "$op" -eq 9 || "$op" -eq 10 ]]; then
         return "$op"
     fi
     if [[ "$was_running" -eq 1 ]]; then
@@ -1516,13 +1602,49 @@ bp_deleted_where()
     if [[ "$bp_delete_moved" -eq 1 ]]; then printf ' (its folder is in the Trash)'; else printf ' (a stale entry: there was no folder to move)'; fi
 }
 bp_delete_moved=0
+# The account the operator confirmed, checked again once the browser is closed (empty is a real answer: a profile
+# signed in to nothing), so what is deleted is what was shown.
+bp_expect_delete=""
+bp_expect_delete_set=0
+
+# Flushes the directories a delete changed; the recovery note is removed only when this worked (the note is what
+# protects the data until the changes are on disk, and a note that stays is cleared by the next run).
+bp_sync_dirs()
+{
+    bp_py syncdirs "$@" 2> /dev/null
+}
+
+# Removes the recovery note once the directories it protected (the profile root, the Trash) are durable.
+bp_drop_pending()
+{
+    [[ -n "$bp_pending" ]] || return 0
+    if bp_sync_dirs "$@"; then
+        rm -f "$bp_pending"
+    else
+        init_files_warn "could not flush ${*} to disk; the recovery note ${bp_pending} is kept (the next run clears it)"
+    fi
+}
+
 bp_do_delete()
 {
     local dir="$1" trash dest="" stamp
     bp_delete_moved=0
+    trash="${HOME}/.Trash"
+    if [[ "$bp_expect_delete_set" -eq 1 ]]; then
+        # Before anything is moved: the account is read from the list as it is now, after the browser quit.
+        local now now_rc=0
+        now="$(bp_py account "$dir")" || now_rc=$?
+        if [[ "$now_rc" -ne 0 ]]; then
+            init_files_warn "${dir} is no longer in the ${bp_app} profile list (it changed while ${bp_app} was closing); nothing was deleted"
+            return 1
+        fi
+        if [[ "$(printf '%s' "$now" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$bp_expect_delete" | tr '[:upper:]' '[:lower:]')" ]]; then
+            init_files_warn "${dir} is no longer signed in as ${bp_expect_delete:--} (it is ${now:--} now; it changed while ${bp_app} was closing); nothing was deleted"
+            return 1
+        fi
+    fi
     if [[ -d "${bp_root}/${dir}" ]]; then
         stamp="$(date +%Y%m%d-%H%M%S)"
-        trash="${HOME}/.Trash"
         # A unique entry: a name that already exists would make mv nest the folder inside it, and
         # the rollback would then put back the wrong thing. mv -n never overwrites either.
         dest="${trash}/${bp_app} ${dir} ${stamp}"
@@ -1551,26 +1673,50 @@ bp_do_delete()
             return 1
         fi
     fi
-    if bp_py delete "$dir"; then
-        [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
+    local edit_rc=0
+    if [[ "$bp_expect_delete_set" -eq 1 ]]; then
+        bp_py delete "$dir" "$bp_expect_delete" || edit_rc=$?
+    else
+        bp_py delete "$dir" || edit_rc=$?
+    fi
+    if [[ "$edit_rc" -eq 0 ]]; then
         [[ -z "$dest" ]] || bp_delete_moved=1
+        bp_drop_pending "$bp_root" "$trash"
         return 0
     fi
-    if true; then
-        init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
-        if [[ -n "$dest" ]]; then
-            if bp_move_new "$dest" "${bp_root}/${dir}"; then
-                [[ -z "$bp_pending" ]] || rm -f "$bp_pending"
-                init_files_warn "its folder was put back; nothing was changed"
-            else
-                # Local State still lists a profile whose data is in the Trash: reopening the
-                # browser now would let it recreate an empty one. Leave it closed, say where it is.
-                init_files_warn "its folder is still in the Trash: ${dest}"
-                return 7
-            fi
-        fi
-        return 1
+    # The editor failed, but a failure does not say how far it got: it can be killed right after it replaced Local
+    # State. Judged by the saved list. A list that no longer names the profile means the edit was committed, and
+    # putting the folder back (or dropping the note) would undo the delete half way.
+    local listing="" listed_rc=0
+    listing="$(bp_py list 2> /dev/null)" || listed_rc=$?
+    if [[ "$listed_rc" -ne 0 || -z "$listing" ]]; then
+        init_files_warn "the ${bp_app} profile list could not be re-read after the edit of ${dir} failed (${bp_root}/Local State); whether it was saved is unknown"
+        [[ -z "$dest" ]] || init_files_warn "its folder is in the Trash: ${dest}"
+        return 10
     fi
+    if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
+        init_files_warn "the edit of the ${bp_app} profile list was interrupted after it was saved; ${dir} is deleted"
+        [[ -z "$dest" ]] || bp_delete_moved=1
+        bp_drop_pending "$bp_root" "$trash"
+        return 0
+    fi
+    if [[ "$edit_rc" -eq 8 ]]; then
+        init_files_warn "${dir} is no longer signed in as ${bp_expect_delete:--} (it changed while ${bp_app} was closing)"
+    else
+        init_files_warn "could not remove ${dir} from the ${bp_app} profile list"
+    fi
+    if [[ -n "$dest" ]]; then
+        if bp_move_new "$dest" "${bp_root}/${dir}"; then
+            bp_drop_pending "$bp_root" "$trash"
+            init_files_warn "its folder was put back; nothing was changed"
+        else
+            # Local State still lists a profile whose data is in the Trash: reopening the
+            # browser now would let it recreate an empty one. Leave it closed, say where it is.
+            init_files_warn "its folder is still in the Trash: ${dest}"
+            return 7
+        fi
+    fi
+    return 1
 }
 
 bp_add_names=()
@@ -1711,9 +1857,13 @@ bp_cmd_delete()
     bp_fd=1
     bp_confirm_no "Delete it?" || init_files_die "not deleted"
     local rc=0
+    bp_expect_delete="$account"
+    bp_expect_delete_set=1
     bp_with_browser_closed "" bp_do_delete "$dir" || rc=$?
+    bp_expect_delete_set=0
     case "$rc" in
         0) ;;
+        10) init_files_die "${dir}: whether the profile list edit was saved is unknown and ${bp_app} was left closed. Run any browser_profile command again: an interrupted delete is settled from the saved list first (the folder is put back unless the list no longer names it)" ;;
         9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run any browser_profile command again (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
@@ -1767,9 +1917,10 @@ bp_main()
         new) shift; bp_cmd_new "$@" ;;
         rename) shift; bp_cmd_rename "$@" ;;
         delete) shift; bp_cmd_delete "$@" ;;
+        recover) shift; bp_cmd_recover "$@" ;;
         add-search) shift; bp_cmd_add_search "$@" ;;
         open) shift; bp_cmd_open "$@" ;;
-        help) bp_usage ;;
+        help) bp_usage; bp_note_pending chrome edge ;;
         *) bp_cmd_open "$@" ;;
     esac
 }

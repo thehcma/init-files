@@ -111,6 +111,8 @@ cat > "${stubs}/osascript" <<EOF
 #!/usr/bin/env bash
 printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
 [[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+# A test can change what the browser saves as it quits (an account swapped, say).
+[[ -x "${work}/on-quit" ]] && "${work}/on-quit"
 exit 0
 EOF
 # pgrep prints a pid while the "browser" runs; ps says what that process was started with (the
@@ -404,7 +406,7 @@ complete_for()
 init_tool_python3="${work}/recorded/python3" complete_for chrome open '' > /dev/null 2>&1 || true
 assert_contains 'completion runs the recorded python3 too' "$(cat "${work}/py.log")" 'recorded-python'
 
-assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete add-search help '
+assert_eq 'the first word completes the actions only' "$(complete_for chrome '' | tr '\n' ' ')" 'list new rename open delete add-search recover help '
 # Only the current simple command counts: a separator starts a fresh command line.
 assert_eq 'after && the command is the one that follows' \
     "$(complete_for true '&&' chrome open 'me.w')" 'Me.Work@corp.test'
@@ -429,6 +431,8 @@ assert_eq 'an escaped > is an ordinary argument' "$(complete_for chrome open '20
 assert_eq 'a bare > takes its target word out of the arguments' "$(complete_for edge '>' out.log open '')" "$edge_plain"
 assert_eq 'an email prefix as the first word completes nothing' "$(complete_for chrome 'me.w')" ''
 assert_eq 'completion narrows to the action' "$(complete_for chrome 'ren')" 'rename'
+assert_eq 'recover completes its browser options' "$(complete_for chrome recover '--' | tr '\n' ' ')" '--chrome --edge '
+assert_eq 'recover is an action' "$(complete_for chrome 'rec')" 'recover'
 assert_eq 'delete is an action' "$(complete_for chrome 'del')" 'delete'
 reply="$(complete_for chrome open '')"
 assert_contains 'open completes account emails' "$reply" 'me@gmail.test'
@@ -776,11 +780,13 @@ if [[ -f "$pend24" ]]; then pass_case 'and the recovery note is kept (unclear mo
 if [[ ! -e "${chrome_root}/Profile 25" ]]; then pass_case 'and the original folder is gone (so the Trash copy is the data)'; else fail_case 'and the original folder is gone (so the Trash copy is the data)'; fi
 rm -f "$pend24" "${work}/pystub/python3"; rm -rf "${chrome_root}/Profile 25" "${home}/.Trash/Google Chrome Profile 25 "*
 
-# An earlier test replaced the osascript stub with one that always fails; put the logging one back.
+# An earlier test replaced the osascript stub with one that always fails; put the logging one back
+# (with the hook that lets a test change what the browser saves as it quits).
 cat > "${stubs}/osascript" <<EOF
 #!/usr/bin/env bash
 printf 'osascript|%s\n' "\$*" >> "${work}/open.log"
 [[ -e "${work}/stubborn" ]] || rm -f "${work}/running"
+[[ -x "${work}/on-quit" ]] && "${work}/on-quit"
 exit 0
 EOF
 
@@ -1910,5 +1916,156 @@ run --edge add-search Default --name Z --url 'http://h/?q={searchTerms}'
 assert_exit_nonzero 'without --yes and a terminal, a running browser is not closed' "$rc"
 assert_eq 'and nothing is added' "$(kwq "select count(*) from keywords where keyword='z'")" '0'
 rm -f "${work}/running" "${work}/argv-4242"
+
+# --- issue #48 follow-ups: delete rechecks the account, settles from the saved list, flushes, names recovery -------
+printf '\n=== delete: the confirmed account is checked again once the browser is closed ===\n'
+add_profile 'Profile 31' 'Swap' 'swap@corp.test'
+touch "${work}/running"
+cat > "${work}/on-quit" <<HOOK
+#!/usr/bin/env bash
+python3 -I - "${chrome_root}" <<'PYQ'
+import json, sys
+p = sys.argv[1] + '/Local State'
+s = json.load(open(p))
+s['profile']['info_cache']['Profile 31']['user_name'] = 'other@corp.test'
+json.dump(s, open(p, 'w'))
+PYQ
+HOOK
+chmod +x "${work}/on-quit"
+run delete swap@corp.test --yes
+assert_exit_nonzero 'a delete whose account changed while the browser closed is refused' "$rc"
+assert_contains 'it says the account changed' "$out" 'no longer signed in as swap@corp.test'
+assert_contains 'and that nothing was deleted' "$out" 'nothing was deleted'
+if [[ -d "${chrome_root}/Profile 31" ]]; then pass_case 'the folder was not moved'; else fail_case 'the folder was not moved'; fi
+assert_eq 'and the Trash holds nothing of it' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 31 *' 2> /dev/null | wc -l | tr -d ' ')" 0
+run list
+assert_contains 'the profile is still listed (as the account it has now)' "$out" 'other@corp.test'
+rm -f "${work}/on-quit" "${work}/running"
+run delete other@corp.test --yes
+assert_exit_0 'with the account unchanged the same delete works' "$rc"
+
+printf '\n=== delete: an editor killed after it saved the list is judged by the saved list ===\n'
+add_profile 'Profile 32' 'Killed' 'killed@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+# Runs the real edit, then dies the way a kill right after the replace would look.
+if [[ "\$4" == delete ]]; then "${real_python}" "\$@"; exit 143; fi
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+pend_k="${home}/.local/state/init-files/browser-profile.chrome.pending"
+rm -f "$pend_k"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete killed@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_0 'a delete whose editor died after saving the list completes' "$rc"
+assert_contains 'it says the edit was interrupted after the save' "$out" 'interrupted after it was saved'
+if [[ ! -d "${chrome_root}/Profile 32" ]]; then pass_case 'the folder is not put back over a committed delete'; else fail_case 'the folder is not put back over a committed delete'; fi
+assert_eq 'it is in the Trash' "$(find "${home}/.Trash" -maxdepth 1 -name 'Google Chrome Profile 32 *' 2> /dev/null | wc -l | tr -d ' ')" 1
+run list
+assert_not_contains 'and gone from the list' "$out" 'killed@corp.test'
+if [[ ! -e "$pend_k" ]]; then pass_case 'and the recovery note is dropped'; else fail_case 'and the recovery note is dropped'; fi
+
+printf '\n=== delete: a list that cannot be re-read keeps the note and the folder in the Trash ===\n'
+add_profile 'Profile 33' 'Unsure' 'unsure@corp.test'
+rm -f "${work}/delete-failed"
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+if [[ "\$4" == delete ]]; then touch "${work}/delete-failed"; exit 1; fi
+if [[ "\$4" == list && -e "${work}/delete-failed" ]]; then exit 1; fi
+exec "${real_python}" "\$@"
+STUB
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unsure@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a failed edit with an unreadable list fails the delete' "$rc"
+assert_contains 'it says whether the save happened is unknown' "$out" 'could not be re-read'
+if [[ -f "$pend_k" ]]; then pass_case 'the recovery note is kept'; else fail_case 'the recovery note is kept'; fi
+if [[ ! -d "${chrome_root}/Profile 33" ]]; then pass_case 'and the folder is not put back on a guess'; else fail_case 'and the folder is not put back on a guess'; fi
+rm -f "${work}/pystub/python3" "${work}/delete-failed"
+run recover
+assert_exit_0 'recover settles it from the saved list' "$rc"
+assert_contains 'it puts the folder back (the list still names it)' "$out" 'put back from the Trash'
+if [[ -d "${chrome_root}/Profile 33" && ! -e "$pend_k" ]]; then pass_case 'the folder is back and the note is gone'; else fail_case 'the folder is back and the note is gone'; fi
+run delete unsure@corp.test --yes
+assert_exit_0 'and the profile can be deleted normally afterwards' "$rc"
+
+printf '\n=== recovery is named for the browsers a run does not recover ===\n'
+pend_edge="${home}/.local/state/init-files/browser-profile.edge.pending"
+mkdir -p "${home}/.local/state/init-files"
+printf 'GoneEdge\t%s\n' "${home}/.Trash/Microsoft Edge Gone 1" > "$pend_edge"
+run list
+assert_contains 'list names an interrupted delete' "$out" 'an earlier delete of GoneEdge (edge) was interrupted'
+assert_contains 'and the command that settles it' "$out" 'browser_profile --edge recover'
+run help
+assert_contains 'help names it too' "$out" 'an earlier delete of GoneEdge (edge)'
+run list --accounts
+assert_not_contains 'the completion modes stay quiet' "$out" 'GoneEdge'
+run open me@gmail.test
+assert_contains 'a Chrome run that takes the lock names the Edge note' "$out" 'an earlier delete of GoneEdge (edge)'
+run --edge recover
+assert_exit_0 'recover for Edge settles it' "$rc"
+assert_contains 'and says so' "$out" 'settled'
+if [[ ! -e "$pend_edge" ]]; then pass_case 'the Edge note is gone'; else fail_case 'the Edge note is gone'; fi
+run recover
+assert_exit_0 'recover with nothing pending works' "$rc"
+assert_contains 'and says there is nothing to recover' "$out" 'no interrupted Google Chrome delete to recover'
+run list
+assert_not_contains 'list is quiet again' "$out" 'earlier delete'
+run recover extra
+assert_exit_nonzero 'recover takes no arguments' "$rc"
+
+printf '\n=== durability: the replacement is flushed before it replaces, its directory after ===\n'
+fs_root="${work}/fsroot"
+mkdir -p "$fs_root"
+write_state "$fs_root" 'Default|D|d@x.test' 'Profile 1|P|p@x.test'
+seq="$(python3 -I - "$py_src" "$fs_root" <<'PYT'
+import fcntl, os, stat, sys
+src, root = sys.argv[1], sys.argv[2]
+events = []
+real_fsync, real_replace, real_fcntl = os.fsync, os.replace, fcntl.fcntl
+def kind(fd):
+    return 'dir' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file'
+def note(e):
+    # A flush that falls back from F_FULLFSYNC to fsync is one flush; two replaces are two.
+    if e == 'replace' or not events or events[-1] != e:
+        events.append(e)
+def fsync(fd):
+    note(kind(fd)); real_fsync(fd)
+def fcntl_(fd, op, *a):
+    if op == getattr(fcntl, 'F_FULLFSYNC', None):
+        note(kind(fd))
+    return real_fcntl(fd, op, *a)
+def replace(a, b):
+    note('replace'); real_replace(a, b)
+os.fsync, os.replace, fcntl.fcntl = fsync, replace, fcntl_
+sys.argv = ['-c', 'delete', root, 'Profile 1']
+exec(compile(src, 'bp', 'exec'))
+print(','.join(events[-3:]))
+PYT
+)"
+assert_eq 'a list edit flushes the file, replaces it, then flushes the directory' "$seq" 'file,replace,dir'
+py_rc=0
+python3 -I -c "$py_src" syncdirs "$fs_root" "${fs_root}/Default" || py_rc=$?
+assert_eq 'syncdirs flushes directories' "$py_rc" 0
+py_rc=0
+python3 -I -c "$py_src" syncdirs "$fs_root" "${fs_root}/nothing-here" || py_rc=$?
+assert_eq 'and reports a directory it cannot flush' "$py_rc" 1
+
+add_profile 'Profile 34' 'Unflushed' 'unflushed@corp.test'
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+[[ "\$4" == syncdirs ]] && exit 1
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+rm -f "$pend_k"
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unflushed@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_0 'a delete still completes when a directory cannot be flushed' "$rc"
+assert_contains 'it says the note is kept' "$out" 'recovery note'
+if [[ -f "$pend_k" ]]; then pass_case 'the recovery note stays until the change is durable'; else fail_case 'the recovery note stays until the change is durable'; fi
+rm -f "${work}/pystub/python3"
+run recover
+assert_exit_0 'the next run clears the note (the list no longer names the profile)' "$rc"
+if [[ ! -e "$pend_k" ]]; then pass_case 'and it is gone'; else fail_case 'and it is gone'; fi
 
 test_summary
