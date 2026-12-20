@@ -1202,8 +1202,8 @@ bp_note_pending()
 # A delete moves the folder to the Trash and then edits the list. A run that dies between the two
 # (a kill, a power cut) leaves the list naming a profile whose data is in the Trash, and a browser
 # started then would recreate an empty one. The move is therefore written down first
-# (<dir> TAB <trash path>); every later run that takes the lock (`new`, `rename`, `delete`, and
-# `open`, `recover`) finishes or undoes it before doing anything else. The read-only actions (`list`,
+# (<dir> TAB <trash path>); every later run that takes the lock (`new`, `rename`, `delete`, `add-search`,
+# `open` and `recover`) finishes or undoes it before doing anything else. The read-only actions (`list`,
 # the completion modes) do not take the lock and so do not recover: until the next such run they show
 # the profile list as it stands, and `list` and `help` say so (bp_note_pending). A run for one browser
 # recovers only that browser's note and names the other browser's.
@@ -1883,7 +1883,7 @@ bp_cmd_delete()
     case "$rc" in
         0) ;;
         10) init_files_die "${dir}: whether the profile list edit was saved is unknown and ${bp_app} was left closed. Run browser_profile --${bp_browser} recover: it settles the interrupted delete from the saved list (the folder is put back unless the list no longer names it)" ;;
-        9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run any browser_profile command again (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
+        9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run browser_profile --${bp_browser} recover (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)
             bp_ok "${bp_app} ${dir} \"${name}\" deleted$(bp_deleted_where)"
