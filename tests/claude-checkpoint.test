@@ -947,7 +947,7 @@ while True:
     if left <= 0:
         timed_out = True
         break
-    r, _, _ = select.select([fd], [], [], min(left, 20))
+    r, _, _ = select.select([fd], [], [], min(left, float(os.environ.get("PTY_IDLE", "20"))))
     if not r:
         timed_out = True
         break
@@ -971,11 +971,15 @@ while True:
 if timed_out:
     os.kill(pid, signal.SIGKILL)
     out += b"\n[pty_run: timed out, child killed]\n"
+    mark = os.environ.get("PTY_TIMEOUT_MARK")
+    if mark:
+        open(mark, "w").close()
 os.waitpid(pid, 0)
 sys.stdout.write(out.decode(errors="replace"))
 PY
 }
 
+export PTY_TIMEOUT_MARK="${tmp}/pty-timed-out"
 section_interactive()
 {
     local dir="${tmp}/pty-ck" out stamp="${tmp}/state/init-files/claude-checkpoint-declined.ptyhost" fn
@@ -998,6 +1002,21 @@ section_interactive()
     chmod 644 "${tmp}/perm.json"
     python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/perm.json" > /dev/null
     assert_eq 'an existing 0644 destination is tightened to 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
+    # --to must not be the checkpoint being copied (nor a symlink or hard link to it): that would empty it
+    local latest_target before
+    latest_target="$(readlink -f "${dir}/ptyhost/latest.json")"
+    before="$(cksum < "$latest_target")"
+    for out in "${dir}/ptyhost/latest.json" "$latest_target"; do
+        python3 -I "${root}/claude/checkpoint.py" snapshot --to "$out" > /dev/null 2>&1 && rc=0 || rc=$?
+        assert_eq "snapshot --to the source itself fails ($(basename "$out"))" "$rc" 1
+        assert_eq "and the checkpoint is intact ($(basename "$out"))" "$(cksum < "$latest_target")" "$before"
+    done
+    rm -f "${tmp}/hard.json"
+    ln "$latest_target" "${tmp}/hard.json"
+    python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/hard.json" > /dev/null 2>&1 && rc=0 || rc=$?
+    assert_eq 'snapshot --to a hard link of the source fails' "$rc" 1
+    assert_eq 'and the checkpoint is intact (hard link)' "$(cksum < "$latest_target")" "$before"
+    rm -f "${tmp}/hard.json"
     # snapshot waits for the writer's lock: while another process holds it the copy does not happen
     out="$(waits_for_lock "${dir}/ptyhost" "${tmp}/locked.json" snapshot --to "${tmp}/locked.json")"
     assert_eq 'snapshot waits for the host lock' "$out" waited
@@ -1065,6 +1084,14 @@ HARNESS
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 }
 section_interactive
+[[ -e "$PTY_TIMEOUT_MARK" ]] && out=timed-out || out=ok
+assert_eq 'no pty_run call timed out (a hang would hide behind the negative checks)' "$out" ok
+rm -f "$PTY_TIMEOUT_MARK"
+out="$(PTY_IDLE=1 pty_run 'y\n' sleep 300)"
+assert_contains 'a hung child is killed and reported' "$out" 'timed out, child killed'
+[[ -e "$PTY_TIMEOUT_MARK" ]] && out=marked || out=unmarked
+assert_eq 'and leaves the timeout marker the suite asserts on' "$out" marked
+rm -f "$PTY_TIMEOUT_MARK"
 
 printf '\n=== iterm_layout: the manual-restart hint ===\n'
 hint()

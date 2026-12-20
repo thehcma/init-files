@@ -887,11 +887,18 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     with host_lock(host_dir):
         src = resolve_checkpoint(None)
         # Owner-only whatever the umask and whatever mode an existing destination had: the file holds private paths and
-        # launch arguments.
-        fd = os.open(args.to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as dst, open(src, "rb") as src_file:
-            os.fchmod(dst.fileno(), 0o600)
-            shutil.copyfileobj(src_file, dst)
+        # launch arguments. The destination is opened without truncating, compared with the source by identity (a
+        # symlink or a hard link to the checkpoint is the same file), and only then truncated, so `--to latest.json`
+        # cannot empty the checkpoint it is copying.
+        with open(src, "rb") as src_file:
+            fd = os.open(args.to, os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                a, b = os.fstat(dst.fileno()), os.fstat(src_file.fileno())
+                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                    raise SystemExit(f"claude_checkpoint: --to {args.to} is the checkpoint being copied ({src})")
+                os.fchmod(dst.fileno(), 0o600)
+                dst.truncate(0)
+                shutil.copyfileobj(src_file, dst)
     print(src)
     return 0
 
