@@ -2013,6 +2013,7 @@ out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$too
 assert_exit_nonzero 'recover fails when its changes could not be flushed' "$rc"
 assert_not_contains 'and does not call it settled' "$out" 'is settled'
 assert_contains 'and says the note is kept' "$out" 'recovery note'
+assert_not_contains 'without claiming the delete was undone' "$out" 'was undone'
 if [[ -f "$pend_k" && -d "${chrome_root}/Profile 35" ]]; then pass_case 'the folder is back and the note stays'; else fail_case 'the folder is back and the note stays'; fi
 rm -f "${work}/pystub/python3" "${work}/delete-failed"
 run recover
@@ -2108,7 +2109,6 @@ cat > "${work}/pystub/python3" <<STUB
 [[ "\$4" == syncdirs ]] && exit 1
 exec "${real_python}" "\$@"
 STUB
-chmod +x "${work}/pystub/python3"
 chmod +x "${work}/pystub/python3"
 rm -f "$pend_k"
 rc=0

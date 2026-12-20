@@ -436,7 +436,7 @@ elif mode == 'rename':
         sys.exit(1)
     # The account the caller saw signed in must still be: the browser can save a signed-out state
     # when it quits, and the name was meant for that account.
-    if expect and (entry.get('user_name') or '').lower() != expect.lower():
+    if expect and clean(entry.get('user_name')).lower() != clean(expect).lower():
         sys.exit(8)
     prefs = read_json(pref_path) if os.path.exists(pref_path) else None
     if os.path.exists(pref_path) and not isinstance(prefs, dict):
@@ -503,7 +503,7 @@ elif mode == 'delete':
         sys.exit(1)
     # The question was asked before the browser was closed, and a browser can save another account (or a signed-out
     # state) when it quits: what was confirmed must still be what is deleted.
-    if expect is not None and (prof['info_cache'][d].get('user_name') or '').lower() != expect.lower():
+    if expect is not None and clean(prof['info_cache'][d].get('user_name')).lower() != clean(expect).lower():
         sys.exit(8)
     # What is left is judged by the folders that exist: a cached entry whose folder is gone is not a
     # profile the browser can open, so it neither makes this "not the last one" nor a fallback.
@@ -1319,7 +1319,7 @@ bp_cmd_recover()
     bp_lock
     # A flush that failed keeps the note (bp_drop_pending only warns): that is not "settled", so say so and fail.
     if [[ "$had" -eq 1 && -f "$bp_pending" ]]; then
-        init_files_die "the interrupted ${bp_app} delete was undone but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
+        init_files_die "the interrupted ${bp_app} delete was settled but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
     fi
     if [[ "$had" -eq 1 ]]; then
         bp_ok "the interrupted ${bp_app} delete is settled"
