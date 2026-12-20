@@ -2080,6 +2080,13 @@ out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$too
 assert_exit_nonzero 'a delete is refused while an earlier note cannot be cleared' "$rc"
 assert_contains 'and says the earlier delete is not on disk yet' "$out" 'not on disk yet'
 assert_eq 'and the note is the earlier one' "$(cut -f1 "$pend_k")" 'Profile 37'
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" open me@gmail.test 2>&1 < /dev/null)" || rc=$?
+assert_exit_0 'open goes on past a kept note (it does not write the note)' "$rc"
+if [[ -f "$pend_k" ]]; then pass_case 'and the note is left as it was'; else fail_case 'and the note is left as it was'; fi
+rc=0
+out="$(OSTYPE=darwin25 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" recover 2>&1 < /dev/null)" || rc=$?
+assert_contains 'recover reaches its own kept-note message' "$out" 'could not be flushed to disk'
 rm -f "${work}/pystub/python3" "$pend_k"
 
 printf '\n=== a folder name with a backslash is matched literally ===\n'
@@ -2111,6 +2118,27 @@ assert_exit_nonzero 'list for a browser with no data still fails' "$rc"
 assert_contains 'but names the Edge note first' "$out" 'an earlier delete of GoneEdge (edge)'
 mv "${work}/ls-aside" "${chrome_root}/Local State"
 rm -f "$pend_edge"
+
+printf '\n=== an interrupted flush after the replace inside rename is rolled back ===\n'
+rn_root="${work}/rnroot"
+mkdir -p "${rn_root}/Profile 1"
+write_state "$rn_root" 'Default|D|d@x.test' 'Profile 1|OldName|p@x.test'
+printf '{"profile":{"name":"OldName"}}' > "${rn_root}/Profile 1/Preferences"
+py_rc=0
+python3 -I - "$py_src" "$rn_root" > /dev/null 2>&1 <<'PYT' || py_rc=$?
+import os, sys
+src, root = sys.argv[1], sys.argv[2]
+real_open = os.open
+def failing_open(path, flags, *a, **k):
+    if os.path.isdir(path):
+        raise KeyboardInterrupt()
+    return real_open(path, flags, *a, **k)
+os.open = failing_open
+sys.argv = ['-c', 'rename', root, 'Profile 1', 'NewName']
+exec(compile(src, 'bp', 'exec'))
+PYT
+if grep -q 'OldName' "${rn_root}/Local State" && ! grep -q 'NewName' "${rn_root}/Local State"; then pass_case 'Local State is back on the old name'; else fail_case 'Local State is back on the old name'; fi
+if grep -q 'OldName' "${rn_root}/Profile 1/Preferences"; then pass_case 'and Preferences kept it, so the two agree'; else fail_case 'and Preferences kept it, so the two agree'; fi
 
 printf '\n=== a Trash created by the delete is flushed in the home directory first ===\n'
 add_profile 'Profile 38' 'FreshTrash' 'freshtrash@corp.test'
