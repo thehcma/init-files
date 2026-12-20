@@ -815,7 +815,7 @@ try:
 except subprocess.TimeoutExpired:
     proc.kill()
     blocked = False
-print("waited" if blocked and proc.returncode in (0, 1) else "did-not-wait")
+print("waited" if blocked and proc.returncode == 0 else "did-not-wait")
 PY
 }
 
