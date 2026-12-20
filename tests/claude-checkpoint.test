@@ -843,6 +843,17 @@ LATE
 chmod +x "${tmp}/late-start"
 
 # --- setup precondition, restore offer, end-of-session offer ---
+# write_venv_stub <file> <version> — a venv python that succeeds only for `python -I -c <script> <version>`.
+write_venv_stub()
+{
+    cat > "$1" <<STUB
+#!/bin/sh
+[ "\$1" = -I ] && [ "\$2" = -c ] && [ "\$4" = $2 ] && exit 0
+exit 1
+STUB
+    chmod +x "$1"
+}
+
 section_setup()
 {
     local venv="${tmp}/venv-check" out rc
@@ -869,12 +880,12 @@ section_setup()
         # a stub that accepts only the real contract: `python -I -c <script> <pinned version>`
         pin="$(sed -n 's/^readonly cc_iterm2_requirement="iterm2==\(.*\)"$/\1/p' "$cc")"
         rm -f "${venv}/bin/python"
-        printf '#!/bin/sh\n[ "$1" = -I ] && [ "$2" = -c ] && [ "$4" = %s ] && exit 0\nexit 1\n' "$pin" > "${venv}/bin/python"
+        write_venv_stub "${venv}/bin/python" "$pin"
         chmod +x "${venv}/bin/python"
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
         assert_eq 'a ready venv passes the check (isolated, pinned version)' "$rc" 0
         # the same stub expecting another version is a venv with the wrong client: refused
-        printf '#!/bin/sh\n[ "$1" = -I ] && [ "$2" = -c ] && [ "$4" = 0.0.0 ] && exit 0\nexit 1\n' > "${venv}/bin/python"
+        write_venv_stub "${venv}/bin/python" 0.0.0
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
         assert_eq 'a venv with a different client version is refused' "$rc" 1
         assert_contains 'and says it is out of date' "$out" 'out of date'
