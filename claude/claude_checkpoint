@@ -43,8 +43,8 @@ Usage: claude_checkpoint COMMAND [ARGS]
                              pane (nothing typed, no session resumed, so it never clashes with running ones);
                              --no-run is the same, except that it keeps the extra window for sessions that were in no iTerm
                              window and, like --layout-only, never asks about running sessions; --dry-run shows the sessions and the layout tree that would be rebuilt
-  offer [--min-age SECONDS]  exit 0 (with a reason) when other sessions are running and the newest checkpoint is older than
-                             SECONDS (default 1800); the bashrc session wrapper uses it to offer a checkpoint when a
+  offer [--min-age SECONDS]  exit 0 (with a reason) when other sessions are running and there is no checkpoint yet or the newest
+                             is older than SECONDS (default 1800); the bashrc session wrapper uses it to offer a checkpoint when a
                              session ends
   setup                      create the private venv with the iTerm Python API client (macOS)
 
@@ -174,7 +174,7 @@ cc_restore()
     fi
     # With no FILE the latest checkpoint is only a default: show it and let the operator decline, but only where someone
     # can answer (a terminal on both ends) and the run is real. A FILE named on the command line is already a decision.
-    if (( offered && ! dry )) && [[ -t 0 && -t 1 ]]; then
+    if (( offered && ! dry )) && [[ -t 0 && -t 1 && -t 2 ]]; then
         printf 'Latest checkpoint: %s\n' "$file"
         cc_py show "$file"
         local reply=""

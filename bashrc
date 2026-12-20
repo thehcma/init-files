@@ -3306,18 +3306,33 @@ function _init_files_claude_launch_record_clear()
     return 0
 }
 
-# When a Claude session ends and others are still running on this host, offer to checkpoint them (at most one offer per
-# 30 minutes of checkpoint age; INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0 silences it). Answering is the only way it acts, and
-# it never changes the session's exit status. A hook cannot do this: a SessionEnd hook has no terminal to ask on.
+# When an interactive Claude session ends and others are still running on this host, offer to checkpoint them. Asked only
+# when the newest checkpoint is over 30 minutes old (or none exists) and no offer was declined in the last 30 minutes
+# (the decline stamp), so it does not nag. INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0 silences it. Non-session calls (-p,
+# --version, --help, `claude mcp ...`) never ask. The question goes to stderr (read -p), so all three streams must be a
+# terminal. It never changes the session's exit status. A SessionEnd hook cannot do this: it has no terminal to ask on.
+# $@ = the arguments claude was started with.
 function _init_files_claude_checkpoint_offer()
 {
-    [[ "${INIT_FILES_CLAUDE_CHECKPOINT_OFFER:-1}" != 0 && -t 0 && -t 1 ]] || return 0
+    [[ "${INIT_FILES_CLAUDE_CHECKPOINT_OFFER:-1}" != 0 && -t 0 && -t 1 && -t 2 ]] || return 0
+    local a stamp why reply=""
+    for a in "$@"; do
+        case "$a" in
+            -p | --print | -v | --version | -h | --help) return 0 ;;
+            --) break ;;
+        esac
+    done
+    case "${1:-}" in
+        agents | auth | config | doctor | install | mcp | plugin | plugins | setup-token | update | upgrade) return 0 ;;
+    esac
     type claude_checkpoint > /dev/null 2>&1 || return 0
-    local why reply=""
+    stamp="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-checkpoint-declined.${init_files_host:-host}"
+    [[ -z "$(find "$stamp" -mmin -30 2> /dev/null)" ]] || return 0
     why="$(claude_checkpoint offer 2> /dev/null)" || return 0
     read -r -p "${why}. Take a checkpoint now? [Y/n] " reply || return 0
     case "${reply:-y}" in
         [Yy]*) claude_checkpoint save || true ;;
+        *) mkdir -p "${stamp%/*}" 2> /dev/null && : > "$stamp" 2> /dev/null ;;
     esac
     return 0
 }
@@ -3333,7 +3348,7 @@ function _init_files_run_session_agent()
         "$runner" "$@"
         rc=$?
         _init_files_claude_launch_record_clear
-        [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer
+        [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer "$@"
         return "$rc"
     fi
     for a in "$@"; do
@@ -3380,7 +3395,7 @@ function _init_files_run_session_agent()
     fi
     clear_agent_iterm_badge
     _init_files_claude_launch_record_clear
-    [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer
+    [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer "$@"
     return "$rc"
 }
 

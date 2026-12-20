@@ -794,15 +794,16 @@ section_setup()
         printf '#!/bin/sh\nexit 1\n' > "${venv}/bin/python"
         chmod +x "${venv}/bin/python"
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" commands 2>&1)" && rc=0 || rc=$?
-        assert_contains 'a venv without the pinned client is out of date' "$out" 'out of date'
+        assert_eq 'a venv without the pinned client fails' "$rc" 1
+        assert_contains 'and says it is out of date' "$out" 'out of date'
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" --help 2>&1)"
         assert_contains 'help needs no setup' "$out" 'Usage: claude_checkpoint'
         printf '#!/bin/sh\nexit 0\n' > "${venv}/bin/python"
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
-        assert_not_contains 'a ready venv passes the check' "$out" 'setup'
+        assert_eq 'a ready venv passes the check' "$rc" 0
     else
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
-        assert_not_contains 'off macOS there is nothing to set up' "$out" 'setup'
+        assert_eq 'off macOS there is nothing to set up' "$rc" 0
     fi
 }
 section_setup
@@ -829,6 +830,81 @@ section_offer()
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 }
 section_offer
+
+# pty_run <input> <command...> — runs the command on a pseudo-terminal, types <input>, prints the output.
+pty_run()
+{
+    python3 -I - "$@" <<'PY'
+import os, pty, sys, select
+data, argv = sys.argv[1].encode().decode('unicode_escape').encode(), sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+out = b""
+sent = False
+while True:
+    r, _, _ = select.select([fd], [], [], 20)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+    if not sent and b"[Y/n]" in out:
+        os.write(fd, data)
+        sent = True
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))
+PY
+}
+
+section_interactive()
+{
+    local dir="${tmp}/pty-ck" out stamp="${tmp}/state/init-files/claude-checkpoint-declined.ptyhost" fn
+    mkdir -p "${dir}/ptyhost"
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$dir" CLAUDE_CHECKPOINT_HOST=ptyhost
+    "$cc" save --no-layout > /dev/null 2>&1
+    # restore with no FILE: the latest is shown and declining restores nothing
+    out="$(pty_run 'n\n' "$cc" restore --no-run)"
+    assert_contains 'restore shows the latest checkpoint' "$out" 'Latest checkpoint:'
+    assert_contains 'restore asks' "$out" 'Restore this checkpoint? [Y/n]'
+    assert_contains 'declining restores nothing' "$out" 'nothing restored'
+    # a FILE on the command line is already a decision: no question
+    out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
+    assert_not_contains 'a named FILE is not asked about' "$out" '[Y/n]'
+    # the end-of-session helper, run for real with a stub claude_checkpoint
+    fn="$(sed -n '/^function _init_files_claude_checkpoint_offer()/,/^}/p' "${root}/bashrc")"
+    cat > "${tmp}/offer-harness" <<HARNESS
+$fn
+claude_checkpoint() { case "\$1" in offer) echo "1 Claude session still running, no checkpoint yet";; save) echo SAVED;; esac; }
+init_files_host=ptyhost
+XDG_STATE_HOME="${tmp}/state"
+_init_files_claude_checkpoint_offer "\$@"
+HARNESS
+    rm -f "$stamp"
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness")"
+    assert_contains 'an interactive end asks' "$out" 'Take a checkpoint now? [Y/n]'
+    assert_contains 'yes saves' "$out" 'SAVED'
+    out="$(pty_run 'n\n' bash "${tmp}/offer-harness")"
+    assert_not_contains 'no does not save' "$out" 'SAVED'
+    [[ -e "$stamp" ]] && out=stamped || out=missing
+    assert_eq 'declining leaves a stamp' "$out" stamped
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness")"
+    assert_not_contains 'a recent decline is not asked again' "$out" '[Y/n]'
+    rm -f "$stamp"
+    for out in "-p hi" "--version" "--help" "mcp list"; do
+        # shellcheck disable=SC2086
+        assert_not_contains "claude $out never asks" "$(pty_run 'y\n' bash "${tmp}/offer-harness" $out)" '[Y/n]'
+    done
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" fix the bug)"
+    assert_contains 'an initial prompt is still a session' "$out" '[Y/n]'
+    unset CLAUDE_CHECKPOINT_HOST
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
+}
+section_interactive
 
 assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
 assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'
