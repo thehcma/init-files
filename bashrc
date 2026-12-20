@@ -3306,6 +3306,22 @@ function _init_files_claude_launch_record_clear()
     return 0
 }
 
+# When a Claude session ends and others are still running on this host, offer to checkpoint them (at most one offer per
+# 30 minutes of checkpoint age; INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0 silences it). Answering is the only way it acts, and
+# it never changes the session's exit status. A hook cannot do this: a SessionEnd hook has no terminal to ask on.
+function _init_files_claude_checkpoint_offer()
+{
+    [[ "${INIT_FILES_CLAUDE_CHECKPOINT_OFFER:-1}" != 0 && -t 0 && -t 1 ]] || return 0
+    type claude_checkpoint > /dev/null 2>&1 || return 0
+    local why reply=""
+    why="$(claude_checkpoint offer 2> /dev/null)" || return 0
+    read -r -p "${why}. Take a checkpoint now? [Y/n] " reply || return 0
+    case "${reply:-y}" in
+        [Yy]*) claude_checkpoint save || true ;;
+    esac
+    return 0
+}
+
 # Args: kind, then the CLI argv. Runs the CLI (via _init_files_${kind}_run).
 function _init_files_run_session_agent()
 {
@@ -3317,6 +3333,7 @@ function _init_files_run_session_agent()
         "$runner" "$@"
         rc=$?
         _init_files_claude_launch_record_clear
+        [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer
         return "$rc"
     fi
     for a in "$@"; do
@@ -3363,6 +3380,7 @@ function _init_files_run_session_agent()
     fi
     clear_agent_iterm_badge
     _init_files_claude_launch_record_clear
+    [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer
     return "$rc"
 }
 
@@ -3649,7 +3667,7 @@ function _init_files_claude_checkpoint_complete()
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
         # shellcheck disable=SC2207
-        COMPREPLY=( $(compgen -W "commands notice prune restore save setup show" -- "$cur") )
+        COMPREPLY=( $(compgen -W "commands notice offer prune restore save setup show" -- "$cur") )
         return 0
     fi
     # The value of these options is a path (or, for --keep, a number nobody can guess): hand over to file completion.

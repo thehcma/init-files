@@ -34,6 +34,8 @@ export CLAUDE_CONFIG_DIR="${tmp}/dot-claude"
 export INIT_FILES_CLAUDE_LAUNCH_DIR="${tmp}/launch"
 export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 export CLAUDE_CHECKPOINT_PYTHON3="python3"
+# The existing tests stub the layout side; the setup precondition has its own tests below.
+export CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK=1
 unset CLAUDE_CODE_MESSAGING_SOCKET
 mkdir -p "${CLAUDE_CONFIG_DIR}/sessions" "$INIT_FILES_CLAUDE_LAUNCH_DIR" "${tmp}/bin"
 
@@ -779,5 +781,56 @@ assert_contains 'and says what is needed' "$out" 'needs Python 3.8 or newer'
 printf '\n=== restore --no-run types nothing, so running sessions do not block it ===\n'
 out="$("$cc" restore --no-run --dry-run "${tmp}/e.json" 2>&1)" || true
 assert_not_contains '--no-run does not warn about running sessions' "$out" 'running now'
+
+# --- setup precondition, restore offer, end-of-session offer ---
+section_setup()
+{
+    local venv="${tmp}/venv-check" out rc
+    if [[ "$(uname -s)" == Darwin ]]; then
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" show 2>&1)" && rc=0 || rc=$?
+        assert_eq 'a command refuses without setup' "$rc" 1
+        assert_contains 'it names the command to run' "$out" "run 'claude_checkpoint setup'"
+        mkdir -p "${venv}/bin"
+        printf '#!/bin/sh\nexit 1\n' > "${venv}/bin/python"
+        chmod +x "${venv}/bin/python"
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" commands 2>&1)" && rc=0 || rc=$?
+        assert_contains 'a venv without the pinned client is out of date' "$out" 'out of date'
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" --help 2>&1)"
+        assert_contains 'help needs no setup' "$out" 'Usage: claude_checkpoint'
+        printf '#!/bin/sh\nexit 0\n' > "${venv}/bin/python"
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
+        assert_not_contains 'a ready venv passes the check' "$out" 'setup'
+    else
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
+        assert_not_contains 'off macOS there is nothing to set up' "$out" 'setup'
+    fi
+}
+section_setup
+
+section_offer()
+{
+    local dir="${tmp}/offer-ck" out rc
+    mkdir -p "${dir}/offerhost"
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$dir" CLAUDE_CHECKPOINT_HOST=offerhost
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'no live session: no offer' "$rc" 1
+    start_fake 11111111-2222-3333-4444-555555555555
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a live session and no checkpoint: offer' "$rc" 0
+    assert_contains 'the reason says so' "$out" 'no checkpoint yet'
+    printf '{}\n' > "${dir}/offerhost/20260101-010101.json"
+    ln -s 20260101-010101.json "${dir}/offerhost/latest.json"
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a fresh checkpoint: no offer' "$rc" 1
+    out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
+    assert_eq 'an old enough checkpoint: offer' "$rc" 0
+    assert_contains 'the reason gives the age' "$out" 'min old'
+    unset CLAUDE_CHECKPOINT_HOST
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
+}
+section_offer
+
+assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
+assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'
 
 test_summary

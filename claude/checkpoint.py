@@ -958,6 +958,24 @@ def cmd_omitted(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_offer(args: argparse.Namespace) -> int:
+    """Whether a checkpoint is worth offering now (used at the end of a session): exit 0, with a one-line reason on
+    stdout, when other sessions are still running and the newest checkpoint is older than --min-age seconds (or none
+    exists); exit 1 otherwise. The session that is ending has already exited, so every live session is an other."""
+    live = len(collect_sessions())
+    if not live:
+        return 1
+    latest = checkpoint_dir() / host_key() / "latest.json"
+    age_note = "no checkpoint yet"
+    if latest.exists():
+        age = time.time() - latest.resolve().stat().st_mtime
+        if age < args.min_age:
+            return 1
+        age_note = f"the last checkpoint is {int(age // 60)} min old"
+    print(f"{live} Claude session{'s' if live != 1 else ''} still running, {age_note}")
+    return 0
+
+
 def cmd_is_live(args: argparse.Namespace) -> int:
     """Exit CONFLICT_EXIT when the given session id is running now, else 0 (used by restore just before it types)."""
     return CONFLICT_EXIT if args.session_id in {s["session_id"] for s in collect_sessions()} else 0
@@ -981,6 +999,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_live = sub.add_parser("is-live", help="exit 10 when a session id is running now")
     p_live.add_argument("session_id")
     p_live.set_defaults(func=cmd_is_live)
+    p_offer = sub.add_parser("offer", help="exit 0 when a checkpoint is worth offering now (end of a session)")
+    p_offer.add_argument("--min-age", type=int, default=1800, help="seconds since the last checkpoint (default 1800)")
+    p_offer.set_defaults(func=cmd_offer)
     p_notice = sub.add_parser("notice", help="print the shutdown notice and its recipients as JSON")
     p_notice.add_argument("--message", help="replace the default notice text")
     p_notice.set_defaults(func=cmd_notice)
