@@ -2008,7 +2008,7 @@ assert_exit_nonzero 'the setup delete leaves an interrupted delete' "$rc"
 assert_contains 'with its list unreadable' "$out" 'could not be re-read'
 cat > "${work}/pystub/python3" <<STUB
 #!/usr/bin/env bash
-[[ "\$4" == syncdirs ]] && exit 1
+[[ "\$4" == syncdirs && "\$*" == *.Trash* ]] && exit 1
 exec "${real_python}" "\$@"
 STUB
 chmod +x "${work}/pystub/python3"
@@ -2145,7 +2145,7 @@ add_profile 'Profile 38' 'FreshTrash' 'freshtrash@corp.test'
 mv "${home}/.Trash" "${work}/trash-aside2" 2> /dev/null || true
 cat > "${work}/pystub/python3" <<STUB
 #!/usr/bin/env bash
-[[ "\$4" == syncdirs && "\${!#}" == "${home}" ]] && exit 1
+[[ "\$4" == syncdirs && "\$*" == *" ${home}"* && "\$*" != *.Trash* ]] && exit 1
 exec "${real_python}" "\$@"
 STUB
 chmod +x "${work}/pystub/python3"
@@ -2154,7 +2154,23 @@ out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/py
 assert_exit_nonzero 'a delete stops when the new Trash entry cannot be flushed' "$rc"
 assert_contains 'and says nothing was changed' "$out" 'nothing was changed'
 if [[ -d "${chrome_root}/Profile 38" && ! -e "$pend_k" ]]; then pass_case 'the folder is in place and no note was written'; else fail_case 'the folder is in place and no note was written'; fi
-rm -f "${work}/pystub/python3"
+# The Trash exists now, but the failed barrier stays pending: a second attempt must stop the same way.
+rc=0
+out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete freshtrash@corp.test --yes 2>&1 < /dev/null)" || rc=$?
+assert_exit_nonzero 'a retry still stops while the home flush keeps failing' "$rc"
+if [[ -d "${chrome_root}/Profile 38" && ! -e "$pend_k" ]]; then pass_case 'and still nothing was moved or recorded'; else fail_case 'and still nothing was moved or recorded'; fi
+# The barrier covers the state directory the note lives in, and its parents.
+cat > "${work}/pystub/python3" <<STUB
+#!/usr/bin/env bash
+[[ "\$4" == syncdirs ]] && printf '%s\n' "\$*" >> "${work}/sync.log"
+exec "${real_python}" "\$@"
+STUB
+chmod +x "${work}/pystub/python3"
+: > "${work}/sync.log"
+OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete freshtrash@corp.test --yes > /dev/null 2>&1 < /dev/null || true
+assert_contains 'the flushed set includes the state directory' "$(cat "${work}/sync.log")" "${home}/.local/state/init-files"
+assert_contains 'and its parent' "$(cat "${work}/sync.log")" "${home}/.local/state "
+rm -f "${work}/pystub/python3" "${work}/sync.log"
 [[ -d "${home}/.Trash" ]] || mkdir -p "${home}/.Trash"
 rm -rf "${work}/trash-aside2"
 run delete freshtrash@corp.test --yes
@@ -2321,7 +2337,7 @@ rm -f "${fs_root}/note"
 add_profile 'Profile 34' 'Unflushed' 'unflushed@corp.test'
 cat > "${work}/pystub/python3" <<STUB
 #!/usr/bin/env bash
-[[ "\$4" == syncdirs ]] && exit 1
+[[ "\$4" == syncdirs && "\$*" == *.Trash* ]] && exit 1
 exec "${real_python}" "\$@"
 STUB
 chmod +x "${work}/pystub/python3"

@@ -1708,15 +1708,18 @@ bp_do_delete()
             dest="${trash}/${bp_app} ${dir} ${stamp}-${n}"
         done
         # The Trash must exist before the note does: a recovery that flushes it needs it to be there.
-        local trash_new=0
-        [[ -d "$trash" ]] || trash_new=1
         if ! mkdir -p "$trash"; then
             init_files_warn "could not create ${trash}; nothing was changed"
             return 1
         fi
-        # A Trash made just now is an entry in $HOME: flush that before anything is recorded or moved.
-        if [[ "$trash_new" -eq 1 ]] && ! bp_sync_dirs "$HOME"; then
-            init_files_warn "could not flush ${HOME} after creating ${trash}; nothing was changed"
+        # Entries made by earlier steps (the Trash in $HOME, the state directory the note lives in and its parents)
+        # are only durable once their parents are flushed. Done on every attempt, not only the one that created
+        # them: a flush that failed once must stay pending until it succeeds, before anything is recorded or moved.
+        local state_dir="${bp_pending%/*}"
+        local -a barrier=("$HOME")
+        [[ -z "$bp_pending" ]] || barrier+=("$state_dir" "${state_dir%/*}" "${state_dir%/*/*}")
+        if ! bp_sync_dirs "${barrier[@]}"; then
+            init_files_warn "could not flush the directories holding ${trash} and the recovery note to disk; nothing was changed"
             return 1
         fi
         # Written before the move, removed when the list edit is done or the move is undone.
