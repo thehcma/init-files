@@ -3306,19 +3306,21 @@ function _init_files_claude_launch_record_clear()
     return 0
 }
 
-# Whether this claude option consumes the next argument (the same list as the launch record's, tests keep them equal).
-function _init_files_claude_option_takes_value()
+# How many words this claude option consumes after itself: 1 (one value), 2 (every following non-option word, a variadic
+# option), 0 (none). The same option list as the launch record's; tests keep them equal.
+function _init_files_claude_option_arity()
 {
     case "$1" in
-        --add-dir | --allowedTools | --allowed-tools | --disallowedTools | --disallowed-tools | --file | --mcp-config | --tools | \
+        --add-dir | --allowedTools | --allowed-tools | --disallowedTools | --disallowed-tools | --file | --mcp-config | \
+        --tools) return 2 ;;
         --agent | --agents | --autocompact | --betas | --cloud | --debug-file | --effort | --environment | --fallback-model | \
         --input-format | --json-schema | --max-budget-usd | --model | -n | --name | --output-format | --permission-mode | \
         --permission-prompts | --plugin-dir | --plugin-url | --prompt-suggestions | --remote-control | \
         --remote-control-session-name-prefix | --setting-sources | --settings | --system-prompt | \
         --system-prompt-file | --append-system-prompt | --append-system-prompt-file | --system-prompt-snapshot | \
-        -w | --worktree | -d | --debug) return 0 ;;
+        -w | --worktree | -d | --debug) return 1 ;;
     esac
-    return 1
+    return 0
 }
 
 # When an interactive Claude session ends and others are still running on this host, offer to checkpoint them. Asked only
@@ -3339,13 +3341,25 @@ function _init_files_claude_checkpoint_offer()
     done
     # The first word that is neither an option nor an option's value is the subcommand, if any (`claude --continue mcp`,
     # `claude --model sonnet mcp`); a word after `--`, or one that is not a subcommand, is a prompt: a session.
-    local skip=0
+    local arity=0 after=""
     for a in "$@"; do
-        if (( skip )); then skip=0; continue; fi
+        if [[ "$after" == value ]]; then
+            after=""
+            # A value is optional for some options (--debug): an option that follows is never consumed.
+            [[ "$a" == -* ]] || continue
+        elif [[ "$after" == words ]]; then
+            [[ "$a" == -* ]] || continue
+            after=""
+        fi
         case "$a" in
             --) break ;;
             --*=*) ;;
-            -*) _init_files_claude_option_takes_value "$a" && skip=1 ;;
+            # The conversation selectors take a name or id, and the word is a value even if it spells a subcommand.
+            --resume | -r | --session-id | --from-pr | --teleport) after=value ;;
+            -*)
+                _init_files_claude_option_arity "$a" && arity=0 || arity=$?
+                case "$arity" in 1) after=value ;; 2) after=words ;; esac
+                ;;
             agents | auth | config | doctor | install | mcp | plugin | plugins | setup-token | update | upgrade) return 0 ;;
             *) break ;;
         esac
