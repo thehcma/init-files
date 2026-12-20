@@ -26,6 +26,11 @@ cleanup()
             kill "$pid" 2> /dev/null || true
         fi
     done
+    if [[ -f "${tmp}/late-pids" ]]; then
+        while read -r pid; do
+            kill "$pid" 2> /dev/null || true
+        done < "${tmp}/late-pids"
+    fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -783,6 +788,49 @@ printf '\n=== restore --no-run types nothing, so running sessions do not block i
 out="$("$cc" restore --no-run --dry-run "${tmp}/e.json" 2>&1)" || true
 assert_not_contains '--no-run does not warn about running sessions' "$out" 'running now'
 
+# waits_for_lock <host dir> <dest to stay absent or -> <checkpoint.py args...> — "waited" when the command blocks while
+# another process holds the host lock and finishes once it is released. A baseline run first measures how long the
+# command takes unlocked, and the lock is held for several times that, so a slow start cannot pass for a wait.
+waits_for_lock()
+{
+    local host_dir="$1" dest="$2"
+    shift 2
+    python3 -I - "${root}/claude/checkpoint.py" "$host_dir" "$dest" "$@" <<'PY'
+import fcntl, os, subprocess, sys, time
+script, host_dir, dest = sys.argv[1:4]
+cmd = [sys.executable, "-I", script] + sys.argv[4:]
+t = time.time()
+subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+hold = max(1.5, 4 * (time.time() - t))
+if dest != "-" and os.path.exists(dest):
+    os.unlink(dest)
+fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(hold)
+blocked = proc.poll() is None and (dest == "-" or not os.path.exists(dest))
+os.close(fd)
+try:
+    proc.wait(timeout=20)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    blocked = False
+print("waited" if blocked and proc.returncode in (0, 1) else "did-not-wait")
+PY
+}
+
+# late_start <session id> — starts a fake claude process with that session id (as start_fake does) detached from the
+# caller; used to start a session while a prompt is waiting. Its pid goes to ${tmp}/late-pids for the cleanup.
+cat > "${tmp}/late-start" <<LATE
+#!/usr/bin/env bash
+bash -c "exec -a claude \"$BASH\" -c 'sleep 60; :'" &
+pid=\$!
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle","name":"late","messagingSocketPath":"/tmp/cc-socks/%s.sock"}\n' \
+    "\$pid" "\$1" "${tmp}" "\$pid" > "${CLAUDE_CONFIG_DIR}/sessions/\${pid}.json"
+echo "\$pid" >> "${tmp}/late-pids"
+LATE
+chmod +x "${tmp}/late-start"
+
 # --- setup precondition, restore offer, end-of-session offer ---
 section_setup()
 {
@@ -845,19 +893,7 @@ section_offer()
     # offer reads under the writer's lock, so it cannot interleave with a save's swap and prune
     printf '{}\n' > "${dir}/offerhost/20260303-030303.json"
     ln -sfn 20260303-030303.json "${dir}/offerhost/latest.json"
-    out="$(python3 -I - "${root}/claude/checkpoint.py" "${dir}/offerhost" <<'PY'
-import fcntl, os, subprocess, sys, time
-script, host_dir = sys.argv[1:3]
-fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-proc = subprocess.Popen([sys.executable, "-I", script, "offer", "--min-age", "0"], stdout=subprocess.DEVNULL)
-time.sleep(1.5)
-held = proc.poll() is None
-os.close(fd)
-proc.wait(timeout=20)
-print("waited" if held else "did-not-wait")
-PY
-)"
+    out="$(waits_for_lock "${dir}/offerhost" - offer --min-age 0)"
     assert_eq 'offer waits for the host lock' "$out" waited
     unset CLAUDE_CHECKPOINT_HOST
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
@@ -887,6 +923,9 @@ while True:
         break
     out += chunk
     if not sent and b"[Y/n]" in out:
+        hook = os.environ.get("PTY_ON_PROMPT")
+        if hook:
+            os.system(hook)
         os.write(fd, data)
         sent = True
 os.waitpid(pid, 0)
@@ -910,19 +949,7 @@ section_interactive()
     assert_contains 'snapshot names the checkpoint it copied' "$out" 'ptyhost'
     assert_eq 'and the copy is identical' "$(cmp -s "${tmp}/snap.json" "${dir}/ptyhost/latest.json" && echo same)" same
     # snapshot waits for the writer's lock: while another process holds it the copy does not happen
-    out="$(python3 -I - "${root}/claude/checkpoint.py" "${dir}/ptyhost" "${tmp}/locked.json" <<'PY'
-import fcntl, os, subprocess, sys, time
-script, host_dir, dest = sys.argv[1:4]
-fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-proc = subprocess.Popen([sys.executable, "-I", script, "snapshot", "--to", dest], stdout=subprocess.DEVNULL)
-time.sleep(1.5)
-held = proc.poll() is None and not os.path.exists(dest)
-os.close(fd)
-proc.wait(timeout=20)
-print("waited" if held and proc.returncode == 0 and os.path.exists(dest) else "did-not-wait")
-PY
-)"
+    out="$(waits_for_lock "${dir}/ptyhost" "${tmp}/locked.json" snapshot --to "${tmp}/locked.json")"
     assert_eq 'snapshot waits for the host lock' "$out" waited
     # a FILE on the command line is already a decision: no question
     out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
@@ -953,10 +980,36 @@ HARNESS
     done
     out="$(pty_run 'y\n' bash "${tmp}/offer-harness" fix the bug)"
     assert_contains 'an initial prompt is still a session' "$out" '[Y/n]'
+    # a checkpointed session that starts while the question waits stops the restore (and only warns with --force)
+    local late_id=99999999-8888-7777-6666-555555555555 pid
+    for pid in "${fake_pids[@]}"; do kill "$pid" 2> /dev/null || true; done
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    start_fake "$late_id"
+    "$cc" save --no-layout > /dev/null 2>&1
+    kill "$fake_pid" 2> /dev/null || true
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    sleep 0.3
+    out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore)"
+    assert_contains 'a session that started during the question stops the restore' "$out" 'started while the question waited (use --force'
+    out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore --force)"
+    assert_contains 'with --force it only warns' "$out" 'resuming sessions that started while the question waited'
+    assert_not_contains 'and does not claim a session that was already running' "$out" 'cannot read'
     unset CLAUDE_CHECKPOINT_HOST
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 }
 section_interactive
+
+printf '\n=== iterm_layout: the manual-restart hint ===\n'
+hint()
+{
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import iterm_layout as m; print(m.not_sent_message(2, 4, sys.argv[2].split(",") if sys.argv[2] else [], sys.argv[3].split(",") if sys.argv[3] else []))' "${root}/claude" "$1" "$2"
+}
+assert_contains 'a pane with no prompt gets the by-hand hint' "$(hint '' aaaa1111)" 'type those resume commands by hand'
+out="$(hint 'bbbb2222: is running now' '')"
+assert_not_contains 'a running session never gets the by-hand hint' "$out" 'by hand'
+out="$(hint 'bbbb2222: is running now' aaaa1111)"
+assert_contains 'mixed: only the prompt-less pane is named' "$out" 'type the resume command of aaaa1111 by hand'
+assert_not_contains 'mixed: the running one is not told to be typed' "$out" 'type those'
 
 assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
 assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'

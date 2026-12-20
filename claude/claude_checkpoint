@@ -195,15 +195,22 @@ cc_restore()
             *) init_files_log "claude_checkpoint: nothing restored (name another with 'claude_checkpoint restore FILE'; 'claude_checkpoint show' lists the latest)"; return 0 ;;
         esac
     fi
-    # A session of the checkpoint can have started while the question waited: check again, with the same --force rule.
+    # A session of the checkpoint can have started while the question waited: check again and act on the ones the first
+    # check did not already report, with the same --force rule. A failure to check is an error, as for the first check.
     if (( ask && run )); then
-        local late_rc=0 late=""
+        local late_rc=0 late="" fresh="" id
         late="$(cc_py conflicts "$file")" || late_rc=$?
-        if (( late_rc == 10 )); then
+        if (( late_rc != 0 && late_rc != 10 )); then
+            init_files_die "claude_checkpoint restore: cannot read the checkpoint $file"
+        fi
+        while IFS= read -r id; do
+            [[ -n "$id" && $'\n'"${clash}"$'\n' != *$'\n'"${id}"$'\n'* ]] && fresh+="${id} "
+        done <<< "$late"
+        if [[ -n "$fresh" ]]; then
             if (( force )); then
-                init_files_warn "claude_checkpoint: resuming sessions that started while the question waited: ${late//$'\n'/ }"
+                init_files_warn "claude_checkpoint: resuming sessions that started while the question waited: ${fresh}"
             else
-                init_files_die "these checkpointed sessions started while the question waited (use --force to resume them anyway): ${late//$'\n'/ }"
+                init_files_die "these checkpointed sessions started while the question waited (use --force to resume them anyway): ${fresh}"
             fi
         fi
     fi
