@@ -958,6 +958,7 @@ import sys, re
 src, path = sys.argv[1], sys.argv[2]
 m = re.search(r'def stage_bytes\(path, data\):.*?\n(?=\ndef |\n[a-z])', src, re.S)
 import os, tempfile
+exec(re.search(r'def sync_fd\(fd\):.*?\n(?=\ndef )', src, re.S).group(0))
 exec(m.group(0))
 os.replace(stage_bytes(path, b'restored'), path)
 print(open(path, 'rb').read().decode(), oct(os.stat(path).st_mode & 0o777))
@@ -2162,7 +2163,67 @@ os.replace, os.open = replace, failing_open
 sys.argv = ['-c', 'rename', root, 'Profile 1', 'NewName']
 exec(compile(src, 'bp', 'exec'))
 PYT
+assert_eq 'the editor reports the committed rename as done (exit 0)' "$py_rc" 0
 if grep -q 'NewName' "${rn_root}/Local State" && grep -q 'NewName' "${rn_root}/Profile 1/Preferences"; then pass_case 'Local State and Preferences both carry the new name'; else fail_case 'Local State and Preferences both carry the new name'; fi
+
+printf '\n=== an interrupt between the Local State replace and its callback is reconciled from disk ===\n'
+write_state "$rn_root" 'Default|D|d@x.test' 'Profile 1|OldName|p@x.test'
+printf '{"profile":{"name":"OldName"}}' > "${rn_root}/Profile 1/Preferences"
+py_rc=0
+python3 -I - "$py_src" "$rn_root" > /dev/null 2>&1 <<'PYT' || py_rc=$?
+import os, sys
+src, root = sys.argv[1], sys.argv[2]
+real_replace = os.replace
+fired = []
+def replace(a, b):
+    real_replace(a, b)
+    if b.endswith('Local State') and not fired:
+        fired.append(1)
+        raise KeyboardInterrupt()  # after the file is replaced, before anything records it (once)
+os.replace = replace
+sys.argv = ['-c', 'rename', root, 'Profile 1', 'NewName']
+exec(compile(src, 'bp', 'exec'))
+PYT
+if grep -q 'OldName' "${rn_root}/Local State" && grep -q 'OldName' "${rn_root}/Profile 1/Preferences"; then pass_case 'both files are back on the old name'; else fail_case 'both files are back on the old name'; fi
+assert_exit_nonzero 'and the interrupt is reported as a failure' "$py_rc"
+
+printf '\n=== the rollback copy is flushed when staged, and its directory after the rollback ===\n'
+write_state "$rn_root" 'Default|D|d@x.test' 'Profile 1|OldName|p@x.test'
+printf '{"profile":{"name":"OldName"}}' > "${rn_root}/Profile 1/Preferences"
+seq="$(python3 -I - "$py_src" "$rn_root" 2> /dev/null <<'PYT'
+import fcntl, os, stat, sys
+src, root = sys.argv[1], sys.argv[2]
+events = []
+real_fcntl, real_replace = fcntl.fcntl, os.replace
+def kind(fd):
+    return 'dir' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file'
+def fcntl_(fd, op, *a):
+    if op == getattr(fcntl, 'F_FULLFSYNC', None):
+        events.append('full-' + kind(fd))
+    return real_fcntl(fd, op, *a)
+def replace(a, b):
+    # The Preferences write fails before it replaces anything, so the rename has to roll Local State back.
+    if b.endswith('Preferences'):
+        raise OSError(5, 'write failed')
+    events.append('replace-' + os.path.basename(b))
+    real_replace(a, b)
+fcntl.fcntl, os.replace = fcntl_, replace
+if not hasattr(fcntl, 'F_FULLFSYNC'):
+    fcntl.F_FULLFSYNC = 51
+sys.argv = ['-c', 'rename', root, 'Profile 1', 'NewName']
+try:
+    exec(compile(src, 'bp', 'exec'))
+except SystemExit:
+    pass
+except BaseException:
+    pass
+print(','.join(events))
+PYT
+)"
+# Exact order: backup (flush, replace), the staged rollback copy (flush), the new Local State (replace, dir flush), the
+# failed Preferences step, then the rollback replace and the directory flush that makes it durable.
+assert_eq 'the rollback copy is flushed when staged and its directory after the rollback' "$seq" \
+    'full-file,replace-Local State.init-files.bak,full-file,replace-Local State,full-dir,replace-Preferences.init-files.bak,full-file,replace-Local State,full-dir'
 
 printf '\n=== recover judges the note after the lock, not by an earlier look ===\n'
 rm -f "$pend_k"
