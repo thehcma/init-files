@@ -276,11 +276,17 @@ def write_json(path, obj):
             sync_fd(f.fileno())
         os.chmod(tmp, st.st_mode & 0o777)
         os.replace(tmp, path)
-        sync_dir(os.path.dirname(path))
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    # The file is replaced: that is the commit. A directory that cannot be flushed afterwards is a warning, not a
+    # failure (raising here would make a caller such as rename treat the committed Local State as unwritten and skip
+    # its undo). What needs the directory durable, the delete's recovery note, flushes it again before it is removed.
+    try:
+        sync_dir(os.path.dirname(path))
+    except OSError as exc:
+        sys.stderr.write('could not flush the directory of %s: %s\n' % (path, exc))
 
 def stage_bytes(path, data):
     # Writes DATA to a temporary file next to PATH, with PATH's mode, and returns its name. Done
@@ -1863,7 +1869,7 @@ bp_cmd_delete()
     bp_expect_delete_set=0
     case "$rc" in
         0) ;;
-        10) init_files_die "${dir}: whether the profile list edit was saved is unknown and ${bp_app} was left closed. Run any browser_profile command again: an interrupted delete is settled from the saved list first (the folder is put back unless the list no longer names it)" ;;
+        10) init_files_die "${dir}: whether the profile list edit was saved is unknown and ${bp_app} was left closed. Run browser_profile --${bp_browser} recover: it settles the interrupted delete from the saved list (the folder is put back unless the list no longer names it)" ;;
         9) init_files_die "${dir}: moving its folder to the Trash was cut short; the folder is now only in the Trash and ${bp_app} was left closed. Run any browser_profile command again (the interrupted delete is put back first), or move it back yourself from the Trash path above into '${bp_root}/${dir}'; then start ${bp_app}" ;;
         7) init_files_die "${dir} was not deleted and its folder could not be put back; ${bp_app} was left closed. Move it back from the Trash (the path is above) into '${bp_root}', then start ${bp_app}" ;;
         4)

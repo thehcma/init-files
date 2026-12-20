@@ -2043,6 +2043,25 @@ print(','.join(events[-3:]))
 PYT
 )"
 assert_eq 'a list edit flushes the file, replaces it, then flushes the directory' "$seq" 'file,replace,dir'
+write_state "$fs_root" 'Default|D|d@x.test' 'Profile 1|P|p@x.test'
+py_rc=0
+dirfail="$(python3 -I - "$py_src" "$fs_root" 2>&1 <<'PYT'
+import os, stat, sys
+src, root = sys.argv[1], sys.argv[2]
+real_open = os.open
+def failing_open(path, flags, *a, **k):
+    # Only the post-replace directory flush opens a directory read-only here.
+    if os.path.isdir(path):
+        raise OSError(5, 'flush refused')
+    return real_open(path, flags, *a, **k)
+os.open = failing_open
+sys.argv = ['-c', 'delete', root, 'Profile 1']
+exec(compile(src, 'bp', 'exec'))
+PYT
+)" || py_rc=$?
+assert_eq 'a directory flush that fails after the replace is not a failed write' "$py_rc" 0
+assert_contains 'it is reported as a warning' "$dirfail" 'could not flush the directory'
+if ! grep -q 'Profile 1' "${fs_root}/Local State"; then pass_case 'and the replaced list is the one on disk'; else fail_case 'and the replaced list is the one on disk'; fi
 py_rc=0
 python3 -I -c "$py_src" syncdirs "$fs_root" "${fs_root}/Default" || py_rc=$?
 assert_eq 'syncdirs flushes directories' "$py_rc" 0
