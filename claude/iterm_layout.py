@@ -172,6 +172,18 @@ async def wait_for_prompt(session: Any, deadline_s: float = 20.0, quiet_s: float
     return False
 
 
+def not_sent_message(sent: int, total: int, running: list[str], no_prompt: list[str]) -> str:
+    """The closing line when some commands were not typed. Sessions that are running now must not be resumed a second
+    time, so the type-it-by-hand hint names only the panes that had no prompt to type into."""
+    parts = list(running) + [f"{sid} has no shell prompt yet" for sid in no_prompt]
+    message = f"iterm_layout: sent {sent} of {total} commands; not sent: " + "; ".join(parts)
+    if no_prompt:
+        message += (f" (type the resume command of {', '.join(no_prompt)} by hand, `claude_checkpoint commands` lists "
+                    "them; the running ones are left as they are)" if running else
+                    " (type those resume commands by hand, `claude_checkpoint commands` lists them)")
+    return message
+
+
 async def build_layout(
     connection: Any,
     layout: dict[str, Any],
@@ -254,14 +266,15 @@ async def build_layout(
                 pending.append((session, command))
             created += 1
     sent = 0
-    skipped: list[str] = []
+    running: list[str] = []
+    no_prompt: list[str] = []
     for session, command in pending:
         why = is_live(live_check, session_ids.get(command)) if live_check and session_ids else None
         if why:
-            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]}: {why}")
+            running.append(f"{command.rsplit(' ', 1)[-1][:8]}: {why}")
             continue
         if not await wait_for_prompt(session):
-            skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} has no shell prompt yet")
+            no_prompt.append(command.rsplit(" ", 1)[-1][:8])
             continue
         try:
             await session.async_send_text(shell_command(command) + "\n", suppress_broadcast=True)
@@ -269,9 +282,8 @@ async def build_layout(
             print(f"iterm_layout: sent {sent} of {len(pending)} commands, then: {exc}", file=sys.stderr)
             return 1
         sent += 1
-    if skipped:
-        print(f"iterm_layout: sent {sent} of {len(pending)} commands; not sent: " + "; ".join(skipped)
-              + " (type those resume commands by hand, `claude_checkpoint commands` lists them)", file=sys.stderr)
+    if running or no_prompt:
+        print(not_sent_message(sent, len(pending), running, no_prompt), file=sys.stderr)
         return 1
     print(f"iterm_layout: restored {created} pane(s)", file=sys.stderr)
     return 0

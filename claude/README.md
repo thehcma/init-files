@@ -71,9 +71,13 @@ claude_checkpoint save             # checkpoint now (--responses FILE adds what 
 claude_checkpoint show             # summarize the latest checkpoint
 claude_checkpoint commands         # one resume command per session, for a host with no iTerm
 claude_checkpoint restore --dry-run
-claude_checkpoint restore          # reopen iTerm and resume (refuses while a checkpointed session is still running)
+claude_checkpoint restore          # offer the latest checkpoint (on a terminal), then reopen iTerm and resume (refuses while a checkpointed session is still running)
 claude_checkpoint restore --layout-only   # only the geometry: a new window, a bare shell in every pane, nothing resumed
 ```
+
+**Setup is a precondition.** On macOS every command except `setup` and `help` first checks that `setup` was run (the per-host venv exists and holds the pinned iTerm client) and stops with the command to run if not; bumping the pin therefore asks for another `setup`. Linux and Termux have no venv and are not checked. `restore` with no FILE shows the latest checkpoint and asks `Restore this checkpoint? [Y/n]` when stdin, stdout and stderr are terminals; naming a FILE, `--dry-run` or a pipe never asks.
+
+**Offer at the end of a session.** When a Claude session started through the bashrc wrapper ends and other sessions are still running, the wrapper asks `Take a checkpoint now? [Y/n]` (via `claude_checkpoint offer`, which succeeds only when other sessions run and there is no checkpoint yet or the newest is over 30 minutes old, `--min-age SECONDS`). Declining silences the offer for 30 minutes (a stamp under `~/.local/state/init-files/`), and `-p`, `--version`, `--help` and subcommands such as `claude mcp` never ask; stdin, stdout and stderr must all be terminals. It is done in the wrapper, not in a `SessionEnd` hook, because a hook has no terminal to ask on. `INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0` silences it; it never changes the session's exit status.
 
 ### What is recorded
 

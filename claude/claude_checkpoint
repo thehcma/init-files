@@ -9,6 +9,7 @@ readonly cc_script_dir
 # shellcheck disable=SC1091
 . "${cc_script_dir}/../lib/error"
 
+cc_restore_snapshot=""
 cc_python3="${CLAUDE_CHECKPOINT_PYTHON3:-python3}"
 # One venv per host: the home directory can be shared (NFS), but a venv embeds the interpreter path and the compiled
 # packages of the Mac that built it. The host key is the wrapper's, else the same ComputerName / hostname rule.
@@ -43,10 +44,16 @@ Usage: claude_checkpoint COMMAND [ARGS]
                              pane (nothing typed, no session resumed, so it never clashes with running ones);
                              --no-run is the same, except that it keeps the extra window for sessions that were in no iTerm
                              window and, like --layout-only, never asks about running sessions; --dry-run shows the sessions and the layout tree that would be rebuilt
+  offer [--min-age SECONDS]  exit 0 (with a reason) when other sessions are running and there is no checkpoint yet or the newest
+                             is older than SECONDS (default 1800); the bashrc session wrapper uses it to offer a checkpoint when a
+                             session ends
   setup                      create the private venv with the iTerm Python API client (macOS)
 
-The iTerm layout needs iTerm's Python API (Settings > General > Magic) and `setup` once; without them a checkpoint
-still records the sessions and `commands` still prints how to resume them.
+On macOS every command except `setup` and `help` first checks that `setup` was run (the venv exists and holds the
+pinned iTerm client) and stops with the command to run when it was not. restore with no FILE offers the latest
+checkpoint (shown first) when run on a terminal; a FILE, --dry-run and a pipe never ask.
+The iTerm layout also needs iTerm's Python API enabled (Settings > General > Magic); the Linux and Termux hosts
+have nothing to set up.
 USAGE
 }
 
@@ -65,6 +72,22 @@ cc_layout_python()
     [[ "$(uname -s)" == Darwin ]] || return 1
     [[ -x "${cc_venv}/bin/python" ]] || return 1
     printf '%s\n' "${cc_venv}/bin/python"
+}
+
+# Setup is a precondition of every command on macOS (the iTerm client lives in the per-host venv). Elsewhere there is no
+# venv and nothing to set up. The venv must hold the pinned client, so bumping the pin asks for another `setup`.
+# CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK=1 is for the tests, which stub the layout side.
+cc_require_setup()
+{
+    [[ "$(uname -s)" == Darwin ]] || return 0
+    [[ "${CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK:-}" == 1 ]] && return 0
+    local want="${cc_iterm2_requirement#iterm2==}"
+    if [[ ! -x "${cc_venv}/bin/python" ]]; then
+        init_files_die "claude_checkpoint: setup was not run on this host (no ${cc_venv}); run 'claude_checkpoint setup' first"
+    fi
+    if ! "${cc_venv}/bin/python" -I -c 'import sys, importlib.metadata as m; sys.exit(0 if m.version("iterm2") == sys.argv[1] else 1)' "$want" 2> /dev/null; then
+        init_files_die "claude_checkpoint: setup is out of date (${cc_venv} lacks ${cc_iterm2_requirement}); run 'claude_checkpoint setup' again"
+    fi
 }
 
 cc_setup()
@@ -128,10 +151,21 @@ cc_restore()
             *) file="$1"; shift ;;
         esac
     done
-    local clash_rc=0 clash=""
+    local clash_rc=0 clash="" offered=0 ask=0 shown=""
+    [[ -z "$file" ]] && offered=1
     # Resolve the checkpoint once: the conflict check, the plan and the preview all read this one file, so a save that
-    # lands in between cannot make them disagree.
-    file="$(cc_py resolve ${file:+"$file"} 2>&1)" || init_files_die "claude_checkpoint restore: cannot read the checkpoint: ${file}"
+    # lands in between cannot make them disagree. When the latest is only a default we are about to ask about (a terminal
+    # on all three streams, a real run), copy it under the writer's lock first: a save in another terminal can prune the
+    # file while the question waits, and everything after the answer must read what was shown.
+    if (( offered && ! dry )) && [[ -t 0 && -t 1 && -t 2 ]]; then
+        cc_restore_snapshot="$(mktemp)"
+        trap 'rm -f "$cc_restore_snapshot"' EXIT
+        shown="$(cc_py snapshot --to "$cc_restore_snapshot" 2>&1)" || init_files_die "claude_checkpoint restore: cannot read the checkpoint: ${shown}"
+        file="$cc_restore_snapshot"
+        ask=1
+    else
+        file="$(cc_py resolve ${file:+"$file"} 2>&1)" || init_files_die "claude_checkpoint restore: cannot read the checkpoint: ${file}"
+    fi
     # Only a restore that types commands can clash with running sessions; the layout alone never does.
     if (( run )); then
         clash="$(cc_py conflicts "$file")" || clash_rc=$?
@@ -147,6 +181,37 @@ cc_restore()
             init_files_warn "claude_checkpoint: resuming sessions that are running now: ${clash//$'\n'/ }"
         else
             init_files_die "these checkpointed sessions are running now (use --force to resume them anyway): ${clash//$'\n'/ }"
+        fi
+    fi
+    # The latest is only a default: show it and let the operator decline. A FILE named on the command line is already a
+    # decision.
+    if (( ask )); then
+        printf 'Latest checkpoint: %s\n' "$shown"
+        cc_py show "$file"
+        local reply=""
+        read -r -p "Restore this checkpoint? [Y/n] " reply || reply=n
+        case "${reply:-y}" in
+            [Yy]*) ;;
+            *) init_files_log "claude_checkpoint: nothing restored (name another with 'claude_checkpoint restore FILE'; 'claude_checkpoint show' lists the latest)"; return 0 ;;
+        esac
+    fi
+    # A session of the checkpoint can have started while the question waited: check again and act on the ones the first
+    # check did not already report, with the same --force rule. A failure to check is an error, as for the first check.
+    if (( ask && run )); then
+        local late_rc=0 late="" fresh="" id
+        late="$(cc_py conflicts "$file")" || late_rc=$?
+        if (( late_rc != 0 && late_rc != 10 )); then
+            init_files_die "claude_checkpoint restore: cannot read the checkpoint $file"
+        fi
+        while IFS= read -r id; do
+            [[ -n "$id" && $'\n'"${clash}"$'\n' != *$'\n'"${id}"$'\n'* ]] && fresh+="${id} "
+        done <<< "$late"
+        if [[ -n "$fresh" ]]; then
+            if (( force )); then
+                init_files_warn "claude_checkpoint: resuming sessions that started while the question waited: ${fresh}"
+            else
+                init_files_die "these checkpointed sessions started while the question waited (use --force to resume them anyway): ${fresh}"
+            fi
         fi
     fi
     plan="$(cc_py plan "$file")"
@@ -182,9 +247,13 @@ main()
     local command="${1:-}"
     [[ $# -gt 0 ]] && shift
     case "$command" in
+        notice | save | prune | show | commands | restore | offer) cc_require_setup ;;
+    esac
+    case "$command" in
         notice) cc_py notice "$@" ;;
         save) cc_save "$@" ;;
         prune) cc_py prune "$@" ;;
+        offer) cc_py offer "$@" ;;
         show) cc_py show "$@" ;;
         commands) cc_py commands "$@" ;;
         restore) cc_restore "$@" ;;

@@ -3306,6 +3306,76 @@ function _init_files_claude_launch_record_clear()
     return 0
 }
 
+# How many words this claude option consumes after itself: 1 (one value), 2 (every following non-option word, a variadic
+# option), 0 (none). The same option list as the launch record's; tests keep them equal.
+function _init_files_claude_option_arity()
+{
+    case "$1" in
+        --add-dir | --allowedTools | --allowed-tools | --disallowedTools | --disallowed-tools | --file | --mcp-config | \
+        --tools) return 2 ;;
+        --agent | --agents | --autocompact | --betas | --cloud | --debug-file | --effort | --environment | --fallback-model | \
+        --input-format | --json-schema | --max-budget-usd | --model | -n | --name | --output-format | --permission-mode | \
+        --permission-prompts | --plugin-dir | --plugin-url | --prompt-suggestions | --remote-control | \
+        --remote-control-session-name-prefix | --setting-sources | --settings | --system-prompt | \
+        --system-prompt-file | --append-system-prompt | --append-system-prompt-file | --system-prompt-snapshot | \
+        -w | --worktree | -d | --debug) return 1 ;;
+    esac
+    return 0
+}
+
+# When an interactive Claude session ends and others are still running on this host, offer to checkpoint them. Asked only
+# when the newest checkpoint is over 30 minutes old (or none exists) and no offer was declined in the last 30 minutes
+# (the decline stamp), so it does not nag. INIT_FILES_CLAUDE_CHECKPOINT_OFFER=0 silences it. Non-session calls (-p,
+# --version, --help, `claude mcp ...`) never ask. The question goes to stderr (read -p), so all three streams must be a
+# terminal. It never changes the session's exit status. A SessionEnd hook cannot do this: it has no terminal to ask on.
+# $@ = the arguments claude was started with.
+function _init_files_claude_checkpoint_offer()
+{
+    [[ "${INIT_FILES_CLAUDE_CHECKPOINT_OFFER:-1}" != 0 && -t 0 && -t 1 && -t 2 ]] || return 0
+    local a stamp why reply=""
+    for a in "$@"; do
+        case "$a" in
+            -p | --print | -v | --version | -h | --help) return 0 ;;
+            --) break ;;
+        esac
+    done
+    # The first word that is neither an option nor an option's value is the subcommand, if any (`claude --continue mcp`,
+    # `claude --model sonnet mcp`); a word after `--`, or one that is not a subcommand, is a prompt: a session.
+    local arity=0 after=""
+    for a in "$@"; do
+        if [[ "$after" == value ]]; then
+            after=""
+            # A value is optional for some options (--debug): an option that follows is never consumed.
+            [[ "$a" == -* ]] || continue
+        elif [[ "$after" == words ]]; then
+            [[ "$a" == -* ]] || continue
+            after=""
+        fi
+        case "$a" in
+            --) break ;;
+            --*=*) ;;
+            # The conversation selectors take a name or id, and the word is a value even if it spells a subcommand.
+            --resume | -r | --session-id | --from-pr | --teleport) after=value ;;
+            -*)
+                _init_files_claude_option_arity "$a" && arity=0 || arity=$?
+                case "$arity" in 1) after=value ;; 2) after=words ;; esac
+                ;;
+            agents | auth | config | doctor | install | mcp | plugin | plugins | setup-token | update | upgrade) return 0 ;;
+            *) break ;;
+        esac
+    done
+    type claude_checkpoint > /dev/null 2>&1 || return 0
+    stamp="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/claude-checkpoint-declined.${init_files_host:-host}"
+    [[ -z "$(find "$stamp" -mmin -30 2> /dev/null)" ]] || return 0
+    why="$(claude_checkpoint offer 2> /dev/null)" || return 0
+    read -r -p "${why}. Take a checkpoint now? [Y/n] " reply || return 0
+    case "${reply:-y}" in
+        [Yy]*) claude_checkpoint save || true ;;
+        *) mkdir -p "${stamp%/*}" 2> /dev/null && : > "$stamp" 2> /dev/null ;;
+    esac
+    return 0
+}
+
 # Args: kind, then the CLI argv. Runs the CLI (via _init_files_${kind}_run).
 function _init_files_run_session_agent()
 {
@@ -3317,6 +3387,7 @@ function _init_files_run_session_agent()
         "$runner" "$@"
         rc=$?
         _init_files_claude_launch_record_clear
+        [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer "$@"
         return "$rc"
     fi
     for a in "$@"; do
@@ -3363,6 +3434,7 @@ function _init_files_run_session_agent()
     fi
     clear_agent_iterm_badge
     _init_files_claude_launch_record_clear
+    [[ "$kind" == claude ]] && _init_files_claude_checkpoint_offer "$@"
     return "$rc"
 }
 
@@ -3649,19 +3721,20 @@ function _init_files_claude_checkpoint_complete()
     COMPREPLY=()
     if (( COMP_CWORD == 1 )); then
         # shellcheck disable=SC2207
-        COMPREPLY=( $(compgen -W "commands notice prune restore save setup show" -- "$cur") )
+        COMPREPLY=( $(compgen -W "commands notice offer prune restore save setup show" -- "$cur") )
         return 0
     fi
     # The value of these options is a path (or, for --keep, a number nobody can guess): hand over to file completion.
     case "$prev" in
         --output|--responses) compopt -o default 2> /dev/null; return 0 ;;
-        --keep|--message) return 0 ;;
+        --keep|--message|--min-age) return 0 ;;
     esac
     case "$cmd" in
         save) flags=(--dry-run --json --keep --no-layout --output --responses) ;;
         restore) flags=(--dry-run --force --layout-only --no-run) ;;
         prune) flags=(--dry-run --keep) ;;
         notice) flags=(--message) ;;
+        offer) flags=(--min-age) ;;
         show) flags=(--layout) ;;
     esac
     # Offer only the flags not already on the line.

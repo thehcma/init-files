@@ -26,6 +26,11 @@ cleanup()
             kill "$pid" 2> /dev/null || true
         fi
     done
+    if [[ -f "${tmp}/late-pids" ]]; then
+        while read -r pid; do
+            kill "$pid" 2> /dev/null || true
+        done < "${tmp}/late-pids"
+    fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -34,6 +39,8 @@ export CLAUDE_CONFIG_DIR="${tmp}/dot-claude"
 export INIT_FILES_CLAUDE_LAUNCH_DIR="${tmp}/launch"
 export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 export CLAUDE_CHECKPOINT_PYTHON3="python3"
+# The existing tests stub the layout side; the setup precondition has its own tests below.
+export CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK=1
 unset CLAUDE_CODE_MESSAGING_SOCKET
 mkdir -p "${CLAUDE_CONFIG_DIR}/sessions" "$INIT_FILES_CLAUDE_LAUNCH_DIR" "${tmp}/bin"
 
@@ -496,6 +503,17 @@ print("\n".join(sorted(set(flags))))
 PY
 )"
 assert_eq 'the bashrc option list equals the Python one' "$sh_flags" "$py_flags"
+sh_flags2="$(python3 - "${root}/bashrc" << 'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+func = text[text.index("function _init_files_claude_option_arity()"):]
+func = func[:func.index("\n}\n")]
+case = func[func.index("case"):func.index("esac")]
+flags = re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?=[|)\\\s])", case)
+print("\n".join(sorted(set(flags))))
+PY
+)"
+assert_eq 'the offer option list equals the Python one' "$sh_flags2" "$py_flags"
 
 printf '\n=== scalar options lose themselves with an omitted value; variadic ones keep a later safe value ===\n'
 got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
@@ -646,6 +664,7 @@ export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$comp_dir" init_files_host=testhost
 assert_eq 'the subcommands complete' "$(complete_with s | tr '\n' ' ')" 'save setup show '
 assert_eq 'every flag of save is offered' "$(complete_with save -- | tr '\n' ' ')" '--dry-run --json --keep --no-layout --output --responses '
 assert_eq 'a flag already on the line is not offered again' "$(complete_with save --dry-run --j | tr '\n' ' ')" '--json '
+assert_eq 'offer completes its flag' "$(complete_with offer -- | tr '\n' ' ')" '--min-age '
 assert_eq 'restore offers its flags' "$(complete_with restore --l | tr '\n' ' ')" '--layout-only '
 assert_contains 'show completes this host checkpoint files' "$(complete_with show "${comp_dir}/testhost/2026")" "${comp_dir}/testhost/20260101-010101.json"
 assert_contains 'and latest.json' "$(complete_with restore "${comp_dir}/testhost/lat")" 'latest.json'
@@ -779,5 +798,315 @@ assert_contains 'and says what is needed' "$out" 'needs Python 3.8 or newer'
 printf '\n=== restore --no-run types nothing, so running sessions do not block it ===\n'
 out="$("$cc" restore --no-run --dry-run "${tmp}/e.json" 2>&1)" || true
 assert_not_contains '--no-run does not warn about running sessions' "$out" 'running now'
+
+# waits_for_lock <host dir> <dest to stay absent or -> <checkpoint.py args...> — "waited" when the command blocks while
+# another process holds the host lock and finishes once it is released. A baseline run first measures how long the
+# command takes unlocked, and the lock is held for several times that, so a slow start cannot pass for a wait.
+waits_for_lock()
+{
+    local host_dir="$1" dest="$2"
+    shift 2
+    python3 -I - "${root}/claude/checkpoint.py" "$host_dir" "$dest" "$@" <<'PY'
+import fcntl, os, subprocess, sys, time
+script, host_dir, dest = sys.argv[1:4]
+cmd = [sys.executable, "-I", script] + sys.argv[4:]
+t = time.time()
+subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+hold = max(1.5, 4 * (time.time() - t))
+if dest != "-" and os.path.exists(dest):
+    os.unlink(dest)
+fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(hold)
+blocked = proc.poll() is None and (dest == "-" or not os.path.exists(dest))
+os.close(fd)
+try:
+    proc.wait(timeout=20)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    blocked = False
+print("waited" if blocked and proc.returncode == 0 else "did-not-wait")
+PY
+}
+
+# late_start <session id> — starts a fake claude process with that session id (as start_fake does) detached from the
+# caller; used to start a session while a prompt is waiting. Its pid goes to ${tmp}/late-pids for the cleanup.
+cat > "${tmp}/late-start" <<LATE
+#!/usr/bin/env bash
+bash -c "exec -a claude \"$BASH\" -c 'sleep 60; :'" > /dev/null 2>&1 < /dev/null &
+pid=\$!
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle","name":"late","messagingSocketPath":"/tmp/cc-socks/%s.sock"}\n' \
+    "\$pid" "\$1" "${tmp}" "\$pid" > "${CLAUDE_CONFIG_DIR}/sessions/\${pid}.json"
+echo "\$pid" >> "${tmp}/late-pids"
+LATE
+chmod +x "${tmp}/late-start"
+
+# --- setup precondition, restore offer, end-of-session offer ---
+# write_venv_stub <file> <version> — a venv python that succeeds only for `python -I -c <script> <version>`.
+write_venv_stub()
+{
+    cat > "$1" <<STUB
+#!/bin/sh
+[ "\$1" = -I ] && [ "\$2" = -c ] && [ "\$4" = $2 ] && exit 0
+exit 1
+STUB
+    chmod +x "$1"
+}
+
+section_setup()
+{
+    local venv="${tmp}/venv-check" out rc
+    if [[ "$(uname -s)" == Darwin ]]; then
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" show 2>&1)" && rc=0 || rc=$?
+        assert_eq 'a command refuses without setup' "$rc" 1
+        assert_contains 'it names the command to run' "$out" "run 'claude_checkpoint setup'"
+        mkdir -p "${venv}/bin"
+        printf '#!/bin/sh\nexit 1\n' > "${venv}/bin/python"
+        chmod +x "${venv}/bin/python"
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" commands 2>&1)" && rc=0 || rc=$?
+        assert_eq 'a venv without the pinned client fails' "$rc" 1
+        assert_contains 'and says it is out of date' "$out" 'out of date'
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" --help 2>&1)"
+        assert_contains 'help needs no setup' "$out" 'Usage: claude_checkpoint'
+        # the check runs the venv python in isolated mode: a project file named like a stdlib module (email, which importlib.metadata imports) is never imported
+        mkdir -p "${tmp}/hostile"
+        printf 'open(%s, "w").close()\n' "'${tmp}/hostile/ran'" > "${tmp}/hostile/email.py"
+        rm -f "${venv}/bin/python"
+        ln -s "$(command -v python3)" "${venv}/bin/python"
+        (cd "${tmp}/hostile" && CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run > /dev/null 2>&1) || true
+        [[ -e "${tmp}/hostile/ran" ]] && out=executed || out=ignored
+        assert_eq 'a file in the current directory is not imported by the setup check' "$out" ignored
+        # a stub that accepts only the real contract: `python -I -c <script> <pinned version>`
+        pin="$(sed -n 's/^readonly cc_iterm2_requirement="iterm2==\(.*\)"$/\1/p' "$cc")"
+        rm -f "${venv}/bin/python"
+        write_venv_stub "${venv}/bin/python" "$pin"
+        chmod +x "${venv}/bin/python"
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
+        assert_eq 'a ready venv passes the check (isolated, pinned version)' "$rc" 0
+        # the same stub expecting another version is a venv with the wrong client: refused
+        write_venv_stub "${venv}/bin/python" 0.0.0
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
+        assert_eq 'a venv with a different client version is refused' "$rc" 1
+        assert_contains 'and says it is out of date' "$out" 'out of date'
+    else
+        out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
+        assert_eq 'off macOS there is nothing to set up' "$rc" 0
+    fi
+}
+section_setup
+
+section_offer()
+{
+    local dir="${tmp}/offer-ck" out rc
+    mkdir -p "${dir}/offerhost"
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$dir" CLAUDE_CHECKPOINT_HOST=offerhost
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'no live session: no offer' "$rc" 1
+    start_fake 11111111-2222-3333-4444-555555555555
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a live session and no checkpoint: offer' "$rc" 0
+    assert_contains 'the reason says so' "$out" 'no checkpoint yet'
+    printf '{}\n' > "${dir}/offerhost/20260101-010101.json"
+    ln -s 20260101-010101.json "${dir}/offerhost/latest.json"
+    out="$("$cc" offer 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a fresh checkpoint: no offer' "$rc" 1
+    out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
+    assert_eq 'an old enough checkpoint: offer' "$rc" 0
+    assert_contains 'the reason gives the age' "$out" 'min old'
+    # a latest.json that dangles (a file removed by hand) is no checkpoint: offer, no crash
+    rm -f "${dir}/offerhost/20260101-010101.json"
+    out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a dangling latest counts as no checkpoint' "$rc" 0
+    assert_contains 'and says so' "$out" 'no checkpoint yet'
+    # offer reads under the writer's lock, so it cannot interleave with a save's swap and prune
+    printf '{}\n' > "${dir}/offerhost/20260303-030303.json"
+    ln -sfn 20260303-030303.json "${dir}/offerhost/latest.json"
+    out="$(waits_for_lock "${dir}/offerhost" - offer --min-age 0)"
+    assert_eq 'offer waits for the host lock' "$out" waited
+    unset CLAUDE_CHECKPOINT_HOST
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
+}
+section_offer
+
+# pty_run <input> <command...> — runs the command on a pseudo-terminal, types <input>, prints the output.
+pty_run()
+{
+    python3 -I - "$@" <<'PY'
+import os, pty, signal, subprocess, sys, select, time
+data, argv = sys.argv[1].encode().decode('unicode_escape').encode(), sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+out = b""
+sent = False
+deadline = time.time() + 60  # a hung child ends the helper, never the whole suite
+timed_out = False
+while True:
+    left = deadline - time.time()
+    if left <= 0:
+        timed_out = True
+        break
+    r, _, _ = select.select([fd], [], [], min(left, float(os.environ.get("PTY_IDLE", "20"))))
+    if not r:
+        timed_out = True
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+    if not sent and b"[Y/n]" in out:
+        hook = os.environ.get("PTY_ON_PROMPT")
+        if hook:
+            try:
+                subprocess.run(hook, shell=True, timeout=20, check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                pass
+        os.write(fd, data)
+        sent = True
+if timed_out:
+    os.kill(pid, signal.SIGKILL)
+    out += b"\n[pty_run: timed out, child killed]\n"
+    mark = os.environ.get("PTY_TIMEOUT_MARK")
+    if mark:
+        open(mark, "w").close()
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))
+PY
+}
+
+export PTY_TIMEOUT_MARK="${tmp}/pty-timed-out"
+section_interactive()
+{
+    local dir="${tmp}/pty-ck" out stamp="${tmp}/state/init-files/claude-checkpoint-declined.ptyhost" fn
+    mkdir -p "${dir}/ptyhost"
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$dir" CLAUDE_CHECKPOINT_HOST=ptyhost
+    "$cc" save --no-layout > /dev/null 2>&1
+    # restore with no FILE: the latest is shown and declining restores nothing
+    out="$(pty_run 'n\n' "$cc" restore --no-run)"
+    assert_contains 'restore shows the latest checkpoint' "$out" 'Latest checkpoint:'
+    assert_contains 'restore asks' "$out" 'Restore this checkpoint? [Y/n]'
+    assert_contains 'declining restores nothing' "$out" 'nothing restored'
+    # the snapshot is a copy of the latest taken under the writer's lock, and names the file it was
+    out="$("$cc" show > /dev/null; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/snap.json")"
+    assert_contains 'snapshot names the checkpoint it copied' "$out" 'ptyhost'
+    assert_eq 'and the copy is identical' "$(cmp -s "${tmp}/snap.json" "${dir}/ptyhost/latest.json" && echo same)" same
+    # the snapshot is owner-only whatever the umask, and an existing looser destination is tightened
+    rm -f "${tmp}/perm.json"
+    (umask 022; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/perm.json" > /dev/null)
+    assert_eq 'a new snapshot is 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
+    chmod 644 "${tmp}/perm.json"
+    python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/perm.json" > /dev/null
+    assert_eq 'an existing 0644 destination is tightened to 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
+    # --to must not be the checkpoint being copied (nor a symlink or hard link to it): that would empty it
+    local latest_target before
+    # Python, not `readlink -f` (BSD readlink on older macOS has no -f).
+    latest_target="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${dir}/ptyhost/latest.json")"
+    before="$(cksum < "$latest_target")"
+    for out in "${dir}/ptyhost/latest.json" "$latest_target"; do
+        python3 -I "${root}/claude/checkpoint.py" snapshot --to "$out" > /dev/null 2>&1 && rc=0 || rc=$?
+        assert_eq "snapshot --to the source itself fails ($(basename "$out"))" "$rc" 1
+        assert_eq "and the checkpoint is intact ($(basename "$out"))" "$(cksum < "$latest_target")" "$before"
+    done
+    rm -f "${tmp}/hard.json"
+    ln "$latest_target" "${tmp}/hard.json"
+    python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/hard.json" > /dev/null 2>&1 && rc=0 || rc=$?
+    assert_eq 'snapshot --to a hard link of the source fails' "$rc" 1
+    assert_eq 'and the checkpoint is intact (hard link)' "$(cksum < "$latest_target")" "$before"
+    rm -f "${tmp}/hard.json"
+    # snapshot waits for the writer's lock: while another process holds it the copy does not happen
+    out="$(waits_for_lock "${dir}/ptyhost" "${tmp}/locked.json" snapshot --to "${tmp}/locked.json")"
+    assert_eq 'snapshot waits for the host lock' "$out" waited
+    # a FILE on the command line is already a decision: no question
+    out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
+    assert_not_contains 'a named FILE is not asked about' "$out" '[Y/n]'
+    # the end-of-session helper, run for real with a stub claude_checkpoint
+    fn="$(sed -n '/^function _init_files_claude_option_arity()/,/^}/p;/^function _init_files_claude_checkpoint_offer()/,/^}/p' "${root}/bashrc")"
+    cat > "${tmp}/offer-harness" <<HARNESS
+$fn
+claude_checkpoint() { case "\$1" in offer) echo "1 Claude session still running, no checkpoint yet";; save) echo SAVED;; esac; }
+init_files_host=ptyhost
+XDG_STATE_HOME="${tmp}/state"
+_init_files_claude_checkpoint_offer "\$@"
+HARNESS
+    rm -f "$stamp"
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness")"
+    assert_contains 'an interactive end asks' "$out" 'Take a checkpoint now? [Y/n]'
+    assert_contains 'yes saves' "$out" 'SAVED'
+    out="$(pty_run 'n\n' bash "${tmp}/offer-harness")"
+    assert_not_contains 'no does not save' "$out" 'SAVED'
+    [[ -e "$stamp" ]] && out=stamped || out=missing
+    assert_eq 'declining leaves a stamp' "$out" stamped
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness")"
+    assert_not_contains 'a recent decline is not asked again' "$out" '[Y/n]'
+    rm -f "$stamp"
+    # the conversation selectors and variadic options consume their values; an option after an optional value is not consumed
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" --resume doctor)"
+    assert_contains 'a session named like a subcommand is a session' "$out" '[Y/n]'
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" --add-dir /tmp /var mcp)"
+    assert_contains 'every word of a variadic option is a value' "$out" '[Y/n]'
+    for out in "--debug --model sonnet mcp list" "--add-dir /tmp --model sonnet mcp"; do
+        # shellcheck disable=SC2086
+        assert_not_contains "claude $out never asks" "$(pty_run 'y\n' bash "${tmp}/offer-harness" $out)" '[Y/n]'
+    done
+    for out in "-p hi" "--version" "--help" "mcp list" "--continue mcp list" "--model sonnet mcp list" "--name x doctor"; do
+        # shellcheck disable=SC2086
+        assert_not_contains "claude $out never asks" "$(pty_run 'y\n' bash "${tmp}/offer-harness" $out)" '[Y/n]'
+    done
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" --model mcp fix the bug)"
+    assert_contains 'a value named like a subcommand is not a subcommand' "$out" '[Y/n]'
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" -- mcp)"
+    assert_contains 'a word after -- is a prompt' "$out" '[Y/n]'
+    out="$(pty_run 'y\n' bash "${tmp}/offer-harness" fix the bug)"
+    assert_contains 'an initial prompt is still a session' "$out" '[Y/n]'
+    # a checkpointed session that starts while the question waits stops the restore (and only warns with --force)
+    local late_id=99999999-8888-7777-6666-555555555555 pid
+    for pid in "${fake_pids[@]}"; do kill "$pid" 2> /dev/null || true; done
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    start_fake "$late_id"
+    "$cc" save --no-layout > /dev/null 2>&1
+    kill "$fake_pid" 2> /dev/null || true
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    sleep 0.3
+    out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore)"
+    assert_contains 'a session that started during the question stops the restore' "$out" 'started while the question waited (use --force'
+    # the first run's late session is still alive: stop it, so this run starts it afresh during the question
+    while read -r pid; do kill "$pid" 2> /dev/null || true; done < "${tmp}/late-pids"
+    rm -f "${CLAUDE_CONFIG_DIR}/sessions/"*.json
+    sleep 0.3
+    out="$(PTY_ON_PROMPT="${tmp}/late-start $late_id" pty_run 'y\n' "$cc" restore --force)"
+    assert_contains 'with --force it only warns' "$out" 'resuming sessions that started while the question waited'
+    assert_not_contains 'and does not claim a session that was already running' "$out" 'cannot read'
+    unset CLAUDE_CHECKPOINT_HOST
+    export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
+}
+section_interactive
+[[ -e "$PTY_TIMEOUT_MARK" ]] && out=timed-out || out=ok
+assert_eq 'no pty_run call timed out (a hang would hide behind the negative checks)' "$out" ok
+rm -f "$PTY_TIMEOUT_MARK"
+out="$(PTY_IDLE=1 pty_run 'y\n' sleep 300)"
+assert_contains 'a hung child is killed and reported' "$out" 'timed out, child killed'
+[[ -e "$PTY_TIMEOUT_MARK" ]] && out=marked || out=unmarked
+assert_eq 'and leaves the timeout marker the suite asserts on' "$out" marked
+rm -f "$PTY_TIMEOUT_MARK"
+
+printf '\n=== iterm_layout: the manual-restart hint ===\n'
+hint()
+{
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import iterm_layout as m; print(m.not_sent_message(2, 4, sys.argv[2].split(",") if sys.argv[2] else [], sys.argv[3].split(",") if sys.argv[3] else []))' "${root}/claude" "$1" "$2"
+}
+assert_contains 'a pane with no prompt gets the by-hand hint' "$(hint '' aaaa1111)" 'type those resume commands by hand'
+out="$(hint 'bbbb2222: is running now' '')"
+assert_not_contains 'a running session never gets the by-hand hint' "$out" 'by hand'
+out="$(hint 'bbbb2222: is running now' aaaa1111)"
+assert_contains 'mixed: only the prompt-less pane is named' "$out" 'type the resume command of aaaa1111 by hand'
+assert_not_contains 'mixed: the running one is not told to be typed' "$out" 'type those'
+
+assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
+assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'
 
 test_summary

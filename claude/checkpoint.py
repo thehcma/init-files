@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -877,6 +878,31 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """Copy the latest checkpoint to --to and print the file it was, resolving and copying under the writer's lock, so a
+    save that publishes a newer latest.json and prunes the old one cannot slip in between."""
+    host_dir = checkpoint_dir() / host_key()
+    if not host_dir.is_dir():
+        raise SystemExit(f"claude_checkpoint: no checkpoint for this host yet ({host_dir / 'latest.json'} is missing)")
+    with host_lock(host_dir):
+        src = resolve_checkpoint(None)
+        # Owner-only whatever the umask and whatever mode an existing destination had: the file holds private paths and
+        # launch arguments. The destination is opened without truncating, compared with the source by identity (a
+        # symlink or a hard link to the checkpoint is the same file), and only then truncated, so `--to latest.json`
+        # cannot empty the checkpoint it is copying.
+        with open(src, "rb") as src_file:
+            fd = os.open(args.to, os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                a, b = os.fstat(dst.fileno()), os.fstat(src_file.fileno())
+                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                    raise SystemExit(f"claude_checkpoint: --to {args.to} is the checkpoint being copied ({src})")
+                os.fchmod(dst.fileno(), 0o600)
+                dst.truncate(0)
+                shutil.copyfileobj(src_file, dst)
+    print(src)
+    return 0
+
+
 def cmd_commands(args: argparse.Namespace) -> int:
     for sess in load_checkpoint(resolve_checkpoint(args.file)).get("claude_sessions", []):
         print(sess["restart"]["shell_command"])
@@ -958,6 +984,33 @@ def cmd_omitted(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_offer(args: argparse.Namespace) -> int:
+    """Whether a checkpoint is worth offering now (used at the end of a session): exit 0, with a one-line reason on
+    stdout, when other sessions are still running and the newest checkpoint is older than --min-age seconds (or none
+    exists); exit 1 otherwise. The session that is ending has already exited, so every live session is an other."""
+    live = len(collect_sessions())
+    if not live:
+        return 1
+    host_dir = checkpoint_dir() / host_key()
+    latest = host_dir / "latest.json"
+    age_note = "no checkpoint yet"
+    age = None
+    if host_dir.is_dir():
+        # Under the writer's lock: a save that swaps latest.json and prunes the old target cannot interleave with the
+        # resolve and the stat. A link that dangles anyway (a file removed by hand) counts as no checkpoint.
+        with host_lock(host_dir):
+            try:
+                age = time.time() - latest.resolve(strict=True).stat().st_mtime
+            except FileNotFoundError:
+                age = None
+    if age is not None:
+        if age < args.min_age:
+            return 1
+        age_note = f"the last checkpoint is {int(age // 60)} min old"
+    print(f"{live} Claude session{'s' if live != 1 else ''} still running, {age_note}")
+    return 0
+
+
 def cmd_is_live(args: argparse.Namespace) -> int:
     """Exit CONFLICT_EXIT when the given session id is running now, else 0 (used by restore just before it types)."""
     return CONFLICT_EXIT if args.session_id in {s["session_id"] for s in collect_sessions()} else 0
@@ -981,6 +1034,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_live = sub.add_parser("is-live", help="exit 10 when a session id is running now")
     p_live.add_argument("session_id")
     p_live.set_defaults(func=cmd_is_live)
+    p_snap = sub.add_parser("snapshot", help="copy the latest checkpoint to --to under the writer's lock; print its path")
+    p_snap.add_argument("--to", required=True)
+    p_snap.set_defaults(func=cmd_snapshot)
+    p_offer = sub.add_parser("offer", help="exit 0 when a checkpoint is worth offering now (end of a session)")
+    p_offer.add_argument("--min-age", type=int, default=1800, help="seconds since the last checkpoint (default 1800)")
+    p_offer.set_defaults(func=cmd_offer)
     p_notice = sub.add_parser("notice", help="print the shutdown notice and its recipients as JSON")
     p_notice.add_argument("--message", help="replace the default notice text")
     p_notice.set_defaults(func=cmd_notice)
