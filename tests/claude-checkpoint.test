@@ -837,11 +837,28 @@ section_offer()
     out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
     assert_eq 'an old enough checkpoint: offer' "$rc" 0
     assert_contains 'the reason gives the age' "$out" 'min old'
-    # a latest.json whose target a concurrent save just pruned is a normal "not now", not a crash
+    # a latest.json that dangles (a file removed by hand) is no checkpoint: offer, no crash
     rm -f "${dir}/offerhost/20260101-010101.json"
     out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
-    assert_eq 'a dangling latest is no offer, not an error' "$rc" 1
-    assert_not_contains 'and no traceback' "$out" 'Traceback'
+    assert_eq 'a dangling latest counts as no checkpoint' "$rc" 0
+    assert_contains 'and says so' "$out" 'no checkpoint yet'
+    # offer reads under the writer's lock, so it cannot interleave with a save's swap and prune
+    printf '{}\n' > "${dir}/offerhost/20260303-030303.json"
+    ln -sfn 20260303-030303.json "${dir}/offerhost/latest.json"
+    out="$(python3 -I - "${root}/claude/checkpoint.py" "${dir}/offerhost" <<'PY'
+import fcntl, os, subprocess, sys, time
+script, host_dir = sys.argv[1:3]
+fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+proc = subprocess.Popen([sys.executable, "-I", script, "offer", "--min-age", "0"], stdout=subprocess.DEVNULL)
+time.sleep(1.5)
+held = proc.poll() is None
+os.close(fd)
+proc.wait(timeout=20)
+print("waited" if held else "did-not-wait")
+PY
+)"
+    assert_eq 'offer waits for the host lock' "$out" waited
     unset CLAUDE_CHECKPOINT_HOST
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 }

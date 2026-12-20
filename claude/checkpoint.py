@@ -979,18 +979,22 @@ def cmd_offer(args: argparse.Namespace) -> int:
     live = len(collect_sessions())
     if not live:
         return 1
-    latest = checkpoint_dir() / host_key() / "latest.json"
+    host_dir = checkpoint_dir() / host_key()
+    latest = host_dir / "latest.json"
     age_note = "no checkpoint yet"
-    try:
-        age = time.time() - latest.resolve(strict=True).stat().st_mtime
-    except FileNotFoundError:
-        age = None  # none yet, or a save replaced and pruned it just now (a newer one exists: re-checked below)
+    age = None
+    if host_dir.is_dir():
+        # Under the writer's lock: a save that swaps latest.json and prunes the old target cannot interleave with the
+        # resolve and the stat. A link that dangles anyway (a file removed by hand) counts as no checkpoint.
+        with host_lock(host_dir):
+            try:
+                age = time.time() - latest.resolve(strict=True).stat().st_mtime
+            except FileNotFoundError:
+                age = None
     if age is not None:
         if age < args.min_age:
             return 1
         age_note = f"the last checkpoint is {int(age // 60)} min old"
-    elif latest.is_symlink() and not latest.exists():
-        return 1  # a save is replacing it right now: not the moment to ask
     print(f"{live} Claude session{'s' if live != 1 else ''} still running, {age_note}")
     return 0
 
