@@ -876,6 +876,21 @@ section_interactive()
     out="$("$cc" show > /dev/null; CLAUDE_CHECKPOINT_PYTHON3=python3 python3 -I "${root}/claude/checkpoint.py" snapshot --to "${tmp}/snap.json")"
     assert_contains 'snapshot names the checkpoint it copied' "$out" 'ptyhost'
     assert_eq 'and the copy is identical' "$(cmp -s "${tmp}/snap.json" "${dir}/ptyhost/latest.json" && echo same)" same
+    # snapshot waits for the writer's lock: while another process holds it the copy does not happen
+    out="$(python3 -I - "${root}/claude/checkpoint.py" "${dir}/ptyhost" "${tmp}/locked.json" <<'PY'
+import fcntl, os, subprocess, sys, time
+script, host_dir, dest = sys.argv[1:4]
+fd = os.open(os.path.join(host_dir, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+proc = subprocess.Popen([sys.executable, "-I", script, "snapshot", "--to", dest], stdout=subprocess.DEVNULL)
+time.sleep(1.5)
+held = proc.poll() is None and not os.path.exists(dest)
+os.close(fd)
+proc.wait(timeout=20)
+print("waited" if held and proc.returncode == 0 and os.path.exists(dest) else "did-not-wait")
+PY
+)"
+    assert_eq 'snapshot waits for the host lock' "$out" waited
     # a FILE on the command line is already a decision: no question
     out="$(pty_run 'n\n' "$cc" restore --dry-run "${dir}/ptyhost/latest.json")"
     assert_not_contains 'a named FILE is not asked about' "$out" '[Y/n]'
