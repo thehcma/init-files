@@ -9,6 +9,7 @@ readonly cc_script_dir
 # shellcheck disable=SC1091
 . "${cc_script_dir}/../lib/error"
 
+cc_restore_snapshot=""
 cc_python3="${CLAUDE_CHECKPOINT_PYTHON3:-python3}"
 # One venv per host: the home directory can be shared (NFS), but a venv embeds the interpreter path and the compiled
 # packages of the Mac that built it. The host key is the wrapper's, else the same ComputerName / hostname rule.
@@ -175,7 +176,13 @@ cc_restore()
     # With no FILE the latest checkpoint is only a default: show it and let the operator decline, but only where someone
     # can answer (a terminal on both ends) and the run is real. A FILE named on the command line is already a decision.
     if (( offered && ! dry )) && [[ -t 0 && -t 1 && -t 2 ]]; then
+        # Snapshot first: a save in another terminal can prune this file while the question waits, and everything after
+        # the answer (conflicts, plan, restore) must read what was shown.
+        cc_restore_snapshot="$(mktemp)"
+        trap 'rm -f "$cc_restore_snapshot"' EXIT
+        cp "$file" "$cc_restore_snapshot" || init_files_die "claude_checkpoint restore: cannot read the checkpoint $file"
         printf 'Latest checkpoint: %s\n' "$file"
+        file="$cc_restore_snapshot"
         cc_py show "$file"
         local reply=""
         read -r -p "Restore this checkpoint? [Y/n] " reply || reply=n
