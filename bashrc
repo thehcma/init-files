@@ -3688,13 +3688,14 @@ function _init_files_claude_checkpoint_complete()
     # The value of these options is a path (or, for --keep, a number nobody can guess): hand over to file completion.
     case "$prev" in
         --output|--responses) compopt -o default 2> /dev/null; return 0 ;;
-        --keep|--message) return 0 ;;
+        --keep|--message|--min-age) return 0 ;;
     esac
     case "$cmd" in
         save) flags=(--dry-run --json --keep --no-layout --output --responses) ;;
         restore) flags=(--dry-run --force --layout-only --no-run) ;;
         prune) flags=(--dry-run --keep) ;;
         notice) flags=(--message) ;;
+        offer) flags=(--min-age) ;;
         show) flags=(--layout) ;;
     esac
     # Offer only the flags not already on the line.

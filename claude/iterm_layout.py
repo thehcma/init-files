@@ -255,6 +255,7 @@ async def build_layout(
             created += 1
     sent = 0
     skipped: list[str] = []
+    no_prompt = False
     for session, command in pending:
         why = is_live(live_check, session_ids.get(command)) if live_check and session_ids else None
         if why:
@@ -262,6 +263,7 @@ async def build_layout(
             continue
         if not await wait_for_prompt(session):
             skipped.append(f"{command.rsplit(' ', 1)[-1][:8]} has no shell prompt yet")
+            no_prompt = True
             continue
         try:
             await session.async_send_text(shell_command(command) + "\n", suppress_broadcast=True)
@@ -270,8 +272,11 @@ async def build_layout(
             return 1
         sent += 1
     if skipped:
-        print(f"iterm_layout: sent {sent} of {len(pending)} commands; not sent: " + "; ".join(skipped)
-              + " (type those resume commands by hand, `claude_checkpoint commands` lists them)", file=sys.stderr)
+        # A session that is running now must not be resumed a second time, so the hint is only for the panes that had no
+        # prompt to type into.
+        hint = " (type those resume commands by hand, `claude_checkpoint commands` lists them)" if no_prompt else ""
+        print(f"iterm_layout: sent {sent} of {len(pending)} commands; not sent: " + "; ".join(skipped) + hint,
+              file=sys.stderr)
         return 1
     print(f"iterm_layout: restored {created} pane(s)", file=sys.stderr)
     return 0

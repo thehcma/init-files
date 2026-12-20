@@ -981,11 +981,16 @@ def cmd_offer(args: argparse.Namespace) -> int:
         return 1
     latest = checkpoint_dir() / host_key() / "latest.json"
     age_note = "no checkpoint yet"
-    if latest.exists():
-        age = time.time() - latest.resolve().stat().st_mtime
+    try:
+        age = time.time() - latest.resolve(strict=True).stat().st_mtime
+    except FileNotFoundError:
+        age = None  # none yet, or a save replaced and pruned it just now (a newer one exists: re-checked below)
+    if age is not None:
         if age < args.min_age:
             return 1
         age_note = f"the last checkpoint is {int(age // 60)} min old"
+    elif latest.is_symlink() and not latest.exists():
+        return 1  # a save is replacing it right now: not the moment to ask
     print(f"{live} Claude session{'s' if live != 1 else ''} still running, {age_note}")
     return 0
 

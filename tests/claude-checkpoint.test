@@ -648,6 +648,7 @@ export INIT_FILES_CLAUDE_CHECKPOINT_DIR="$comp_dir" init_files_host=testhost
 assert_eq 'the subcommands complete' "$(complete_with s | tr '\n' ' ')" 'save setup show '
 assert_eq 'every flag of save is offered' "$(complete_with save -- | tr '\n' ' ')" '--dry-run --json --keep --no-layout --output --responses '
 assert_eq 'a flag already on the line is not offered again' "$(complete_with save --dry-run --j | tr '\n' ' ')" '--json '
+assert_eq 'offer completes its flag' "$(complete_with offer -- | tr '\n' ' ')" '--min-age '
 assert_eq 'restore offers its flags' "$(complete_with restore --l | tr '\n' ' ')" '--layout-only '
 assert_contains 'show completes this host checkpoint files' "$(complete_with show "${comp_dir}/testhost/2026")" "${comp_dir}/testhost/20260101-010101.json"
 assert_contains 'and latest.json' "$(complete_with restore "${comp_dir}/testhost/lat")" 'latest.json'
@@ -798,7 +799,17 @@ section_setup()
         assert_contains 'and says it is out of date' "$out" 'out of date'
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" --help 2>&1)"
         assert_contains 'help needs no setup' "$out" 'Usage: claude_checkpoint'
+        # the check runs the venv python in isolated mode: a project file named like a stdlib module (email, which importlib.metadata imports) is never imported
+        mkdir -p "${tmp}/hostile"
+        printf 'open(%s, "w").close()\n' "'${tmp}/hostile/ran'" > "${tmp}/hostile/email.py"
+        rm -f "${venv}/bin/python"
+        ln -s "$(command -v python3)" "${venv}/bin/python"
+        (cd "${tmp}/hostile" && CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run > /dev/null 2>&1) || true
+        [[ -e "${tmp}/hostile/ran" ]] && out=executed || out=ignored
+        assert_eq 'a file in the current directory is not imported by the setup check' "$out" ignored
+        rm -f "${venv}/bin/python"
         printf '#!/bin/sh\nexit 0\n' > "${venv}/bin/python"
+        chmod +x "${venv}/bin/python"
         out="$(CLAUDE_CHECKPOINT_SKIP_SETUP_CHECK='' CLAUDE_CHECKPOINT_VENV="$venv" "$cc" prune --dry-run 2>&1)" && rc=0 || rc=$?
         assert_eq 'a ready venv passes the check' "$rc" 0
     else
@@ -826,6 +837,11 @@ section_offer()
     out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
     assert_eq 'an old enough checkpoint: offer' "$rc" 0
     assert_contains 'the reason gives the age' "$out" 'min old'
+    # a latest.json whose target a concurrent save just pruned is a normal "not now", not a crash
+    rm -f "${dir}/offerhost/20260101-010101.json"
+    out="$("$cc" offer --min-age 0 2>&1)" && rc=0 || rc=$?
+    assert_eq 'a dangling latest is no offer, not an error' "$rc" 1
+    assert_not_contains 'and no traceback' "$out" 'Traceback'
     unset CLAUDE_CHECKPOINT_HOST
     export INIT_FILES_CLAUDE_CHECKPOINT_DIR="${tmp}/checkpoints"
 }

@@ -85,7 +85,7 @@ cc_require_setup()
     if [[ ! -x "${cc_venv}/bin/python" ]]; then
         init_files_die "claude_checkpoint: setup was not run on this host (no ${cc_venv}); run 'claude_checkpoint setup' first"
     fi
-    if ! "${cc_venv}/bin/python" -c 'import sys, importlib.metadata as m; sys.exit(0 if m.version("iterm2") == sys.argv[1] else 1)' "$want" 2> /dev/null; then
+    if ! "${cc_venv}/bin/python" -I -c 'import sys, importlib.metadata as m; sys.exit(0 if m.version("iterm2") == sys.argv[1] else 1)' "$want" 2> /dev/null; then
         init_files_die "claude_checkpoint: setup is out of date (${cc_venv} lacks ${cc_iterm2_requirement}); run 'claude_checkpoint setup' again"
     fi
 }
@@ -194,6 +194,18 @@ cc_restore()
             [Yy]*) ;;
             *) init_files_log "claude_checkpoint: nothing restored (name another with 'claude_checkpoint restore FILE'; 'claude_checkpoint show' lists the latest)"; return 0 ;;
         esac
+    fi
+    # A session of the checkpoint can have started while the question waited: check again, with the same --force rule.
+    if (( ask && run )); then
+        local late_rc=0 late=""
+        late="$(cc_py conflicts "$file")" || late_rc=$?
+        if (( late_rc == 10 )); then
+            if (( force )); then
+                init_files_warn "claude_checkpoint: resuming sessions that started while the question waited: ${late//$'\n'/ }"
+            else
+                init_files_die "these checkpointed sessions started while the question waited (use --force to resume them anyway): ${late//$'\n'/ }"
+            fi
+        fi
     fi
     plan="$(cc_py plan "$file")"
     # A session whose credential-looking arguments were left out would restart without them, possibly with a weaker
