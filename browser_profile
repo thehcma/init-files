@@ -423,6 +423,15 @@ elif mode == 'account':
             sys.exit(0)
     sys.exit(1)
 
+elif mode == 'accountmatch':
+    # Prints the profile's account; exits 1 when the list no longer has it, 8 when it is not the expected one
+    # (compared the way the delete editor compares it, so the two checks cannot disagree).
+    for r in profiles(root):
+        if r[0] == sys.argv[3]:
+            print(r[2])
+            sys.exit(0 if clean(r[2]).lower() == clean(sys.argv[4]).lower() else 8)
+    sys.exit(1)
+
 elif mode == 'rename':
     d, name = sys.argv[3], sys.argv[4]
     expect = sys.argv[5] if len(sys.argv) > 5 else ''
@@ -1319,7 +1328,7 @@ bp_cmd_recover()
     bp_lock
     # A flush that failed keeps the note (bp_drop_pending only warns): that is not "settled", so say so and fail.
     if [[ "$had" -eq 1 && -f "$bp_pending" ]]; then
-        init_files_die "the interrupted ${bp_app} delete was settled but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
+        init_files_die "the interrupted ${bp_app} delete was dealt with, but its changes could not be flushed to disk; the recovery note ${bp_pending} is kept. Run recover again"
     fi
     if [[ "$had" -eq 1 ]]; then
         bp_ok "the interrupted ${bp_app} delete is settled"
@@ -1644,13 +1653,12 @@ bp_do_delete()
     if [[ "$bp_expect_delete_set" -eq 1 ]]; then
         # Before anything is moved: the account is read from the list as it is now, after the browser quit.
         local now now_rc=0
-        now="$(bp_py account "$dir")" || now_rc=$?
-        if [[ "$now_rc" -ne 0 ]]; then
-            init_files_warn "${dir} is no longer in the ${bp_app} profile list (it changed while ${bp_app} was closing); nothing was deleted"
-            return 1
-        fi
-        if [[ "$(printf '%s' "$now" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$bp_expect_delete" | tr '[:upper:]' '[:lower:]')" ]]; then
+        now="$(bp_py accountmatch "$dir" "$bp_expect_delete")" || now_rc=$?
+        if [[ "$now_rc" -eq 8 ]]; then
             init_files_warn "${dir} is no longer signed in as ${bp_expect_delete:--} (it is ${now:--} now; it changed while ${bp_app} was closing); nothing was deleted"
+            return 1
+        elif [[ "$now_rc" -ne 0 ]]; then
+            init_files_warn "${dir} is no longer in the ${bp_app} profile list (it changed while ${bp_app} was closing); nothing was deleted"
             return 1
         fi
     fi
@@ -1691,8 +1699,7 @@ bp_do_delete()
         bp_py delete "$dir" || edit_rc=$?
     fi
     if [[ "$edit_rc" -eq 0 ]]; then
-        [[ -z "$dest" ]] || bp_delete_moved=1
-        bp_drop_pending "$bp_root" "$trash"
+        if [[ -n "$dest" ]]; then bp_delete_moved=1; bp_drop_pending "$bp_root" "$trash"; fi
         return 0
     fi
     # The editor failed, but a failure does not say how far it got: it can be killed right after it replaced Local
@@ -1702,13 +1709,14 @@ bp_do_delete()
     listing="$(bp_py list 2> /dev/null)" || listed_rc=$?
     if [[ "$listed_rc" -ne 0 || -z "$listing" ]]; then
         init_files_warn "the ${bp_app} profile list could not be re-read after the edit of ${dir} failed (${bp_root}/Local State); whether it was saved is unknown"
-        [[ -z "$dest" ]] || init_files_warn "its folder is in the Trash: ${dest}"
+        # Nothing was moved and no note exists: there is nothing for recover to settle, and the browser may reopen.
+        [[ -n "$dest" ]] || return 1
+        init_files_warn "its folder is in the Trash: ${dest}"
         return 10
     fi
     if ! printf '%s\n' "$listing" | awk -F'\t' -v d="$dir" '$1 == d { f = 1 } END { exit !f }'; then
         init_files_warn "the edit of the ${bp_app} profile list was interrupted after it was saved; ${dir} is deleted"
-        [[ -z "$dest" ]] || bp_delete_moved=1
-        bp_drop_pending "$bp_root" "$trash"
+        if [[ -n "$dest" ]]; then bp_delete_moved=1; bp_drop_pending "$bp_root" "$trash"; fi
         return 0
     fi
     if [[ "$edit_rc" -eq 8 ]]; then

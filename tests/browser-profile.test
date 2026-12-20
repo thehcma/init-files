@@ -1974,10 +1974,14 @@ if [[ "\$4" == delete ]]; then touch "${work}/delete-failed"; exit 1; fi
 if [[ "\$4" == list && -e "${work}/delete-failed" ]]; then exit 1; fi
 exec "${real_python}" "\$@"
 STUB
+touch "${work}/running"
+: > "${work}/open.log"
 rc=0
 out="$(OSTYPE=darwin25 BROWSER_PROFILE_QUIT_WAIT=1 HOME="$home" PATH="${work}/pystub:${stubs}:${PATH}" "$tool" delete unsure@corp.test --yes 2>&1 < /dev/null)" || rc=$?
 assert_exit_nonzero 'a failed edit with an unreadable list fails the delete' "$rc"
 assert_contains 'it says whether the save happened is unknown' "$out" 'could not be re-read'
+assert_contains 'and names the command that settles it' "$out" 'browser_profile --chrome recover'
+assert_eq 'and the browser is not reopened' "$(last_open)" ''
 if [[ -f "$pend_k" ]]; then pass_case 'the recovery note is kept'; else fail_case 'the recovery note is kept'; fi
 if [[ ! -d "${chrome_root}/Profile 33" ]]; then pass_case 'and the folder is not put back on a guess'; else fail_case 'and the folder is not put back on a guess'; fi
 rm -f "${work}/pystub/python3" "${work}/delete-failed"
@@ -2014,6 +2018,7 @@ assert_exit_nonzero 'recover fails when its changes could not be flushed' "$rc"
 assert_not_contains 'and does not call it settled' "$out" 'is settled'
 assert_contains 'and says the note is kept' "$out" 'recovery note'
 assert_not_contains 'without claiming the delete was undone' "$out" 'was undone'
+assert_not_contains 'or that it was settled' "$out" 'was settled'
 if [[ -f "$pend_k" && -d "${chrome_root}/Profile 35" ]]; then pass_case 'the folder is back and the note stays'; else fail_case 'the folder is back and the note stays'; fi
 rm -f "${work}/pystub/python3" "${work}/delete-failed"
 run recover
