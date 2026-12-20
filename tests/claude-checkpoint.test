@@ -1004,7 +1004,8 @@ section_interactive()
     assert_eq 'an existing 0644 destination is tightened to 0600' "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/perm.json")" 0o600
     # --to must not be the checkpoint being copied (nor a symlink or hard link to it): that would empty it
     local latest_target before
-    latest_target="$(readlink -f "${dir}/ptyhost/latest.json")"
+    # Python, not `readlink -f` (BSD readlink on older macOS has no -f).
+    latest_target="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${dir}/ptyhost/latest.json")"
     before="$(cksum < "$latest_target")"
     for out in "${dir}/ptyhost/latest.json" "$latest_target"; do
         python3 -I "${root}/claude/checkpoint.py" snapshot --to "$out" > /dev/null 2>&1 && rc=0 || rc=$?
