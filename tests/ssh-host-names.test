@@ -18,7 +18,7 @@ readonly root
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for fn in _init_ssh_config_tree _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_completing_destination _init_ssh_wrap_completion; do
+for fn in _init_is_termux _init_ssh_config_tree _init_ssh_tagged _init_ssh_hosts _init_ssh_folded_names _init_ssh_folded_complete _init_ssh_completing_destination _init_ssh_wrap_completion; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -144,5 +144,31 @@ assert_eq 'an inline value -p22 does not eat the next word' "$(fold_case cssh -p
 assert_eq 'only the command after && counts' "$(fold_case true '&&' cssh '')" 'web db'
 assert_eq 'a destination of an earlier command does not count' "$(fold_case ssh host ';' cssh '')" 'web db'
 assert_eq 'an fzf ** trigger is left alone' "$(fold_case cssh 'web**')" 'web web.example.org db'
+
+printf '\n=== on Termux the dotted name is the candidate ===\n'
+saved_ostype="$OSTYPE"
+OSTYPE=linux-android
+assert_eq 'the short name folds into its FQDN' "$(hosts_for t1 $'Host web web.example.org\n    User alice\n')" 'web.example.org '
+assert_eq 'every dotted spelling stays, the short name goes' "$(hosts_for t2 $'Host box box.example.org box.example.net\n')" 'box.example.net box.example.org '
+assert_eq 'unrelated aliases stay on Termux too' "$(hosts_for t3 $'Host web db\n')" 'db web '
+assert_eq 'a negation line is still not folded' "$(hosts_for t4 $'Host web web.example.org !web\n')" 'web web.example.org '
+HOME="${tmp}/home.t5"
+export HOME
+mkdir -p "${HOME}/.ssh/config.d"
+printf 'Host web web.example.org\n' > "${HOME}/.ssh/config.d/x.conf"
+printf 'web ssh-ed25519 AAAA\nweb.example.org ssh-ed25519 AAAA\nother.example.org ssh-ed25519 AAAA\n' > "${HOME}/.ssh/known_hosts"
+assert_eq 'known_hosts does not bring the short name back' "$(_init_ssh_hosts | tr '\n' ' ')" 'other.example.org web.example.org '
+_fake_ssh_complete() { COMPREPLY=(web web.example.org db alice@web alice@web.example.org); }
+complete -F _fake_ssh_complete -o nospace ssh
+_init_ssh_wrap_completion "$(complete -p ssh)" cssh
+COMP_LINE='cssh '
+COMP_POINT=${#COMP_LINE}
+COMP_WORDS=(cssh '')
+COMP_CWORD=1
+COMPREPLY=()
+_init_ssh_folded_complete cssh '' ''
+assert_eq 'the inherited completer drops the short name and keeps the FQDN' "${COMPREPLY[*]}" 'web.example.org db alice@web.example.org'
+OSTYPE="$saved_ostype"
+assert_eq 'off Termux the short name is still the candidate' "$(hosts_for t6 $'Host web web.example.org\n')" 'web '
 
 test_summary
