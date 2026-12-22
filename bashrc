@@ -3826,12 +3826,13 @@ function _init_ssh_config_tree()
 
 # Tagged SSH destinations, one "<tag> <name>" line each, repeats possible: names from the Host lines of
 # ~/.ssh/config (+ config.d) and cleartext names from ~/.ssh/known_hosts[2] (hashed lines are skipped).
-# Tags: K = a candidate; D = a long spelling folded into its short name on the same Host line ("Host web
-# web.example.org"); N = a name on a Host line with a negation, which is never folded. _init_ssh_hosts
-# turns this into the unique list.
+# Tags: K = a candidate; D = a spelling folded away on the same Host line ("Host web web.example.org"):
+# the long spelling off Termux, the short name on Termux (the dotted name resolves without a DNS
+# search domain); N = a name on a Host line with a negation, which is never folded.
+# _init_ssh_hosts turns this into the unique list.
 function _init_ssh_tagged()
 {
-    local f
+    local f prefer_fqdn=0
     local -a config_files=() known_files=()
 
     # The files are read in a subshell-free loop; Include is followed with a cycle guard.
@@ -3847,11 +3848,14 @@ function _init_ssh_tagged()
     )
     [[ -r "${HOME}/.ssh/known_hosts" ]] && known_files+=("${HOME}/.ssh/known_hosts")
     [[ -r "${HOME}/.ssh/known_hosts2" ]] && known_files+=("${HOME}/.ssh/known_hosts2")
+    if declare -F _init_is_termux > /dev/null 2>&1 && _init_is_termux; then
+        prefer_fqdn=1
+    fi
 
     {
         if ((${#config_files[@]})); then
             # BSD/macOS awk: no IGNORECASE; skip pattern/negation tokens.
-            awk '
+            awk -v prefer_fqdn="$prefer_fqdn" '
                 tolower($1) == "host" {
                     n = 0; neg = 0
                     for (i = 2; i <= NF; i++) {
@@ -3860,13 +3864,20 @@ function _init_ssh_tagged()
                         if ($i ~ /[*?]/ || substr($i, 1, 1) == "!") continue
                         names[++n] = $i
                     }
-                    # "Host web web.example.org": the long spelling of a short name on the same line is
-                    # the same machine, so offer one candidate. Unrelated aliases on a line all stay.
+                    # "Host web web.example.org": the two spellings are the same machine, so offer one.
+                    # Off Termux that is the short name; on Termux the dotted name, which resolves
+                    # without a search domain. Unrelated aliases on a line all stay.
                     for (i = 1; i <= n; i++) {
                         dup = 0
                         for (j = 1; j <= n; j++) {
                             # A negation can exclude a name from the block, so such a line is never folded.
-                            if (!neg && j != i && index(names[i], names[j] ".") == 1) { dup = 1; break }
+                            if (neg || j == i) continue
+                            if (prefer_fqdn == 1) {
+                                if (index(names[j], names[i] ".") == 1) { dup = 1; break }
+                            } else if (index(names[i], names[j] ".") == 1) {
+                                dup = 1
+                                break
+                            }
                         }
                         # N = named on a line with a negation: kept even when another line folds it.
                         print (neg ? "N " : (dup ? "D " : "K ")) names[i]
@@ -3903,8 +3914,9 @@ function _init_ssh_tagged()
 function _init_ssh_hosts()
 {
     _init_ssh_tagged | awk '
-        # K = candidate, D = a long spelling folded into a short name on a Host line: it is dropped from
-        # the config names and from known_hosts too, so ssh to the long name does not bring it back.
+        # K = candidate, D = the spelling folded away on a Host line (the long name off Termux, the
+        # short name on Termux): it is dropped from the config names and from known_hosts too, so the
+        # other spelling does not bring it back.
         $1 == "D" { drop[$2] = 1; next }
         $1 == "N" { prot[$2] = 1; keep[$2] = 1; next }
         $1 == "K" { keep[$2] = 1 }
@@ -3912,8 +3924,9 @@ function _init_ssh_hosts()
     ' | LC_ALL=C sort -u
 }
 
-# The long spellings that _init_ssh_hosts folds into a short name (one per line), for the completers that
-# read ~/.ssh/config themselves (bash-completion's _ssh, mosh's) and would otherwise offer both.
+# The spellings that _init_ssh_hosts folds away (one per line): the long name off Termux, the short
+# name on Termux. Completers that read ~/.ssh/config themselves (bash-completion's _ssh, mosh's) would
+# otherwise offer both.
 function _init_ssh_folded_names()
 {
     _init_ssh_tagged | awk '$1 == "D" { drop[$2] = 1 } $1 == "N" { prot[$2] = 1 } END { for (h in drop) if (!(h in prot)) print h }' | LC_ALL=C sort -u
@@ -12409,7 +12422,11 @@ function _init_files_ssh_master_complete()
     fi
     # Every spelling, folded long names included: "web" and "web.example.org" use different master sockets,
     # so the short alias cannot stand in for the recorded destination (the shared picker still folds).
-    if type _init_ssh_tagged > /dev/null 2>&1; then
+    # On Termux the short name does not resolve, so the picker list (dotted names) is the candidate set;
+    # a master already recorded under the short name is still offered from the masters list above.
+    if declare -F _init_is_termux > /dev/null 2>&1 && _init_is_termux && type _init_ssh_hosts > /dev/null 2>&1; then
+        names="$(_init_ssh_hosts 2>/dev/null || true)"
+    elif type _init_ssh_tagged > /dev/null 2>&1; then
         names="$(_init_ssh_tagged 2>/dev/null | awk '{ print $2 }' | LC_ALL=C sort -u || true)"
     elif type _init_ssh_hosts > /dev/null 2>&1; then
         names="$(_init_ssh_hosts 2>/dev/null || true)"

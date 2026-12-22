@@ -551,6 +551,7 @@ init-files runs in [Termux](https://termux.dev) (`OSTYPE=linux-android`) with a 
 | `$PREFIX` instead of `/usr` | Tools resolve from `PATH`; `bash-completion` is also found under `$PREFIX/share`. |
 | One font file | Termux ignores fontconfig and draws with `~/.termux/font.ttf`: `iterm2/install_meslo_nerd_font` installs the Meslo **Mono Regular** face there (a different existing font is kept once as `font.ttf.before-init-files`) and runs `termux-reload-settings`. Provision offers it, and only counts a font the helper marked (`font.ttf.init-files`), never one you chose. |
 | mosh scrolling | `cmsh` adds `--no-init` (when this mosh supports it) on Termux exactly as on the Mac, so the alternate screen is not entered and a wheel/swipe at a prompt scrolls scrollback instead of sending arrow-up. Verified against Termux's mosh 1.4.0; needs `mosh-server` on the remote end. |
+| Host completion | `cssh`, `cesh`, `cmsh` and `cssh_master` complete the dotted Host name (`applepie.house.hcma`) when the same `Host` line also has the short name. The dotted name resolves without a DNS search domain. |
 
 Bootstrap by hand first: `pkg install git curl`. Then follow the normal install; `pkg install fzf bat lsd ripgrep` is what provision offers for the optional tools.
 
@@ -659,7 +660,7 @@ Provision also ensures `Include ~/.ssh/config.d/*.conf` at the top of `~/.ssh/co
 
 ### Host snippet from another git clone (tab completion for LAN machines)
 
-`cssh`, `cmsh` and `cesh` complete every `Host` alias in `~/.ssh/config.d/*.conf`. A name and its own dotted form on the same `Host` line (`Host web web.example.org`) complete as one candidate, the short name, also for `cssh`, `cesh` and `cmsh` when they inherit the ssh or mosh completer; a `Host` line with a negation is never folded; the long spelling still works when typed (`tests/ssh-host-names.test`). When the host list is generated in another repository (for example a private infrastructure repo that renders an ssh snippet from its DHCP and DNS data), point provision at it instead of copying it into the overlay:
+`cssh`, `cmsh` and `cesh` complete every `Host` alias in `~/.ssh/config.d/*.conf`. A name and its own dotted form on the same `Host` line (`Host web web.example.org`) complete as one candidate, the short name, also for `cssh`, `cesh` and `cmsh` when they inherit the ssh or mosh completer; a `Host` line with a negation is never folded; the long spelling still works when typed (`tests/ssh-host-names.test`). On Termux the candidate is the dotted name instead, which resolves without a DNS search domain. `cssh_master` follows the same choice. When the host list is generated in another repository (for example a private infrastructure repo that renders an ssh snippet from its DHCP and DNS data), point provision at it instead of copying it into the overlay:
 
 ```bash
 # <clone-dir>:<path-in-repo>; one line, per host (the hostname scope key of the prompt)
