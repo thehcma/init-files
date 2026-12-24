@@ -98,4 +98,14 @@ gpg_symmetric()
 cryptcat new > /dev/null 2>&1 || true
 assert_eq "no temp dirs left after TERM" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
 
+# gpg_symmetric: under set -e a failing gpg still reaches the agent-error retry.
+eval "$(sed -n '/^function _init_gpg_companion()/,/^}/p;/^function gpg_symmetric()/,/^}/p' "${root}/bashrc")"
+init_files_verify_tool_path() { [[ -x "$1" ]]; }
+fake="$tmp/fakegpg"
+printf '#!/bin/bash\nif [[ ! -f "%s/ok" ]]; then touch "%s/ok"; echo "gpg: problem with the agent: Permission denied" >&2; exit 2; fi\necho fine\n' "$tmp" "$tmp" > "$fake"
+chmod +x "$fake"
+init_tool_gpg="$fake"
+out="$(set -e; gpg_symmetric x 2> /dev/null)"
+assert_eq "agent error retried under set -e" "fine" "$out"
+
 test_summary

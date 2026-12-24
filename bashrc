@@ -6264,22 +6264,42 @@ function gitout()
     gd2 "$(parse_git_branch)" FETCH_HEAD
 }
 
+# Companion gpg tool (gpg-connect-agent, gpgconf): the sibling of the recorded
+# $init_tool_gpg when it passes the shared verifier, else whatever is on PATH.
+function _init_gpg_companion()
+{
+    local name="$1" cand
+
+    if [[ -n "${init_tool_gpg:-}" ]]; then
+        cand="${init_tool_gpg%/*}/$name"
+        if init_files_verify_tool_path "$cand" 2> /dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    fi
+    command -v "$name" 2> /dev/null
+}
+
 # Always prompt; never reuse a cached symmetric passphrase across files.
 # gpg for encrypt/decrypt/cryptcat. Survives a stale or wrong agent/pinentry
 # setup: points the agent at this terminal first (GPG_TTY + updatestartuptty),
 # and if gpg still reports an agent problem, restarts the agent and retries
-# once. gpg's stderr is captured only to detect that case, then replayed.
+# once. gpg's stderr is captured only to detect that case, then replayed; the
+# gpg runs use LC_MESSAGES=C so that detection does not depend on the locale.
 function gpg_symmetric()
 {
-    local tty_path
+    local tty_path connect_bin conf_bin
 
     tty_path="$(tty 2>/dev/null)" && [[ "$tty_path" == /dev/* ]] && export GPG_TTY="$tty_path"
-    gpg-connect-agent updatestartuptty /bye > /dev/null 2>&1 || true
+    connect_bin="$(_init_gpg_companion gpg-connect-agent)" || connect_bin=""
+    conf_bin="$(_init_gpg_companion gpgconf)" || conf_bin=""
+    [[ -z "$connect_bin" ]] || "$connect_bin" updatestartuptty /bye > /dev/null 2>&1 || true
 
     # Subshell: the stderr capture file is removed on exit, Ctrl-C, hangup and
     # TERM without touching the caller's own traps.
     (
         err=""
+        rc=0
         trap '[[ -n "$err" ]] && /bin/rm -f -- "$err"' EXIT
         trap 'exit 130' INT TERM HUP
 
@@ -6289,14 +6309,14 @@ function gpg_symmetric()
             exit $?
         }
 
-        "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err"
-        rc=$?
+        rc=0
+        LC_MESSAGES=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
         if (( rc != 0 )) && grep -q -E 'problem with the agent|agent_genkey failed|can.t connect to .*gpg-agent|No pinentry|Inappropriate ioctl' "$err"; then
             echo "gpg_symmetric: agent problem, restarting gpg-agent and retrying once" >&2
-            gpgconf --kill gpg-agent > /dev/null 2>&1 || true
-            gpg-connect-agent updatestartuptty /bye > /dev/null 2>&1 || true
-            "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err"
-            rc=$?
+            [[ -z "$conf_bin" ]] || "$conf_bin" --kill gpg-agent > /dev/null 2>&1 || true
+            [[ -z "$connect_bin" ]] || "$connect_bin" updatestartuptty /bye > /dev/null 2>&1 || true
+            rc=0
+            LC_MESSAGES=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
         fi
         cat -- "$err" >&2
         exit "$rc"
