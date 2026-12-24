@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# cryptcat() must read both archive schemes: the current one (member is the
+# basename) and the legacy one (old encrypt ran `tar cf $1.tar $1`, so the
+# member is the path as typed). Also a non-tar .crypt, and a clean failure
+# (no temp files left) on a missing file. Uses a throwaway GNUPGHOME.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+if ! command -v gpg > /dev/null 2>&1; then
+    echo "SKIP: gpg not installed"
+    exit 0
+fi
+
+# Keep the tree short: the gpg agent socket path has a length limit.
+tmp="$(mktemp -d /tmp/cryptcat.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+eval "$(sed -n '/^function cryptcat()/,/^}/p' "${root}/bashrc")"
+
+init_tool_gpg="$(command -v gpg)"
+export GNUPGHOME="$tmp/gnupg"
+mkdir -m 700 "$GNUPGHOME"
+export TMPDIR="$tmp/tmpdir"
+mkdir -p "$TMPDIR" "$tmp/work/sub"
+
+gpg_symmetric()
+{
+    "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
+}
+
+seal() { gpg_symmetric --quiet --output "$2" --symmetric -- "$1"; }
+
+cd "$tmp/work"
+
+printf 'new\n' > new
+tar -cf new.tar new
+seal new.tar new.crypt
+assert_eq "current scheme (basename member)" "new" "$(cryptcat new)"
+
+printf 'old\n' > sub/old
+tar -cf old.tar sub/old
+seal old.tar sub/old.crypt
+assert_eq "legacy relative path member" "old" "$(cryptcat sub/old)"
+
+printf 'abs\n' > "$tmp/work/abs"
+tar -cf abs.tar "$tmp/work/abs" 2> /dev/null
+seal abs.tar abs.crypt
+assert_eq "legacy absolute path member" "abs" "$(cryptcat "$tmp/work/abs")"
+
+printf 'plain\n' > plain
+seal plain plain.crypt
+assert_eq "non-tar .crypt printed as is" "plain" "$(cryptcat plain)"
+
+printf 'a\n' > one; printf 'b\n' > two
+tar -cf multi.tar one two
+seal multi.tar multi.crypt
+if cryptcat multi > /dev/null 2>&1; then
+    echo "FAIL: ambiguous archive should fail"; exit 1
+fi
+assert_eq "ambiguous archive fails" "0" "0"
+
+if cryptcat nope > /dev/null 2>&1; then
+    echo "FAIL: missing file should fail"; exit 1
+fi
+assert_eq "no temp dirs left behind" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+
+test_summary
