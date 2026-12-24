@@ -103,6 +103,14 @@ tar -cf nl.tar "$nlname"
 seal nl.tar renamed.crypt
 assert_eq "sole member with a newline in its name" "nl" "$(cryptcat renamed)"
 
+# A renamed archive holding only a symlink is not a regular file: fail, do not
+# print nothing and succeed.
+ln -s target-does-not-matter lonely
+tar -cf ln.tar lonely
+seal ln.tar lnrenamed.crypt
+rc=0; cryptcat lnrenamed > /dev/null 2>&1 || rc=$?
+assert_exit_nonzero "sole symlink member is rejected" "$rc"
+
 # Interrupted run leaves no decrypted temp dir behind. Needs BASHPID (Bash 4+)
 # to signal the cryptcat subshell; Bash 3.2 reports an explicit skip.
 if [[ -n "${BASHPID:-}" ]]; then

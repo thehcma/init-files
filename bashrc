@@ -4385,13 +4385,13 @@ EOF
         done
 
         # Fallback: the archive holds exactly one regular file. Counted on the
-        # plain listing (one escaped line per entry, so a member name holding a
-        # newline still counts once) and extracted without naming it: with a
-        # single regular file, `tar -xO` prints just that file.
+        # verbose plain listing (one escaped line per entry, so a member name
+        # holding a newline still counts once; regular files start with "-", so
+        # a lone symlink or directory does not qualify) and extracted without
+        # naming it: with a single regular file, `tar -xO` prints just that file.
         sole=0
         if [[ -z "$member" ]]; then
-            only_files="$(tar -tf "$tmp_tar" 2>/dev/null | grep -v '/$')"
-            if [[ -n "$only_files" && "$(printf '%s\n' "$only_files" | wc -l | tr -d ' ')" == 1 ]]; then
+            if [[ "$(tar -tvf "$tmp_tar" 2>/dev/null | grep -c '^-')" == 1 ]]; then
                 sole=1
             fi
         fi
