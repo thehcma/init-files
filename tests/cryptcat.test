@@ -73,4 +73,29 @@ if cryptcat nope > /dev/null 2>&1; then
 fi
 assert_eq "no temp dirs left behind" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
 
+# Directory (encrypt accepts one): member "<name>/", contents printed.
+mkdir -p dd; printf 'x\n' > dd/a; printf 'y\n' > dd/b
+tar -cf dd.tar dd
+seal dd.tar dd.crypt
+assert_eq "directory archive prints its files" "x y" "$(cryptcat dd | sort | tr '\n' ' ' | sed 's/ $//')"
+
+# Empty and truncated tars are errors, never raw tar bytes on stdout.
+tar -cf empty.tar -T /dev/null
+seal empty.tar empty.crypt
+assert_eq "empty tar prints nothing" "" "$(cryptcat empty 2> /dev/null || true)"
+rc=0; cryptcat empty > /dev/null 2>&1 || rc=$?
+assert_exit_nonzero "empty tar fails" "$rc"
+head -c 600 new.tar > trunc.tar
+seal trunc.tar trunc.crypt
+assert_eq "truncated tar prints nothing" "" "$(cryptcat trunc 2> /dev/null || true)"
+
+# Interrupted run leaves no decrypted temp dir behind.
+gpg_symmetric()
+{
+    "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
+    kill -TERM "$BASHPID"
+}
+cryptcat new > /dev/null 2>&1 || true
+assert_eq "no temp dirs left after TERM" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+
 test_summary
