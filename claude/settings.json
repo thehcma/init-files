@@ -5,6 +5,20 @@
     "sessionUrl": false
   },
   "includeCoAuthoredBy": false,
+  "permissions": {
+    "allow": [
+      "mcp__blumkin__mail_reply",
+      "mcp__blumkin__mail_draft",
+      "mcp__blumkin__mail_update-draft",
+      "mcp__blumkin__mail_edit-draft",
+      "mcp__blumkin__chat_draft",
+      "mcp__blumkin__chat_edit-draft",
+      "Bash(*/scripts/dev/blumkin * mail reply*)",
+      "Bash(*/scripts/dev/blumkin * mail draft*)",
+      "Bash(*/scripts/dev/blumkin * mail update-draft*)",
+      "Bash(*/scripts/dev/blumkin * chat draft*)"
+    ]
+  },
   "model": "sonnet",
   "availableModels": [
     "sonnet",
@@ -116,20 +130,6 @@
   "theme": "dark",
   "editorMode": "vim",
   "remoteControlAtStartup": true,
-  "permissions": {
-    "allow": [
-      "mcp__blumkin__mail_reply",
-      "mcp__blumkin__mail_draft",
-      "mcp__blumkin__mail_update-draft",
-      "mcp__blumkin__mail_edit-draft",
-      "mcp__blumkin__chat_draft",
-      "mcp__blumkin__chat_edit-draft",
-      "Bash(*/scripts/dev/blumkin * mail reply*)",
-      "Bash(*/scripts/dev/blumkin * mail draft*)",
-      "Bash(*/scripts/dev/blumkin * mail update-draft*)",
-      "Bash(*/scripts/dev/blumkin * chat draft*)"
-    ]
-  },
   "autoMode": {
     "allow": [
       "$defaults",
