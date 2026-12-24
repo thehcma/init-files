@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# cryptcat() must read both archive schemes: the current one (member is the
+# basename) and the legacy one (old encrypt ran `tar cf $1.tar $1`, so the
+# member is the path as typed). Also a non-tar .crypt, and a clean failure
+# (no temp files left) on a missing file. Uses a throwaway GNUPGHOME.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+if ! command -v gpg > /dev/null 2>&1; then
+    echo "SKIP: gpg not installed"
+    exit 0
+fi
+
+# Keep the tree short: the gpg agent socket path has a length limit.
+tmp="$(mktemp -d /tmp/cryptcat.XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+eval "$(sed -n '/^function _init_tar_list()/,/^}/p;/^function cryptcat()/,/^}/p' "${root}/bashrc")"
+
+init_tool_gpg="$(command -v gpg)"
+export GNUPGHOME="$tmp/gnupg"
+mkdir -m 700 "$GNUPGHOME"
+export TMPDIR="$tmp/tmpdir"
+mkdir -p "$TMPDIR" "$tmp/work/sub"
+
+gpg_symmetric()
+{
+    "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
+}
+
+seal() { gpg_symmetric --quiet --output "$2" --symmetric -- "$1"; }
+
+cd "$tmp/work"
+
+printf 'new\n' > new
+tar -cf new.tar new
+seal new.tar new.crypt
+assert_eq "current scheme (basename member)" "new" "$(cryptcat new)"
+
+printf 'old\n' > sub/old
+tar -cf old.tar sub/old
+seal old.tar sub/old.crypt
+assert_eq "legacy relative path member" "old" "$(cryptcat sub/old)"
+
+printf 'abs\n' > "$tmp/work/abs"
+tar -cf abs.tar "$tmp/work/abs" 2> /dev/null
+seal abs.tar abs.crypt
+assert_eq "legacy absolute path member" "abs" "$(cryptcat "$tmp/work/abs")"
+
+printf 'plain\n' > plain
+seal plain plain.crypt
+assert_eq "non-tar .crypt printed as is" "plain" "$(cryptcat plain)"
+
+printf 'a\n' > one; printf 'b\n' > two
+tar -cf multi.tar one two
+seal multi.tar multi.crypt
+if cryptcat multi > /dev/null 2>&1; then
+    echo "FAIL: ambiguous archive should fail"; exit 1
+fi
+assert_eq "ambiguous archive fails" "0" "0"
+
+if cryptcat nope > /dev/null 2>&1; then
+    echo "FAIL: missing file should fail"; exit 1
+fi
+assert_eq "no temp dirs left behind" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+
+# Directory (encrypt accepts one): member "<name>/", contents printed.
+mkdir -p dd; printf 'x\n' > dd/a; printf 'y\n' > dd/b
+tar -cf dd.tar dd
+seal dd.tar dd.crypt
+assert_eq "directory archive prints its files" "x y" "$(cryptcat dd | sort | tr '\n' ' ' | sed 's/ $//')"
+
+# Empty and truncated tars are errors, never raw tar bytes on stdout.
+tar -cf empty.tar -T /dev/null
+seal empty.tar empty.crypt
+assert_eq "empty tar prints nothing" "" "$(cryptcat empty 2> /dev/null || true)"
+rc=0; cryptcat empty > /dev/null 2>&1 || rc=$?
+assert_exit_nonzero "empty tar fails" "$rc"
+head -c 600 new.tar > trunc.tar
+seal trunc.tar trunc.crypt
+assert_eq "truncated tar prints nothing" "" "$(cryptcat trunc 2> /dev/null || true)"
+
+# Directory whose name holds a backslash: GNU tar escapes it in a plain listing.
+mkdir -p 'bs\dir'; printf 'p\n' > 'bs\dir/a'; printf 'q\n' > 'bs\dir/b'
+tar -cf bs.tar 'bs\dir'
+seal bs.tar 'bs\dir.crypt'
+assert_eq "directory with a backslash in its name" "p q" "$(cryptcat 'bs\dir' | sort | tr '\n' ' ' | sed 's/ $//')"
+
+# A renamed archive whose only member has a newline in its name (sole-file fallback).
+nlname="nl
+name"
+printf 'nl\n' > "$nlname"
+tar -cf nl.tar "$nlname"
+seal nl.tar renamed.crypt
+assert_eq "sole member with a newline in its name" "nl" "$(cryptcat renamed)"
+
+# A renamed archive holding only a symlink is not a regular file: fail, do not
+# print nothing and succeed.
+ln -s target-does-not-matter lonely
+tar -cf ln.tar lonely
+seal ln.tar lnrenamed.crypt
+rc=0; cryptcat lnrenamed > /dev/null 2>&1 || rc=$?
+assert_exit_nonzero "sole symlink member is rejected" "$rc"
+
+# Interrupted run leaves no decrypted temp dir behind. Needs BASHPID (Bash 4+)
+# to signal the cryptcat subshell; Bash 3.2 reports an explicit skip.
+if [[ -n "${BASHPID:-}" ]]; then
+    gpg_symmetric()
+    {
+        "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
+        kill -TERM "$BASHPID"
+    }
+    cryptcat new > /dev/null 2>&1 || true
+    assert_eq "no temp dirs left after TERM" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+else
+    echo "SKIP: TERM cleanup test needs BASHPID (Bash 4+)"
+fi
+
+# gpg_symmetric: under set -e a failing gpg still reaches the agent-error retry.
+eval "$(sed -n '/^function _init_gpg_companion()/,/^}/p;/^function gpg_symmetric()/,/^}/p' "${root}/bashrc")"
+init_files_verify_tool_path() { [[ -x "$1" ]]; }
+fake="$tmp/fakegpg"
+printf '#!/bin/bash\nif [[ ! -f "%s/ok" ]]; then touch "%s/ok"; echo "gpg: problem with the agent: Permission denied" >&2; exit 2; fi\necho fine\n' "$tmp" "$tmp" > "$fake"
+chmod +x "$fake"
+init_tool_gpg="$fake"
+out="$(set -e; gpg_symmetric x 2> /dev/null)"
+assert_eq "agent error retried under set -e" "fine" "$out"
+
+test_summary

@@ -4297,10 +4297,17 @@ function createpatch()
     cp "$fn" "$HOME/backup/latestpatch.svndiff"
 }
 
+# Member names of a tar, literally: GNU tar escapes backslashes and control
+# characters in a plain listing, so ask for the literal style first and fall
+# back to the plain listing (bsdtar on macOS has no --quoting-style).
+function _init_tar_list()
+{
+    tar --quoting-style=literal -tf "$1" 2> /dev/null || tar -tf "$1" 2> /dev/null
+}
+
 function cryptcat()
 {
-    local target
-    local target_base
+    local target target_base
 
     case "${1:-}" in
         -h|--help|"")
@@ -4308,6 +4315,9 @@ function cryptcat()
 Usage: cryptcat <name>
 
 Decrypt <name>.crypt to stdout (untar main member).
+Handles current archives (member "<basename>") and legacy ones whose member
+was stored under the path given to the old encrypt (e.g. "tmp/foo"); a
+.crypt that is not a tar is printed as is.
 Example: cryptcat /tmp/foo   # prints contents of /tmp/foo member
 EOF
             [[ -n "${1:-}" ]]
@@ -4322,10 +4332,89 @@ EOF
     target="${1%.crypt}"
     target_base="$(basename -- "$target")"
 
-    # encrypt() in this repo tar'ring uses "$target_base" as the archive member,
-    # so extract that member to stdout on the fly.
-    gpg_symmetric --quiet --decrypt -- "${target}.crypt" \
-        | tar -xOf - "$target_base"
+    # A subshell keeps its cleanup traps off the interactive shell's own, and
+    # the decrypted temp dir is removed on exit, Ctrl-C, hangup and TERM.
+    # Bash 3.2-portable (no mapfile).
+    (
+        tmp_dir=""
+        trap '[[ -n "$tmp_dir" ]] && command rm -rf -- "$tmp_dir"' EXIT
+        trap 'exit 130' INT TERM HUP
+
+        tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/cryptcat.XXXXXX") || {
+            echo "ERROR: cryptcat: could not create temporary directory" >&2
+            tmp_dir=""
+            exit 1
+        }
+        tmp_tar="$tmp_dir/archive"
+
+        gpg_symmetric --quiet --output "$tmp_tar" --decrypt -- "${target}.crypt"
+        if [[ "$?" -ne 0 || ! -f "$tmp_tar" ]]; then
+            echo "ERROR: cryptcat: failure decrypting '${target}.crypt' -- missing file or incorrect password" >&2
+            exit 1
+        fi
+
+        # A "ustar" magic at offset 257 marks a tar, so a damaged one is an
+        # error. Without it, tar still has to list it cleanly (v7 tars, and the
+        # all-zero empty tar) to count as one; anything else is a plain-gpg
+        # payload and is printed unchanged.
+        magic="$(dd if="$tmp_tar" bs=1 skip=257 count=5 2>/dev/null)"
+        if listing="$(_init_tar_list "$tmp_tar")"; then
+            :
+        elif [[ "$magic" == "ustar" ]]; then
+            echo "ERROR: cryptcat: '${target}.crypt' holds a damaged tar archive" >&2
+            exit 1
+        else
+            cat -- "$tmp_tar"
+            exit $?
+        fi
+        if [[ -z "$listing" ]]; then
+            echo "ERROR: cryptcat: '${target}.crypt' holds an empty tar archive" >&2
+            exit 1
+        fi
+
+        # Member name by scheme: new encrypt stores the basename; old encrypt
+        # stored the path as typed (GNU tar strips the leading "/"); some tars
+        # add "./". A directory is stored as "<name>/".
+        member=""
+        for c in "$target_base" "$target" "${target#/}" "${target#./}" "./$target_base" \
+            "$target_base/" "$target/" "${target#/}/" "${target#./}/" "./$target_base/"; do
+            if grep -Fxq -- "$c" <<< "$listing"; then
+                member="$c"
+                break
+            fi
+        done
+
+        # Fallback: the archive holds exactly one regular file. Counted on the
+        # verbose plain listing (one escaped line per entry, so a member name
+        # holding a newline still counts once; regular files start with "-", so
+        # a lone symlink or directory does not qualify) and extracted without
+        # naming it: with a single regular file, `tar -xO` prints just that file.
+        sole=0
+        if [[ -z "$member" ]]; then
+            if [[ "$(tar -tvf "$tmp_tar" 2>/dev/null | grep -c '^-')" == 1 ]]; then
+                sole=1
+            fi
+        fi
+
+        if (( sole )); then
+            tar -xOf "$tmp_tar"
+            exit $?
+        fi
+
+        if [[ -z "$member" ]]; then
+            echo "ERROR: cryptcat: no unambiguous member for '$target_base' in '${target}.crypt'; members:" >&2
+            printf '%s\n' "$listing" | sed 's/^/  /' >&2
+            exit 1
+        fi
+
+        # Member names are literal, not wildcard patterns (a backslash would
+        # otherwise be an escape). --no-wildcards is GNU tar; bsdtar has none.
+        if tar --no-wildcards -tf "$tmp_tar" > /dev/null 2>&1; then
+            tar --no-wildcards -xOf "$tmp_tar" -- "$member"
+        else
+            tar -xOf "$tmp_tar" -- "$member"
+        fi
+    )
 }
 
 # ssh with automatic destination-key re-cache when the agent lifetime has expired.
@@ -6198,10 +6287,64 @@ function gitout()
     gd2 "$(parse_git_branch)" FETCH_HEAD
 }
 
+# Companion gpg tool (gpg-connect-agent, gpgconf): the sibling of the recorded
+# $init_tool_gpg when it passes the shared verifier, else whatever is on PATH.
+function _init_gpg_companion()
+{
+    local name="$1" cand
+
+    if [[ -n "${init_tool_gpg:-}" ]]; then
+        cand="${init_tool_gpg%/*}/$name"
+        if init_files_verify_tool_path "$cand" 2> /dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    fi
+    command -v "$name" 2> /dev/null
+}
+
 # Always prompt; never reuse a cached symmetric passphrase across files.
+# gpg for encrypt/decrypt/cryptcat. Survives a stale or wrong agent/pinentry
+# setup: points the agent at this terminal first (GPG_TTY + updatestartuptty),
+# and if gpg still reports an agent problem, restarts the agent and retries
+# once. gpg's stderr is captured only to detect that case, then replayed; the
+# gpg runs use LC_ALL=C (it overrides any inherited LC_*) so detection does not
+# depend on the locale.
 function gpg_symmetric()
 {
-    "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@"
+    local tty_path connect_bin conf_bin
+
+    tty_path="$(tty 2>/dev/null)" && [[ "$tty_path" == /dev/* ]] && export GPG_TTY="$tty_path"
+    connect_bin="$(_init_gpg_companion gpg-connect-agent)" || connect_bin=""
+    conf_bin="$(_init_gpg_companion gpgconf)" || conf_bin=""
+    [[ -z "$connect_bin" ]] || "$connect_bin" updatestartuptty /bye > /dev/null 2>&1 || true
+
+    # Subshell: the stderr capture file is removed on exit, Ctrl-C, hangup and
+    # TERM without touching the caller's own traps.
+    (
+        err=""
+        rc=0
+        trap '[[ -n "$err" ]] && command rm -f -- "$err"' EXIT
+        trap 'exit 130' INT TERM HUP
+
+        err="$(mktemp "${TMPDIR:-/tmp}/gpg_symmetric.XXXXXX")" || {
+            err=""
+            "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@"
+            exit $?
+        }
+
+        rc=0
+        LC_ALL=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
+        if (( rc != 0 )) && grep -q -E 'problem with the agent|agent_genkey failed|can.t connect to .*gpg-agent|No pinentry|Inappropriate ioctl' "$err"; then
+            echo "gpg_symmetric: agent problem, restarting gpg-agent and retrying once" >&2
+            [[ -z "$conf_bin" ]] || "$conf_bin" --kill gpg-agent > /dev/null 2>&1 || true
+            [[ -z "$connect_bin" ]] || "$connect_bin" updatestartuptty /bye > /dev/null 2>&1 || true
+            rc=0
+            LC_ALL=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
+        fi
+        cat -- "$err" >&2
+        exit "$rc"
+    )
 }
 
 # Track when a background rotate ran (last-rotate stamp) and keep the copy
