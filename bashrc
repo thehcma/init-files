@@ -4370,7 +4370,7 @@ EOF
         member=""
         for c in "$target_base" "$target" "${target#/}" "${target#./}" "./$target_base" \
             "$target_base/" "$target/" "${target#/}/" "${target#./}/" "./$target_base/"; do
-            if printf '%s\n' "$listing" | grep -Fxq -- "$c"; then
+            if grep -Fxq -- "$c" <<< "$listing"; then
                 member="$c"
                 break
             fi
@@ -6285,7 +6285,8 @@ function _init_gpg_companion()
 # setup: points the agent at this terminal first (GPG_TTY + updatestartuptty),
 # and if gpg still reports an agent problem, restarts the agent and retries
 # once. gpg's stderr is captured only to detect that case, then replayed; the
-# gpg runs use LC_MESSAGES=C so that detection does not depend on the locale.
+# gpg runs use LC_ALL=C (it overrides any inherited LC_*) so detection does not
+# depend on the locale.
 function gpg_symmetric()
 {
     local tty_path connect_bin conf_bin
@@ -6310,13 +6311,13 @@ function gpg_symmetric()
         }
 
         rc=0
-        LC_MESSAGES=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
+        LC_ALL=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
         if (( rc != 0 )) && grep -q -E 'problem with the agent|agent_genkey failed|can.t connect to .*gpg-agent|No pinentry|Inappropriate ioctl' "$err"; then
             echo "gpg_symmetric: agent problem, restarting gpg-agent and retrying once" >&2
             [[ -z "$conf_bin" ]] || "$conf_bin" --kill gpg-agent > /dev/null 2>&1 || true
             [[ -z "$connect_bin" ]] || "$connect_bin" updatestartuptty /bye > /dev/null 2>&1 || true
             rc=0
-            LC_MESSAGES=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
+            LC_ALL=C "$init_tool_gpg" --pinentry-mode ask --no-symkey-cache "$@" 2> "$err" || rc=$?
         fi
         cat -- "$err" >&2
         exit "$rc"

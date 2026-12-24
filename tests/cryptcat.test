@@ -89,14 +89,19 @@ head -c 600 new.tar > trunc.tar
 seal trunc.tar trunc.crypt
 assert_eq "truncated tar prints nothing" "" "$(cryptcat trunc 2> /dev/null || true)"
 
-# Interrupted run leaves no decrypted temp dir behind.
-gpg_symmetric()
-{
-    "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
-    kill -TERM "$BASHPID"
-}
-cryptcat new > /dev/null 2>&1 || true
-assert_eq "no temp dirs left after TERM" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+# Interrupted run leaves no decrypted temp dir behind. Needs BASHPID (Bash 4+)
+# to signal the cryptcat subshell; Bash 3.2 reports an explicit skip.
+if [[ -n "${BASHPID:-}" ]]; then
+    gpg_symmetric()
+    {
+        "$init_tool_gpg" --batch --yes --pinentry-mode loopback --passphrase test "$@"
+        kill -TERM "$BASHPID"
+    }
+    cryptcat new > /dev/null 2>&1 || true
+    assert_eq "no temp dirs left after TERM" "0" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')"
+else
+    echo "SKIP: TERM cleanup test needs BASHPID (Bash 4+)"
+fi
 
 # gpg_symmetric: under set -e a failing gpg still reaches the agent-error retry.
 eval "$(sed -n '/^function _init_gpg_companion()/,/^}/p;/^function gpg_symmetric()/,/^}/p' "${root}/bashrc")"
