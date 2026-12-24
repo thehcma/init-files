@@ -4384,12 +4384,21 @@ EOF
             fi
         done
 
-        # Fallback: the archive holds exactly one regular file.
+        # Fallback: the archive holds exactly one regular file. Counted on the
+        # plain listing (one escaped line per entry, so a member name holding a
+        # newline still counts once) and extracted without naming it: with a
+        # single regular file, `tar -xO` prints just that file.
+        sole=0
         if [[ -z "$member" ]]; then
-            only_files="$(printf '%s\n' "$listing" | grep -v '/$')"
+            only_files="$(tar -tf "$tmp_tar" 2>/dev/null | grep -v '/$')"
             if [[ -n "$only_files" && "$(printf '%s\n' "$only_files" | wc -l | tr -d ' ')" == 1 ]]; then
-                member="$only_files"
+                sole=1
             fi
+        fi
+
+        if (( sole )); then
+            tar -xOf "$tmp_tar"
+            exit $?
         fi
 
         if [[ -z "$member" ]]; then
@@ -4398,7 +4407,13 @@ EOF
             exit 1
         fi
 
-        tar -xOf "$tmp_tar" -- "$member"
+        # Member names are literal, not wildcard patterns (a backslash would
+        # otherwise be an escape). --no-wildcards is GNU tar; bsdtar has none.
+        if tar --no-wildcards -tf "$tmp_tar" > /dev/null 2>&1; then
+            tar --no-wildcards -xOf "$tmp_tar" -- "$member"
+        else
+            tar -xOf "$tmp_tar" -- "$member"
+        fi
     )
 }
 

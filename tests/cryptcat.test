@@ -95,6 +95,14 @@ tar -cf bs.tar 'bs\dir'
 seal bs.tar 'bs\dir.crypt'
 assert_eq "directory with a backslash in its name" "p q" "$(cryptcat 'bs\dir' | sort | tr '\n' ' ' | sed 's/ $//')"
 
+# A renamed archive whose only member has a newline in its name (sole-file fallback).
+nlname="nl
+name"
+printf 'nl\n' > "$nlname"
+tar -cf nl.tar "$nlname"
+seal nl.tar renamed.crypt
+assert_eq "sole member with a newline in its name" "nl" "$(cryptcat renamed)"
+
 # Interrupted run leaves no decrypted temp dir behind. Needs BASHPID (Bash 4+)
 # to signal the cryptcat subshell; Bash 3.2 reports an explicit skip.
 if [[ -n "${BASHPID:-}" ]]; then
