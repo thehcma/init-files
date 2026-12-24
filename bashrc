@@ -4297,6 +4297,14 @@ function createpatch()
     cp "$fn" "$HOME/backup/latestpatch.svndiff"
 }
 
+# Member names of a tar, literally: GNU tar escapes backslashes and control
+# characters in a plain listing, so ask for the literal style first and fall
+# back to the plain listing (bsdtar on macOS has no --quoting-style).
+function _init_tar_list()
+{
+    tar --quoting-style=literal -tf "$1" 2> /dev/null || tar -tf "$1" 2> /dev/null
+}
+
 function cryptcat()
 {
     local target target_base
@@ -4329,7 +4337,7 @@ EOF
     # Bash 3.2-portable (no mapfile).
     (
         tmp_dir=""
-        trap '[[ -n "$tmp_dir" ]] && /bin/rm -rf -- "$tmp_dir"' EXIT
+        trap '[[ -n "$tmp_dir" ]] && command rm -rf -- "$tmp_dir"' EXIT
         trap 'exit 130' INT TERM HUP
 
         tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/cryptcat.XXXXXX") || {
@@ -4350,7 +4358,7 @@ EOF
         # all-zero empty tar) to count as one; anything else is a plain-gpg
         # payload and is printed unchanged.
         magic="$(dd if="$tmp_tar" bs=1 skip=257 count=5 2>/dev/null)"
-        if listing="$(tar -tf "$tmp_tar" 2>/dev/null)"; then
+        if listing="$(_init_tar_list "$tmp_tar")"; then
             :
         elif [[ "$magic" == "ustar" ]]; then
             echo "ERROR: cryptcat: '${target}.crypt' holds a damaged tar archive" >&2
@@ -6301,7 +6309,7 @@ function gpg_symmetric()
     (
         err=""
         rc=0
-        trap '[[ -n "$err" ]] && /bin/rm -f -- "$err"' EXIT
+        trap '[[ -n "$err" ]] && command rm -f -- "$err"' EXIT
         trap 'exit 130' INT TERM HUP
 
         err="$(mktemp "${TMPDIR:-/tmp}/gpg_symmetric.XXXXXX")" || {

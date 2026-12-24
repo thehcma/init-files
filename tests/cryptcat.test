@@ -24,7 +24,7 @@ fi
 tmp="$(mktemp -d /tmp/cryptcat.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 
-eval "$(sed -n '/^function cryptcat()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^function _init_tar_list()/,/^}/p;/^function cryptcat()/,/^}/p' "${root}/bashrc")"
 
 init_tool_gpg="$(command -v gpg)"
 export GNUPGHOME="$tmp/gnupg"
@@ -88,6 +88,12 @@ assert_exit_nonzero "empty tar fails" "$rc"
 head -c 600 new.tar > trunc.tar
 seal trunc.tar trunc.crypt
 assert_eq "truncated tar prints nothing" "" "$(cryptcat trunc 2> /dev/null || true)"
+
+# Directory whose name holds a backslash: GNU tar escapes it in a plain listing.
+mkdir -p 'bs\dir'; printf 'p\n' > 'bs\dir/a'; printf 'q\n' > 'bs\dir/b'
+tar -cf bs.tar 'bs\dir'
+seal bs.tar 'bs\dir.crypt'
+assert_eq "directory with a backslash in its name" "p q" "$(cryptcat 'bs\dir' | sort | tr '\n' ' ' | sed 's/ $//')"
 
 # Interrupted run leaves no decrypted temp dir behind. Needs BASHPID (Bash 4+)
 # to signal the cryptcat subshell; Bash 3.2 reports an explicit skip.
