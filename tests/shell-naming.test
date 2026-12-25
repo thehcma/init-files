@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# Naming rule (.cursor/rules/shell-naming.mdc): shell functions and aliases defined in bashrc, lib/* and the
-# root-level scripts use underscores, never hyphens. The only exceptions are the legacy aliases listed below,
-# kept for pre-rename checkpoints and muscle memory. Also checks the detector against sample input.
+# Naming rule (.cursor/rules/shell-naming.mdc): shell functions and aliases defined by bashrc, lib/* and the
+# root-level scripts use underscores, never hyphens. The only exception: the legacy aliases of the marked block
+# in bashrc, kept for pre-rename checkpoints and muscle memory (allowlist below; do not extend).
+#
+# Two layers:
+#  1. runtime (authoritative): source bashrc in a throwaway non-interactive shell and ask bash itself what
+#     it defined (declare -F, alias). That sees conditional, dynamic and quoted definitions alike.
+#  2. static (safety net, deliberately loose): grep for `NAME()`, `function NAME` and `alias NAME=` with a
+#     hyphen, so code gated off on THIS host (another OS, a missing tool) is still looked at. A loose
+#     pattern can over-report (prose that looks like a definition); fix by rewording, never by weakening it.
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -15,113 +22,78 @@ root="$(cd "${script_dir}/.." && pwd)"
 # Legacy hyphenated aliases (the "Legacy hyphenated launcher names" block of bashrc). Do not extend.
 allow=' az-brk-tech claude-bhe claude-brk-commons claude-brk-tech '
 
-# Prints each hyphenated function or alias name defined in the files given, as FILE:LINE:KIND:NAME
-# (KIND is function or alias). Backslash-continued lines are joined first. An alias counts at the
-# start of a line or after a shell operator (`cond && alias x=...`, `; alias ...`, `then alias ...`),
-# with or without `command` / `builtin`; options (`-p`, `--`) are skipped and every NAME=value
-# argument is checked, quoted names and values included.
-hyphenated_names() {
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# --- layer 1: runtime ---------------------------------------------------------------------------------------
+# Prints "function NAME" / "alias NAME" for every hyphenated definition FILE creates when sourced.
+runtime_names() {
+  local home="${work}/home"
+  mkdir -p "$home"
+  HOME="$home" XDG_STATE_HOME="${home}/state" XDG_CONFIG_HOME="${home}/config" XDG_DATA_HOME="${home}/data" \
+    bash --norc --noprofile -c '
+      source "$1" > /dev/null 2>&1 || true
+      declare -F | awk "{print \"function \" \$3}"
+      alias | sed -e "s/^alias //" -e "s/=.*//" -e "s/^/alias /"
+    ' _ "$1" | awk '$2 ~ /-/'
+}
+
+fake_rc="${work}/fake_rc"
+cat > "$fake_rc" <<'RC'
+good_fn() { :; }
+if true; then bad-cond-fn() { :; }; fi
+alias fine=x
+alias bad-al=x
+n="bad-dyn"; alias "$n"=x
+alias -- bad-dd=x
+RC
+got="$(runtime_names "$fake_rc" | sort | paste -sd, -)"
+assert_eq "runtime check sees conditional, dynamic and option-prefixed definitions" "$got" \
+  "alias bad-al,alias bad-dd,alias bad-dyn,function bad-cond-fn"
+
+# --- layer 2: static ----------------------------------------------------------------------------------------
+# Prints FILE:LINE:KIND:NAME for each hyphenated function / alias-looking definition on a non-comment line.
+static_names() {
   awk '
-    function report(kind, name) { printf "%s:%d:%s:%s\n", FILENAME, start, kind, name }
-    # Drops one shell word (quoted pieces included) from the front of s.
-    function skip_value(s) {
-      while (s != "" && s !~ /^[[:space:];&|]/) {
-        if (substr(s, 1, 1) == "\047") { if (match(s, /^\047[^\047]*\047/)) s = substr(s, RLENGTH + 1); else return "" }
-        else if (substr(s, 1, 1) == "\"") { if (match(s, /^"([^"\\]|\\.)*"/)) s = substr(s, RLENGTH + 1); else return "" }
-        else { match(s, /^[^[:space:];&|\047"]+/); s = substr(s, RLENGTH + 1) }
-      }
-      return s
-    }
-    # A string as long as text: c for code, q inside quotes, # in a trailing comment.
-    function mask(text,    i, n, ch, st, prev, out) {
-      n = length(text); st = ""; out = ""; prev = " "
-      for (i = 1; i <= n; i++) {
-        ch = substr(text, i, 1)
-        if (st == "#") { out = out "#"; continue }
-        if (st == "\047") { out = out "q"; if (ch == "\047") st = ""; continue }
-        if (st == "\"") {
-          out = out "q"
-          if (ch == "\\") { i++; out = out "q" } else if (ch == "\"") st = ""
-          continue
-        }
-        if (ch == "\\") { out = out "cc"; i++; prev = "x"; continue }
-        if (ch == "\047" || ch == "\"") { st = ch; out = out "q"; prev = ch; continue }
-        if (ch == "#" && prev ~ /[[:space:];&|(]/) { st = "#"; out = out "#"; continue }
-        out = out "c"; prev = ch
-      }
-      return out
-    }
-    function scan(text,    line, rest, m, base, apos, before) {
-      if (match(text, /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.:+-]*[[:space:]]*\(\)/)) {
-        line = substr(text, RSTART, RLENGTH)
-        sub(/^[[:space:]]*(function[[:space:]]+)?/, "", line)
-        sub(/[[:space:]]*\(\)$/, "", line)
-        if (line ~ /-/) report("function", line)
-      } else if (match(text, /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*/)) {
-        line = substr(text, RSTART, RLENGTH)
-        sub(/^[[:space:]]*function[[:space:]]+/, "", line)
-        if (line ~ /-/) report("function", line)
-      }
-      rest = text; m = mask(text); base = 0
-      while (match(rest, /(^|[;&|{(]|[[:space:]](then|do|else))[[:space:]]*((command|builtin)[[:space:]]+)?alias[[:space:]]/)) {
-        # The keyword must be code, not text inside a string or a comment.
-        apos = base + RSTART + RLENGTH - 6
-        if (substr(m, apos, 1) != "c") { base += RSTART + RLENGTH - 1; rest = substr(rest, RSTART + RLENGTH - 1); continue }
-        base += RSTART + RLENGTH - 1
-        rest = substr(rest, RSTART + RLENGTH - 1)
-        while (1) {
-          if (match(rest, /^[[:space:]]+-[^[:space:]]*/)) { base += RLENGTH; rest = substr(rest, RLENGTH + 1); continue }
-          if (!match(rest, /^[[:space:]]+["\047]?[A-Za-z_][A-Za-z0-9_.:+-]*["\047]?=/)) break
-          line = substr(rest, RSTART, RLENGTH)
-          rest = substr(rest, RSTART + RLENGTH); base += RLENGTH
-          gsub(/[[:space:]"\047=]/, "", line)
-          if (line ~ /-/) report("alias", line)
-          before = length(rest); rest = skip_value(rest); base += before - length(rest)
-        }
-      }
-    }
-    FNR == 1 { buf = ""; joined = 0 }
+    /^[[:space:]]*#/ { next }
     {
-      if (!joined) start = FNR
-      if ($0 ~ /^[[:space:]]*#/ && !joined) next
-      if ($0 ~ /\\$/) { sub(/\\$/, ""); buf = buf $0; joined = 1; next }
-      scan(buf $0); buf = ""; joined = 0
+      rest = $0
+      while (match(rest, /[A-Za-z_][A-Za-z0-9_]*-[A-Za-z0-9_-]*[[:space:]]*\(\)/)) {
+        name = substr(rest, RSTART, RLENGTH); sub(/[[:space:]]*\(\)$/, "", name)
+        printf "%s:%d:function:%s\n", FILENAME, FNR, name
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      rest = $0
+      while (match(rest, /(^|[^A-Za-z0-9_-])function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*-[A-Za-z0-9_-]*/)) {
+        name = substr(rest, RSTART, RLENGTH); sub(/^.*function[[:space:]]+/, "", name)
+        printf "%s:%d:function:%s\n", FILENAME, FNR, name
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      rest = $0
+      while (match(rest, /(^|[^A-Za-z0-9_-])alias[[:space:]]+(-[^[:space:]]*[[:space:]]+)*["\047]?[A-Za-z_][A-Za-z0-9_]*-[A-Za-z0-9_-]*["\047]?=/)) {
+        name = substr(rest, RSTART, RLENGTH); sub(/=$/, "", name); gsub(/["\047]/, "", name); sub(/^.*[[:space:]]/, "", name)
+        printf "%s:%d:alias:%s\n", FILENAME, FNR, name
+        rest = substr(rest, RSTART + RLENGTH)
+      }
     }' "$@"
 }
 
-# The detector itself.
-sample="$(mktemp)"
-trap 'rm -f "$sample"' EXIT
+sample="${work}/sample"
 cat > "$sample" <<'SAMPLE'
-function good_name() { :; }
+good_name() { :; }
 bad-fn() { :; }
-function bad-fn2()
-{
-  :
-}
+if x; then function bad-fn2 { :; }; fi
 alias fine='x'
-alias bad-al='x'
 [[ -n "$x" ]] && alias bad-cond='x'
-if true; then alias bad-then='x'; fi
-alias fine2='x y' bad-second='x'
-alias -p fine3="a b" ok_2='c'; alias bad-after=v
-alias -- bad-dd='x'
-alias -p bad-p='x'
-alias "bad-q"='x'
-alias 'bad-sq'=x
-command alias bad-cmd='x'
-builtin alias bad-bi='x'
-alias ok3='1' \
-  bad-cont='x'
-echo "hint: ; alias text-in-dq='x'" && echo 'a && alias text-in-sq=1'
-true # note; alias text-in-comment='x'
+alias -p "bad-q"='x'
 # function commented-out() { :; }
 # alias commented-al='x'
 SAMPLE
-got="$(hyphenated_names "$sample" | awk -F: '{print $3 ":" $4}' | paste -sd' ' -)"
-assert_eq "detector finds hyphenated functions and (conditional) aliases, ignoring comments and good names" "$got" "function:bad-fn function:bad-fn2 alias:bad-al alias:bad-cond alias:bad-then alias:bad-second alias:bad-after alias:bad-dd alias:bad-p alias:bad-q alias:bad-sq alias:bad-cmd alias:bad-bi alias:bad-cont"
+got="$(static_names "$sample" | awk -F: '{print $3 ":" $4}' | paste -sd' ' -)"
+assert_eq "static check finds hyphenated functions and aliases, skips comment lines" "$got" \
+  "function:bad-fn function:bad-fn2 alias:bad-cond alias:bad-q"
 
-# The repo.
+# --- the repo -----------------------------------------------------------------------------------------------
 files=("${root}/bashrc")
 for f in "${root}"/lib/*; do [[ -f "$f" ]] && files+=("$f"); done
 for f in "${root}"/*; do
@@ -129,7 +101,15 @@ for f in "${root}"/*; do
   head -n1 "$f" | grep -q 'bash' && files+=("$f")
 done
 
-# Only an alias, in bashrc, inside the marked legacy block, may keep a hyphen (and only a listed name).
+# Runtime: no hyphenated function at all; a hyphenated alias only when allowlisted.
+offenders=""
+while read -r kind name; do
+  [[ -n "$name" ]] || continue
+  if [[ "$kind" == alias ]]; then case "$allow" in *" ${name} "*) continue ;; esac; fi
+  offenders+="runtime: ${kind} ${name}"$'\n'
+done < <(runtime_names "${root}/bashrc")
+
+# Static: an alias in bashrc inside the marked legacy block, with an allowlisted name, is the only exemption.
 marker="$(grep -n '^# Legacy hyphenated launcher names' "${root}/bashrc" | head -n1 | cut -d: -f1)"
 block_end="$marker"
 if [[ -n "$marker" ]]; then
@@ -137,15 +117,13 @@ if [[ -n "$marker" ]]; then
     case "$l" in '#'* | alias\ *) block_end=$((block_end + 1)) ;; *) break ;; esac
   done < <(tail -n +"$((marker + 1))" "${root}/bashrc")
 fi
-
-offenders=""
 while IFS=: read -r file line kind name; do
   [[ -n "$name" ]] || continue
   if [[ "$kind" == alias && "$file" == "${root}/bashrc" && -n "$marker" && "$line" -gt "$marker" && "$line" -le "$block_end" ]]; then
     case "$allow" in *" ${name} "*) continue ;; esac
   fi
   offenders+="${file#"${root}"/}:${line}: ${kind} ${name}"$'\n'
-done < <(hyphenated_names "${files[@]}")
+done < <(static_names "${files[@]}")
 
 assert_eq "no hyphenated function or alias names outside the legacy alias block" "$offenders" ""
 
