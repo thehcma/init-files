@@ -9,6 +9,7 @@
 #  2. static (safety net, deliberately loose): grep for `NAME()`, `function NAME` and `alias NAME=` with a
 #     hyphen, so code gated off on THIS host (another OS, a missing tool) is still looked at. A loose
 #     pattern can over-report (prose that looks like a definition); fix by rewording, never by weakening it.
+# shellcheck disable=SC2016  # the bash -c programs are single-quoted on purpose: they expand in the child
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -26,16 +27,22 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # --- layer 1: runtime ---------------------------------------------------------------------------------------
-# Prints "function NAME" / "alias NAME" for every hyphenated definition FILE creates when sourced.
-runtime_names() {
+# Runs bash on the checkout's bashrc (or FILE) in a throwaway HOME, with init_files_dir pointing at this
+# checkout so bashrc sources THIS checkout's lib/* (otherwise it looks under $XDG_DATA_HOME and loads none).
+in_runtime() {
   local home="${work}/home"
   mkdir -p "$home"
   HOME="$home" XDG_STATE_HOME="${home}/state" XDG_CONFIG_HOME="${home}/config" XDG_DATA_HOME="${home}/data" \
-    bash --norc --noprofile -c '
-      source "$1" > /dev/null 2>&1 || true
-      declare -F | awk "{print \"function \" \$3}"
-      alias | sed -e "s/^alias //" -e "s/=.*//" -e "s/^/alias /"
-    ' _ "$1" | awk '$2 ~ /-/'
+    init_files_dir="$root" bash --norc --noprofile -c "$@"
+}
+
+# Prints "function NAME" / "alias NAME" for every hyphenated definition FILE creates when sourced.
+runtime_names() {
+  in_runtime '
+    source "$1" > /dev/null 2>&1 || true
+    declare -F | awk "{print \"function \" \$3}"
+    alias | sed -e "s/^alias //" -e "s/=.*//" -e "s/^/alias /"
+  ' _ "$1" | awk '$2 ~ /-/'
 }
 
 fake_rc="${work}/fake_rc"
@@ -50,6 +57,10 @@ RC
 got="$(runtime_names "$fake_rc" | sort | paste -sd, -)"
 assert_eq "runtime check sees conditional, dynamic and option-prefixed definitions" "$got" \
   "alias bad-al,alias bad-dd,alias bad-dyn,function bad-cond-fn"
+
+# The runtime scan must really load the checkout's libraries (lib/tool_path defines this).
+got="$(in_runtime 'source "$1" > /dev/null 2>&1 || true; type -t init_files_verify_tool_path || echo missing' _ "${root}/bashrc")"
+assert_eq "runtime scan loads the checkout's lib/* (init_files_verify_tool_path is a function)" "$got" "function"
 
 # --- layer 2: static ----------------------------------------------------------------------------------------
 # Prints FILE:LINE:KIND:NAME for each hyphenated function / alias-looking definition on a non-comment line.
