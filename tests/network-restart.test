@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# network_restart + its bashrc wrapper / completion. Hermetic: sudo, networksetup, killall, curl and
+# friends are PATH stubs that log their argv, so nothing touches the real network.
+# shellcheck disable=SC2016  # $1 / $* / $CURL_BODY stay literal: they expand in the stub scripts
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+tool="${root}/network_restart"
+unset NO_COLOR CLICOLOR_FORCE
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+stubs="${work}/stubs"
+log="${work}/log"
+mkdir -p "$stubs"
+: > "$log"
+
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "${stubs}/$1"; chmod +x "${stubs}/$1"; }
+stub uname 'echo Darwin'
+stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"
+stub sleep 'exit 0'
+stub open 'echo "open $*" >> '"$log"
+stub networksetup 'if [ "$1" = -getairportpower ]; then
+  if [ "$2" = en0 ] || [ "$2" = en9 ]; then echo "Wi-Fi Power (en0): On"; else echo "$2 is not a Wi-Fi interface"; exit 1; fi
+  exit 0
+fi
+cat <<X
+Hardware Port: Ethernet Adapter (en3)
+Device: en3
+
+Hardware Port: Wi-Fi
+Device: en0
+X'
+stub curl 'printf "%s\n%s" "$CURL_BODY" "${CURL_CODE:-200}"'
+
+run() { PATH="${stubs}:${PATH}" "$tool" "$@"; }
+
+out="$(run --print)"
+assert_contains "print names the mDNSResponder restart" "$out" '$ sudo killall mDNSResponder'
+assert_contains "print names the configd restart" "$out" '$ sudo killall configd'
+assert_contains "print finds the Wi-Fi device" "$out" 'networksetup -setairportpower en0 off'
+assert_contains "print renews DHCP" "$out" '$ sudo ipconfig set en0 DHCP'
+assert_eq "print runs nothing" "$(cat "$log")" ""
+
+out="$(run --print --no-wifi)"
+if grep -q networksetup <<<"$out"; then fail_case "--no-wifi skips the power cycle"; else pass_case "--no-wifi skips the power cycle"; fi
+
+out="$(run --print --device en9)"
+assert_contains "--device overrides" "$out" 'setairportpower en9 off'
+
+rc=0
+CURL_BODY='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' run > /dev/null || rc=$?
+assert_eq "open internet exits 0" "$rc" "0"
+assert_contains "runs the restart through sudo" "$(cat "$log")" 'sudo killall configd'
+
+rc=0
+CURL_BODY='<html>login</html>' run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "portal exits 3" "$rc" "3"
+assert_contains "--portal opens the page" "$(cat "$log")" 'open http://captive.apple.com'
+
+rc=0
+CURL_BODY='Successfully redirected; please sign in.' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "a portal page that says Success is still a portal" "$rc" "3"
+
+rc=0
+CURL_BODY='<title>Success</title>' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "the marker on a redirect is a portal" "$rc" "3"
+
+rc=0
+CURL_BODY='' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "empty-body redirect is a portal" "$rc" "3"
+
+rc=0
+CURL_BODY='' CURL_CODE=000 run --wait 0 > /dev/null 2>&1 || rc=$?
+assert_eq "no answer exits 4" "$rc" "4"
+
+# Ctrl-C between Wi-Fi off and on must turn it back on (the sleep stub interrupts the script).
+: > "$log"
+stub sleep 'kill -INT "$PPID"; sleep_rc=$?; exit 0'
+rc=0
+CURL_BODY='x' run > /dev/null 2>&1 || rc=$?
+assert_eq "interrupt exits 130" "$rc" "130"
+assert_contains "interrupt restores Wi-Fi" "$(cat "$log")" 'sudo networksetup -setairportpower en0 on'
+stub sleep 'exit 0'
+
+# --wait 1 with no answer: probes inside the budget only, then gives up (exit 4; ~1s, no GNU timeout needed).
+rc=0
+CURL_BODY='' CURL_CODE=000 run --wait 1 > /dev/null 2>&1 || rc=$?
+assert_eq "--wait 1 with no answer ends in exit 4" "$rc" "4"
+
+# A non-Wi-Fi device is refused before any step runs (nothing reset, nothing logged).
+: > "$log"
+rc=0
+err="$(run --device en3 2>&1)" || rc=$?
+assert_eq "non-Wi-Fi --device exits 1" "$rc" "1"
+assert_contains "names the problem" "$err" 'en3 is not a Wi-Fi interface'
+assert_eq "nothing was reset before the refusal" "$(cat "$log")" ""
+
+rc=0
+run --bogus > /dev/null 2>&1 || rc=$?
+assert_eq "unknown argument exits 2" "$rc" "2"
+
+stub uname 'echo Linux'
+rc=0
+run --print > /dev/null 2>&1 || rc=$?
+assert_eq "fails closed off macOS" "$rc" "1"
+stub uname 'echo Darwin'
+
+# Completion: options, and interfaces after --device.
+comp="$(PATH="${stubs}:${PATH}" bash -c '
+  _init_is_darwin() { true; }
+  src="$(sed -n "/^function _init_files_network_restart_complete()/,/^}/p" "$1")"
+  eval "$src"
+  COMP_WORDS=(network_restart --no); COMP_CWORD=1; _init_files_network_restart_complete; echo "A:${COMPREPLY[*]}"
+  COMP_WORDS=(network_restart --device ""); COMP_CWORD=2; _init_files_network_restart_complete; echo "B:${COMPREPLY[*]}"
+' _ "${root}/bashrc")"
+assert_contains "completes options" "$comp" 'A:--no-wifi'
+assert_eq "completes only Wi-Fi devices after --device" "$(grep '^B:' <<<"$comp")" 'B:en0'
+
+test_summary

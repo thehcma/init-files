@@ -7847,6 +7847,34 @@ function mkt()
     time "$init_tool_make" test 2>&1 | tee build.log
 }
 
+# Unstick the macOS network (hotel Wi-Fi): restart mDNSResponder / configd, flush ARP and routes,
+# power-cycle Wi-Fi, renew DHCP, probe for a captive portal (macOS only; see network_restart).
+function network_restart()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/network_restart" "$@"
+}
+
+# Completion for network_restart: the options, and after --device the network interfaces.
+function _init_files_network_restart_complete()
+{
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="" line
+    [[ "$COMP_CWORD" -ge 1 ]] && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    COMPREPLY=()
+    case "$prev" in
+        --device)
+            local devs
+            # Wi-Fi ports only: the command power-cycles Wi-Fi, so another device would fail late.
+            devs="$(networksetup -listallhardwareports 2> /dev/null | awk '
+                /^Hardware Port:/ { wifi = ($0 ~ /Wi-Fi|AirPort/) }
+                wifi && /^Device:/ { print $2 }')"
+            while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "$devs" -- "$cur")
+            return 0
+            ;;
+        --wait) return 0 ;;
+    esac
+    while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "--print --no-wifi --device --portal --wait --help" -- "$cur")
+}
+
 function normalize_version()
 {
     local version
@@ -8769,12 +8797,21 @@ function python3_has_pip()
 
 function python3_meets_minimum()
 {
-    local major minor
+    local major minor version
 
     command -v "$init_tool_python3" > /dev/null 2>&1 || return 1
-    major=$("$init_tool_python3" -c 'import sys; print(sys.version_info[0])' 2> /dev/null || printf 0)
-    minor=$("$init_tool_python3" -c 'import sys; print(sys.version_info[1])' 2> /dev/null || printf 0)
-    (( major > 3 || (major == 3 && minor >= 10) ))
+    # -I -S: skip site / user site / PYTHON* variables, so a half-upgraded site-packages (a brew
+    # upgrade in flight) cannot make the probe fail and read as "Python 0", which the daily
+    # report then cached as "requires Python 3.10+" on a host running 3.15. Fall back to the
+    # --version text, which never imports site either, when -c still fails.
+    version=$("$init_tool_python3" -I -S -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null || true)
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        version=$("$init_tool_python3" --version 2> /dev/null | awk '{print $2}' | cut -d. -f1,2)
+    fi
+    [[ "$version" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+    major="${BASH_REMATCH[1]}"
+    minor="${BASH_REMATCH[2]}"
+    (( 10#$major > 3 || (10#$major == 3 && 10#$minor >= 10) ))
 }
 
 # Resolve starship even when login PATH is incomplete (e.g. brew not yet visible).
@@ -15487,6 +15524,9 @@ if [[ $- == *i* ]]; then
     # Functions, not binaries: bind the profile completer explicitly (macOS only, like the tool).
     if _init_is_darwin && type _init_files_browser_profile_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_browser_profile_complete browser_profile chrome edge
+    fi
+    if _init_is_darwin && type _init_files_network_restart_complete > /dev/null 2>&1; then
+        complete -F _init_files_network_restart_complete network_restart
     fi
     # agent is a bash function wrapping the CLI; bind our completer explicitly.
     if type _init_files_agent_complete > /dev/null 2>&1; then

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# python3_meets_minimum: a python3 whose site import fails (half-upgraded site-packages) must still
+# be judged by its real version, not read as "Python 0" (the cached "[tool updates] pipx requires
+# Python 3.10+" on a 3.15 host).
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# shellcheck disable=SC1090
+eval "$(sed -n '/^function python3_meets_minimum()/,/^}/p' "${root}/bashrc")"
+
+fake_python() { # VERSION MODE(ok|nosite)
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$*" in\n  --version) echo "Python %s";;\n' "$1"
+    if [ "$2" = ok ]; then
+      printf '  *) echo "%s";;\n' "$(awk -F. '{print $1"."$2}' <<<"$1")"
+    else
+      printf '  *) exit 1;;\n'
+    fi
+    printf 'esac\n'
+  } > "${work}/py"
+  chmod +x "${work}/py"
+  init_tool_python3="${work}/py"
+}
+
+check() { # LABEL VERSION MODE WANT
+  local rc=0
+  fake_python "$2" "$3"
+  python3_meets_minimum || rc=$?
+  assert_eq "$1" "$rc" "$4"
+}
+
+check "3.15 works" 3.15.3 ok 0
+check "3.15 with a broken site still passes" 3.15.3 nosite 0
+check "3.10 is the minimum" 3.10.0 ok 0
+check "3.9 is too old" 3.9.6 ok 1
+check "3.9 with a broken site is still too old" 3.9.6 nosite 1
+check "4.0 passes" 4.0.1 ok 0
+
+# shellcheck disable=SC2034  # read by python3_meets_minimum (eval-loaded above)
+init_tool_python3="${work}/missing"
+rc=0
+python3_meets_minimum || rc=$?
+assert_eq "no python3 fails" "$rc" "1"
+
+test_summary

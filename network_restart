@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# network_restart — unstick the network on macOS (hotel / captive-portal Wi-Fi that stops answering):
+# restart the DNS and configuration daemons, flush the ARP and route caches, power-cycle Wi-Fi,
+# renew the DHCP lease, then say whether the internet is reachable or a portal is in the way.
+# macOS only (fails closed elsewhere). Bashrc wrapper `network_restart` calls this script and
+# carries its completion. See README.md ("Network restart").
+set -euo pipefail
+
+nr_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly nr_script_dir
+# shellcheck disable=SC1091
+. "${nr_script_dir}/lib/error"
+
+# Apple's own captive-portal probe: a body of "Success" means the open internet, anything else (or
+# a redirect) means a portal is answering instead.
+readonly nr_probe_url='http://captive.apple.com/hotspot-detect.html'
+
+nr_usage()
+{
+    cat <<'EOF'
+Usage: network_restart [--print] [--no-wifi] [--device DEV] [--portal] [--wait SECONDS]
+
+Restart the macOS network stack when a (hotel) Wi-Fi gets stuck. Steps, in order:
+  1. flush the DNS cache and restart mDNSResponder
+  2. flush the ARP table and the route cache
+  3. restart configd (the network configuration daemon)
+  4. turn Wi-Fi off and on again
+  5. renew the DHCP lease on the Wi-Fi interface
+  6. wait for an address, then probe the internet (Apple's captive-portal check)
+
+  --print          show the commands and run nothing (needs no sudo)
+  --no-wifi        skip the Wi-Fi power cycle (step 4) and its DHCP renewal (step 5)
+  --device DEV     the Wi-Fi interface (default: found with networksetup, usually en0)
+  --portal         open the captive-portal sign-in page when the probe finds a portal
+  --wait SECONDS   how long to wait for an address after the restart (default 20)
+  -h, --help       this text
+
+Needs sudo (asked once, up front). Exit 0: the internet answered; 1: a failure; 3: restarted, but
+a captive portal is in the way (sign in; --portal opens the page); 4: restarted, no address or
+no answer in time.
+EOF
+}
+
+nr_print_only=0
+nr_wifi=1
+nr_portal=0
+nr_wait=20
+nr_device=""
+
+# Prints the command, then runs it with sudo unless --print.
+nr_sudo()
+{
+    printf '$ sudo %s\n' "$*"
+    [[ "$nr_print_only" -eq 1 ]] && return 0
+    sudo "$@"
+}
+
+nr_step()
+{
+    printf '\n▸ %s\n' "$*"
+}
+
+# The device of the Wi-Fi hardware port, empty when the Mac has none.
+nr_find_wifi_device()
+{
+    networksetup -listallhardwareports 2> /dev/null | awk '
+        /^Hardware Port:/ { wifi = ($0 ~ /Wi-Fi|AirPort/) }
+        wifi && /^Device:/ { print $2; exit }'
+}
+
+# Prints the probe result: open | portal | none. A portal often answers with a redirect and an empty
+# body, so the HTTP status counts as well as the body. $1 caps the request, in seconds.
+nr_probe()
+{
+    local out body code lower
+    out="$(curl -s -m "${1:-6}" --max-redirs 0 -w '\n%{http_code}' "$nr_probe_url" 2> /dev/null || true)"
+    body="${out%$'\n'*}"
+    code="${out##*$'\n'}"
+    lower="$(printf '%s' "$body" | tr '[:upper:]' '[:lower:]')"
+    # Open only on a 200 carrying Apple's exact marker: a portal's "Successfully redirected" page,
+    # or a 302 that mentions success, must not pass.
+    if [[ "$code" == 200 && "$lower" == *'<title>success</title>'* ]]; then
+        printf 'open'
+    elif [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
+        printf 'portal'
+    else
+        printf 'none'
+    fi
+}
+
+# Turns Wi-Fi back on if the script stopped (Ctrl-C, a failed step) between off and on.
+nr_wifi_off=0
+nr_cleanup()
+{
+    if [[ "$nr_wifi_off" -eq 1 ]]; then
+        printf '\nrestoring Wi-Fi (%s)\n' "$nr_device" >&2
+        sudo networksetup -setairportpower "$nr_device" on || true
+    fi
+}
+
+nr_parse_args()
+{
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --print) nr_print_only=1 ;;
+            --no-wifi) nr_wifi=0 ;;
+            --portal) nr_portal=1 ;;
+            --device)
+                [[ $# -ge 2 ]] || init_files_die 2 "--device needs an interface name"
+                nr_device="$2"
+                shift
+                ;;
+            --wait)
+                [[ $# -ge 2 ]] || init_files_die 2 "--wait needs a number of seconds"
+                [[ "$2" =~ ^[0-9]{1,4}$ ]] || init_files_die 2 "--wait takes whole seconds (0-9999): $2"
+                nr_wait=$((10#$2))
+                shift
+                ;;
+            -h | --help)
+                nr_usage
+                exit 0
+                ;;
+            *) init_files_die 2 "unknown argument: $1 (see --help)" ;;
+        esac
+        shift
+    done
+    if [[ -n "$nr_device" && ! "$nr_device" =~ ^[A-Za-z][A-Za-z0-9]*$ ]]; then
+        init_files_die 2 "not an interface name: $nr_device"
+    fi
+}
+
+nr_main()
+{
+    nr_parse_args "$@"
+    [[ "$(uname -s)" == Darwin ]] || init_files_die "network_restart is macOS only"
+
+    if [[ "$nr_wifi" -eq 1 && -z "$nr_device" ]]; then
+        nr_device="$(nr_find_wifi_device)"
+        [[ -n "$nr_device" ]] || init_files_die "no Wi-Fi interface found (use --device DEV, or --no-wifi)"
+    fi
+
+    # Before anything is reset: a non-Wi-Fi device would fail at the power cycle, after DNS, routes
+    # and configd were already restarted.
+    if [[ "$nr_wifi" -eq 1 ]] && ! networksetup -getairportpower "$nr_device" 2> /dev/null | grep -q 'Wi-Fi Power'; then
+        init_files_die "${nr_device} is not a Wi-Fi interface (use --device with the Wi-Fi one, or --no-wifi)"
+    fi
+
+    if [[ "$nr_print_only" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        printf 'sudo is needed for the restart steps.\n'
+        sudo -v || init_files_die "sudo failed"
+    fi
+
+    nr_step "DNS: flush the cache, restart mDNSResponder"
+    nr_sudo dscacheutil -flushcache
+    nr_sudo killall mDNSResponder || true
+
+    nr_step "ARP and routes: flush"
+    nr_sudo arp -a -d || true
+    nr_sudo route -n flush || true
+
+    nr_step "configd: restart (launchd brings it back)"
+    nr_sudo killall configd || true
+
+    if [[ "$nr_wifi" -eq 1 ]]; then
+        nr_step "Wi-Fi (${nr_device}): power cycle, renew the lease"
+        if [[ "$nr_print_only" -eq 0 ]]; then
+            trap nr_cleanup EXIT
+            trap 'exit 130' INT TERM
+            nr_wifi_off=1
+        fi
+        nr_sudo networksetup -setairportpower "$nr_device" off
+        [[ "$nr_print_only" -eq 1 ]] || sleep 2
+        nr_sudo networksetup -setairportpower "$nr_device" on
+        nr_wifi_off=0
+        [[ "$nr_print_only" -eq 1 ]] || sleep 3
+        nr_sudo ipconfig set "$nr_device" DHCP
+    fi
+
+    [[ "$nr_print_only" -eq 1 ]] && exit 0
+
+    nr_step "Waiting up to ${nr_wait}s for the network"
+    local deadline=$((SECONDS + nr_wait)) remaining state=none first=1
+    while :; do
+        remaining=$((deadline - SECONDS))
+        # The first probe always runs (--wait 0 still asks once); later ones only inside the budget,
+        # so a response is never read after the deadline.
+        if [[ "$first" -eq 0 && "$remaining" -le 0 ]]; then
+            break
+        fi
+        first=0
+        [[ "$remaining" -ge 1 ]] || remaining=1
+        state="$(nr_probe "$((remaining < 6 ? remaining : 6))")"
+        [[ "$state" == none ]] || break
+        remaining=$((deadline - SECONDS))
+        [[ "$remaining" -gt 0 ]] || break
+        sleep "$((remaining < 2 ? remaining : 2))"
+    done
+
+    case "$state" in
+        open)
+            printf '✓ the internet answers\n'
+            ;;
+        portal)
+            init_files_warn "a captive portal is answering: sign in to the Wi-Fi's page"
+            printf '$ open %s\n' "$nr_probe_url"
+            [[ "$nr_portal" -eq 0 ]] || open "$nr_probe_url" || true
+            exit 3
+            ;;
+        *)
+            init_files_warn "no answer after ${nr_wait}s; try again, or toggle the Wi-Fi network (forget it, rejoin)"
+            exit 4
+            ;;
+    esac
+}
+
+nr_main "$@"
