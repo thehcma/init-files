@@ -21,6 +21,15 @@ allow=' az-brk-tech claude-bhe claude-brk-commons claude-brk-tech '
 hyphenated_names() {
   awk '
     function report(kind, name) { printf "%s:%d:%s:%s\n", FILENAME, FNR, kind, name }
+    # Drops one shell word (quoted pieces included) from the front of s.
+    function skip_value(s) {
+      while (s != "" && s !~ /^[[:space:];&|]/) {
+        if (substr(s, 1, 1) == "\047") { if (match(s, /^\047[^\047]*\047/)) s = substr(s, RLENGTH + 1); else return "" }
+        else if (substr(s, 1, 1) == "\"") { if (match(s, /^"([^"\\]|\\.)*"/)) s = substr(s, RLENGTH + 1); else return "" }
+        else { match(s, /^[^[:space:];&|\047"]+/); s = substr(s, RLENGTH + 1) }
+      }
+      return s
+    }
     /^[[:space:]]*#/ { next }
     {
       if (match($0, /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.:+-]*[[:space:]]*\(\)/)) {
@@ -34,12 +43,17 @@ hyphenated_names() {
         if (line ~ /-/) report("function", line)
       }
       rest = $0
-      while (match(rest, /(^|[;&|{(]|[[:space:]](then|do|else))[[:space:]]*alias[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*=/)) {
-        line = substr(rest, RSTART, RLENGTH)
-        rest = substr(rest, RSTART + RLENGTH)
-        sub(/^.*alias[[:space:]]+/, "", line)
-        sub(/=$/, "", line)
-        if (line ~ /-/) report("alias", line)
+      while (match(rest, /(^|[;&|{(]|[[:space:]](then|do|else))[[:space:]]*alias[[:space:]]/)) {
+        rest = substr(rest, RSTART + RLENGTH - 1)
+        # Every NAME=value argument of the alias command, not only the first.
+        while (match(rest, /^[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*=/)) {
+          line = substr(rest, RSTART, RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH)
+          sub(/^[[:space:]]+/, "", line)
+          sub(/=$/, "", line)
+          if (line ~ /-/) report("alias", line)
+          rest = skip_value(rest)
+        }
       }
     }' "$@"
 }
@@ -58,11 +72,13 @@ alias fine='x'
 alias bad-al='x'
 [[ -n "$x" ]] && alias bad-cond='x'
 if true; then alias bad-then='x'; fi
+alias fine2='x y' bad-second='x'
+alias -p fine3="a b" ok_2='c'; alias bad-after=v
 # function commented-out() { :; }
 # alias commented-al='x'
 SAMPLE
 got="$(hyphenated_names "$sample" | awk -F: '{print $3 ":" $4}' | paste -sd' ' -)"
-assert_eq "detector finds hyphenated functions and (conditional) aliases, ignoring comments and good names" "$got" "function:bad-fn function:bad-fn2 alias:bad-al alias:bad-cond alias:bad-then"
+assert_eq "detector finds hyphenated functions and (conditional) aliases, ignoring comments and good names" "$got" "function:bad-fn function:bad-fn2 alias:bad-al alias:bad-cond alias:bad-then alias:bad-second alias:bad-after"
 
 # The repo.
 files=("${root}/bashrc")
