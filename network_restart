@@ -173,10 +173,16 @@ nr_main()
     [[ "$nr_print_only" -eq 1 ]] && exit 0
 
     nr_step "Waiting up to ${nr_wait}s for the network"
-    local deadline=$((SECONDS + nr_wait)) remaining state=none
+    local deadline=$((SECONDS + nr_wait)) remaining state=none first=1
     while :; do
         remaining=$((deadline - SECONDS))
-        [[ "$remaining" -gt 0 ]] || remaining=1
+        # The first probe always runs (--wait 0 still asks once); later ones only inside the budget,
+        # so a response is never read after the deadline.
+        if [[ "$first" -eq 0 && "$remaining" -le 0 ]]; then
+            break
+        fi
+        first=0
+        [[ "$remaining" -ge 1 ]] || remaining=1
         state="$(nr_probe "$((remaining < 6 ? remaining : 6))")"
         [[ "$state" == none ]] || break
         remaining=$((deadline - SECONDS))

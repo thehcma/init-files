@@ -85,6 +85,11 @@ assert_eq "interrupt exits 130" "$rc" "130"
 assert_contains "interrupt restores Wi-Fi" "$(cat "$log")" 'sudo networksetup -setairportpower en0 on'
 stub sleep 'exit 0'
 
+# --wait 1 with no answer: probes inside the budget only, then gives up (exit 4, no hang).
+rc=0
+CURL_BODY='' CURL_CODE=000 timeout 20 bash -c "PATH='${stubs}:${PATH}' '$tool' --wait 1" > /dev/null 2>&1 || rc=$?
+assert_eq "--wait 1 with no answer ends in exit 4" "$rc" "4"
+
 rc=0
 run --bogus > /dev/null 2>&1 || rc=$?
 assert_eq "unknown argument exits 2" "$rc" "2"
