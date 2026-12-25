@@ -15,27 +15,31 @@ root="$(cd "${script_dir}/.." && pwd)"
 # Legacy hyphenated aliases (the "Legacy hyphenated launcher names" block of bashrc). Do not extend.
 allow=' az-brk-tech claude-bhe claude-brk-commons claude-brk-tech '
 
-# Prints each hyphenated function or alias name defined in the files given, as FILE:LINE:NAME.
+# Prints each hyphenated function or alias name defined in the files given, as FILE:LINE:KIND:NAME
+# (KIND is function or alias). An alias counts at the start of a line or after a shell operator
+# (`cond && alias x=...`, `; alias ...`, `then alias ...`).
 hyphenated_names() {
   awk '
-    function report(name) { printf "%s:%d:%s\n", FILENAME, FNR, name }
+    function report(kind, name) { printf "%s:%d:%s:%s\n", FILENAME, FNR, kind, name }
     /^[[:space:]]*#/ { next }
     {
       if (match($0, /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.:+-]*[[:space:]]*\(\)/)) {
         line = substr($0, RSTART, RLENGTH)
         sub(/^[[:space:]]*(function[[:space:]]+)?/, "", line)
         sub(/[[:space:]]*\(\)$/, "", line)
-        if (line ~ /-/) report(line)
+        if (line ~ /-/) report("function", line)
       } else if (match($0, /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*/)) {
         line = substr($0, RSTART, RLENGTH)
         sub(/^[[:space:]]*function[[:space:]]+/, "", line)
-        if (line ~ /-/) report(line)
+        if (line ~ /-/) report("function", line)
       }
-      if (match($0, /^[[:space:]]*alias[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*=/)) {
-        line = substr($0, RSTART, RLENGTH)
-        sub(/^[[:space:]]*alias[[:space:]]+/, "", line)
+      rest = $0
+      while (match(rest, /(^|[;&|{(]|[[:space:]](then|do|else))[[:space:]]*alias[[:space:]]+[A-Za-z_][A-Za-z0-9_.:+-]*=/)) {
+        line = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        sub(/^.*alias[[:space:]]+/, "", line)
         sub(/=$/, "", line)
-        if (line ~ /-/) report(line)
+        if (line ~ /-/) report("alias", line)
       }
     }' "$@"
 }
@@ -52,10 +56,13 @@ function bad-fn2()
 }
 alias fine='x'
 alias bad-al='x'
+[[ -n "$x" ]] && alias bad-cond='x'
+if true; then alias bad-then='x'; fi
 # function commented-out() { :; }
+# alias commented-al='x'
 SAMPLE
-got="$(hyphenated_names "$sample" | awk -F: '{print $3}' | paste -sd' ' -)"
-assert_eq "detector finds hyphenated functions and aliases, ignoring comments and good names" "$got" "bad-fn bad-fn2 bad-al"
+got="$(hyphenated_names "$sample" | awk -F: '{print $3 ":" $4}' | paste -sd' ' -)"
+assert_eq "detector finds hyphenated functions and (conditional) aliases, ignoring comments and good names" "$got" "function:bad-fn function:bad-fn2 alias:bad-al alias:bad-cond alias:bad-then"
 
 # The repo.
 files=("${root}/bashrc")
@@ -65,14 +72,25 @@ for f in "${root}"/*; do
   head -n1 "$f" | grep -q 'bash' && files+=("$f")
 done
 
+# Only an alias, in bashrc, inside the marked legacy block, may keep a hyphen (and only a listed name).
+marker="$(grep -n '^# Legacy hyphenated launcher names' "${root}/bashrc" | head -n1 | cut -d: -f1)"
+block_end="$marker"
+if [[ -n "$marker" ]]; then
+  while IFS= read -r l; do
+    case "$l" in '#'* | alias\ *) block_end=$((block_end + 1)) ;; *) break ;; esac
+  done < <(tail -n +"$((marker + 1))" "${root}/bashrc")
+fi
+
 offenders=""
-while IFS=: read -r file line name; do
+while IFS=: read -r file line kind name; do
   [[ -n "$name" ]] || continue
-  case "$allow" in *" ${name} "*) continue ;; esac
-  offenders+="${file#"${root}"/}:${line}: ${name}"$'\n'
+  if [[ "$kind" == alias && "$file" == "${root}/bashrc" && -n "$marker" && "$line" -gt "$marker" && "$line" -le "$block_end" ]]; then
+    case "$allow" in *" ${name} "*) continue ;; esac
+  fi
+  offenders+="${file#"${root}"/}:${line}: ${kind} ${name}"$'\n'
 done < <(hyphenated_names "${files[@]}")
 
-assert_eq "no hyphenated function or alias names outside the legacy allowlist" "$offenders" ""
+assert_eq "no hyphenated function or alias names outside the legacy alias block" "$offenders" ""
 
 # The allowlist must not outlive the aliases it covers.
 for name in $allow; do
