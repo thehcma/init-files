@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# network_restart + its bashrc wrapper / completion. Hermetic: sudo, networksetup, killall, curl and
+# friends are PATH stubs that log their argv, so nothing touches the real network.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+tool="${root}/network_restart"
+unset NO_COLOR CLICOLOR_FORCE
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+stubs="${work}/stubs"
+log="${work}/log"
+mkdir -p "$stubs"
+: > "$log"
+
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "${stubs}/$1"; chmod +x "${stubs}/$1"; }
+stub uname 'echo Darwin'
+stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"
+stub sleep 'exit 0'
+stub open 'echo "open $*" >> '"$log"
+stub networksetup 'cat <<X
+Hardware Port: Ethernet Adapter (en3)
+Device: en3
+
+Hardware Port: Wi-Fi
+Device: en0
+X'
+stub curl 'printf "%s" "$CURL_BODY"'
+
+run() { PATH="${stubs}:${PATH}" "$tool" "$@"; }
+
+out="$(run --print)"
+assert_contains "print names the mDNSResponder restart" "$out" '$ sudo killall mDNSResponder'
+assert_contains "print names the configd restart" "$out" '$ sudo killall configd'
+assert_contains "print finds the Wi-Fi device" "$out" 'networksetup -setairportpower en0 off'
+assert_contains "print renews DHCP" "$out" '$ sudo ipconfig set en0 DHCP'
+assert_eq "print runs nothing" "$(cat "$log")" ""
+
+out="$(run --print --no-wifi)"
+if grep -q networksetup <<<"$out"; then fail_case "--no-wifi skips the power cycle"; else pass_case "--no-wifi skips the power cycle"; fi
+
+out="$(run --print --device en9)"
+assert_contains "--device overrides" "$out" 'setairportpower en9 off'
+
+rc=0
+CURL_BODY='<HTML><TITLE>Success</TITLE></HTML>' run > /dev/null || rc=$?
+assert_eq "open internet exits 0" "$rc" "0"
+assert_contains "runs the restart through sudo" "$(cat "$log")" 'sudo killall configd'
+
+rc=0
+CURL_BODY='<html>login</html>' run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "portal exits 3" "$rc" "3"
+assert_contains "--portal opens the page" "$(cat "$log")" 'open http://captive.apple.com'
+
+rc=0
+CURL_BODY='' run --wait 0 > /dev/null 2>&1 || rc=$?
+assert_eq "no answer exits 4" "$rc" "4"
+
+rc=0
+run --bogus > /dev/null 2>&1 || rc=$?
+assert_eq "unknown argument exits 2" "$rc" "2"
+
+stub uname 'echo Linux'
+rc=0
+run --print > /dev/null 2>&1 || rc=$?
+assert_eq "fails closed off macOS" "$rc" "1"
+stub uname 'echo Darwin'
+
+# Completion: options, and interfaces after --device.
+comp="$(PATH="${stubs}:${PATH}" bash -c '
+  _init_is_darwin() { true; }
+  src="$(sed -n "/^function _init_files_network_restart_complete()/,/^}/p" "$1")"
+  eval "$src"
+  COMP_WORDS=(network_restart --no); COMP_CWORD=1; _init_files_network_restart_complete; echo "A:${COMPREPLY[*]}"
+  COMP_WORDS=(network_restart --device ""); COMP_CWORD=2; _init_files_network_restart_complete; echo "B:${COMPREPLY[*]}"
+' _ "${root}/bashrc")"
+assert_contains "completes options" "$comp" 'A:--no-wifi'
+assert_contains "completes devices after --device" "$comp" 'B:en3 en0'
+
+printf '%s passed, %s failed\n' "$pass" "$fail"
+[[ "$fail" -eq 0 ]]

@@ -22,6 +22,7 @@ Canonical interactive **bash** init for macOS (Darwin 21.6+) and Linux (Ubuntu, 
 - [Process: migrate an existing host](#process-migrate-an-existing-host-old-copy--symlink)
 - [SSH control masters](#ssh-control-masters-ssh_master)
 - [Browser profiles](#browser-profiles-chrome-edge-browser_profile)
+- [Network restart](#network-restart-network_restart)
 - [Termux (Android phone)](#termux-android-phone)
 - [Platform notes](#platform-notes)
 - [Private config overlay (SSH)](#private-config-overlay-ssh)
@@ -538,6 +539,19 @@ Quitting is AppleScript first (macOS can refuse it under Automation, and the bro
 **Output** is one line per step (`▸` step, `✓` done, `!` warning, `·` note), labelled fields indented under it, and any command to copy on its own `$` line; the prompts show the default answer in bold, `[Y/n]` or `[y/N]`. Colour is decoration only and appears just on a terminal: `NO_COLOR=1` turns it off, `CLICOLOR_FORCE=1` forces it on (`lib/error` carries the logic, so `ERROR:` / `WARNING:` from every script follow the same rules).
 
 Tests: `tests/browser-profile.test` (fake `Local State` files and stubbed `open` / `osascript` / `pgrep`: nothing starts a browser).
+
+## Network restart (`network_restart`)
+
+macOS only. For a (hotel) Wi-Fi that is connected but dead, `network_restart` does in one go what you would otherwise type by hand: flush the DNS cache and restart `mDNSResponder`, flush the ARP table and routes, restart `configd`, power-cycle Wi-Fi (`networksetup -setairportpower`), renew the DHCP lease (`ipconfig set DEV DHCP`), then wait for an address and probe Apple's captive-portal check.
+
+```bash
+network_restart              # the whole sequence (sudo asked once, up front)
+network_restart --print      # show the commands, run nothing
+network_restart --no-wifi    # skip the Wi-Fi power cycle and DHCP renewal (wired / tethered)
+network_restart --portal     # open the sign-in page when a captive portal answers
+```
+
+Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the interfaces. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
 
 ## Termux (Android phone)
 

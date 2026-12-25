@@ -7847,6 +7847,31 @@ function mkt()
     time "$init_tool_make" test 2>&1 | tee build.log
 }
 
+# Unstick the macOS network (hotel Wi-Fi): restart mDNSResponder / configd, flush ARP and routes,
+# power-cycle Wi-Fi, renew DHCP, probe for a captive portal (macOS only; see network_restart).
+function network_restart()
+{
+    "${init_files_dir:-${XDG_DATA_HOME:-$HOME/.local/share}/init-files}/network_restart" "$@"
+}
+
+# Completion for network_restart: the options, and after --device the network interfaces.
+function _init_files_network_restart_complete()
+{
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="" line
+    [[ "$COMP_CWORD" -ge 1 ]] && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    COMPREPLY=()
+    case "$prev" in
+        --device)
+            local devs
+            devs="$(networksetup -listallhardwareports 2> /dev/null | awk '/^Device:/ { print $2 }')"
+            while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "$devs" -- "$cur")
+            return 0
+            ;;
+        --wait) return 0 ;;
+    esac
+    while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "--print --no-wifi --device --portal --wait --help" -- "$cur")
+}
+
 function normalize_version()
 {
     local version
@@ -15487,6 +15512,9 @@ if [[ $- == *i* ]]; then
     # Functions, not binaries: bind the profile completer explicitly (macOS only, like the tool).
     if _init_is_darwin && type _init_files_browser_profile_complete > /dev/null 2>&1; then
         complete -o default -F _init_files_browser_profile_complete browser_profile chrome edge
+    fi
+    if _init_is_darwin && type _init_files_network_restart_complete > /dev/null 2>&1; then
+        complete -F _init_files_network_restart_complete network_restart
     fi
     # agent is a bash function wrapping the CLI; bind our completer explicitly.
     if type _init_files_agent_complete > /dev/null 2>&1; then
