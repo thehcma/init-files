@@ -3224,7 +3224,7 @@ function _init_files_agent_session_watch()
 }
 
 # Record how this shell launched Claude, so `claude_checkpoint` can restart a session with the same launcher
-# (claude, claude-bhe, claude-brk-commons, claude-brk-tech) and arguments. The file is NUL-separated
+# (claude, claude_bhe, claude_brk_commons, claude_brk_tech) and arguments. The file is NUL-separated
 # (name=value fields, then one arg=value per argument, so any argument survives), keyed by this shell's pid,
 # and removed when the session ends; a record whose shell is gone is ignored by the checkpoint, never trusted.
 # Arguments that look like credentials are not written (only counted).
@@ -3469,7 +3469,7 @@ function _init_files_claude_bhe_run()
     )
 }
 
-function claude-bhe()
+function claude_bhe()
 {
     _init_files_run_session_agent claude _init_files_claude_bhe_run "$@"
 }
@@ -3525,12 +3525,12 @@ function _init_files_claude_brk_commons_run()
 {
     (
         _init_files_claude_clear_env
-        _init_files_load_brk_commons_gateway claude-brk-commons || return 1
+        _init_files_load_brk_commons_gateway claude_brk_commons || return 1
         command claude "$@"
     )
 }
 
-function claude-brk-commons()
+function claude_brk_commons()
 {
     _init_files_run_session_agent claude _init_files_claude_brk_commons_run "$@"
 }
@@ -3580,11 +3580,11 @@ function _init_files_brk_tech_az_guard()
     local label="$1" tenant user
     tenant="$(command az account show --query tenantId -o tsv 2> /dev/null)" || tenant=""
     if [[ -z "$tenant" ]]; then
-        echo "${label}: az is not signed in under ${AZURE_CONFIG_DIR}. Run: az-brk-tech login --tenant ${BRK_TECH_TENANT_ID} --allow-no-subscriptions --use-device-code" >&2
+        echo "${label}: az is not signed in under ${AZURE_CONFIG_DIR}. Run: az_brk_tech login --tenant ${BRK_TECH_TENANT_ID} --allow-no-subscriptions --use-device-code" >&2
         return 1
     fi
     if [[ "$tenant" != "$BRK_TECH_TENANT_ID" ]]; then
-        echo "${label}: az in ${AZURE_CONFIG_DIR} is signed in to tenant ${tenant}, expected ${BRK_TECH_TENANT_ID}; refusing. To recover: az-brk-tech login --tenant ${BRK_TECH_TENANT_ID} --allow-no-subscriptions --use-device-code, or az-brk-tech account set --subscription <a subscription in that tenant>" >&2
+        echo "${label}: az in ${AZURE_CONFIG_DIR} is signed in to tenant ${tenant}, expected ${BRK_TECH_TENANT_ID}; refusing. To recover: az_brk_tech login --tenant ${BRK_TECH_TENANT_ID} --allow-no-subscriptions --use-device-code, or az_brk_tech account set --subscription <a subscription in that tenant>" >&2
         return 1
     fi
     user="$(command az account show --query user.name -o tsv 2> /dev/null)" || user="?"
@@ -3617,7 +3617,7 @@ function _init_files_brk_tech_az_check_subscriptions()
     for sub in ${subs[@]+"${subs[@]}"}; do
         sub_tenant="$(command az account show --subscription "$sub" --query tenantId -o tsv 2> /dev/null)" || sub_tenant=""
         if [[ "$sub_tenant" != "$BRK_TECH_TENANT_ID" ]]; then
-            echo "az-brk-tech: subscription '${sub}' is not in tenant ${BRK_TECH_TENANT_ID} (found '${sub_tenant:-unknown}'); refusing" >&2
+            echo "az_brk_tech: subscription '${sub}' is not in tenant ${BRK_TECH_TENANT_ID} (found '${sub_tenant:-unknown}'); refusing" >&2
             return 1
         fi
     done
@@ -3632,7 +3632,7 @@ function _init_files_brk_tech_az_check_subscriptions()
 function _init_files_az_brk_tech_run()
 {
     (
-        _init_files_brk_tech_az_env az-brk-tech || return 1
+        _init_files_brk_tech_az_env az_brk_tech || return 1
         local guarded=1
         case "${1:-}" in
             login | logout | version | --version | help | --help | -h | "") guarded=0 ;;
@@ -3643,14 +3643,14 @@ function _init_files_az_brk_tech_run()
                 ;;
         esac
         if ((guarded)); then
-            _init_files_brk_tech_az_guard az-brk-tech > /dev/null || return 1
+            _init_files_brk_tech_az_guard az_brk_tech > /dev/null || return 1
             _init_files_brk_tech_az_check_subscriptions "$@" || return 1
         fi
         command az "$@"
     )
 }
 
-function az-brk-tech()
+function az_brk_tech()
 {
     _init_files_az_brk_tech_run "$@"
 }
@@ -3662,15 +3662,15 @@ function _init_files_claude_brk_tech_run()
 {
     (
         _init_files_claude_clear_env
-        _init_files_load_brk_commons_gateway claude-brk-tech || return 1
-        _init_files_brk_tech_az_env claude-brk-tech || return 1
-        who="$(_init_files_brk_tech_az_guard claude-brk-tech)" || return 1
+        _init_files_load_brk_commons_gateway claude_brk_tech || return 1
+        _init_files_brk_tech_az_env claude_brk_tech || return 1
+        who="$(_init_files_brk_tech_az_guard claude_brk_tech)" || return 1
         if [[ ! -d "$BRK_TECH_OPS_DIR" ]]; then
-            echo "claude-brk-tech: ${BRK_TECH_OPS_DIR} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
+            echo "claude_brk_tech: ${BRK_TECH_OPS_DIR} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
             return 1
         fi
         cd "$BRK_TECH_OPS_DIR" || return 1
-        echo "claude-brk-tech: tenant ${who% *}, signed in as ${who#* }, in ${BRK_TECH_OPS_DIR}" >&2
+        echo "claude_brk_tech: tenant ${who% *}, signed in as ${who#* }, in ${BRK_TECH_OPS_DIR}" >&2
         command claude "$@"
     )
 }
@@ -3687,12 +3687,12 @@ function _init_files_brk_tech_ops_dir()
 # The session wrapper watches the session file under the caller's PWD, so the ops directory must be
 # the working directory before it starts, not only inside the runner. The cd happens in a subshell.
 # Every configured path is required to be absolute (the runner reads them again after the cd).
-function claude-brk-tech()
+function claude_brk_tech()
 {
     local ops
-    ops="$(_init_files_brk_tech_ops_dir claude-brk-tech)" || return 1
+    ops="$(_init_files_brk_tech_ops_dir claude_brk_tech)" || return 1
     if [[ ! -d "$ops" ]]; then
-        echo "claude-brk-tech: ${ops} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
+        echo "claude_brk_tech: ${ops} does not exist (clone brk-tech-labs/brk-tech-ops there, or set BRK_TECH_OPS_DIR)" >&2
         return 1
     fi
     (
@@ -15200,6 +15200,13 @@ if [[ -n "$init_tool_aria2c" ]]; then
     alias aria="$init_tool_aria2c --continue=true --max-tries=0 --retry-wait=5 --timeout=60 --split=16 --max-connection-per-server=16 --min-split-size=10M --file-allocation=none --enable-dht=true --seed-time=0"
 fi
 [[ -n "$init_tool_bc" ]] && alias bc="$init_tool_bc -l"
+# Legacy hyphenated launcher names, kept only so checkpoints and muscle memory from before the
+# underscore rename (.cursor/rules/shell-naming.mdc) still work; tests/shell-naming.test allowlists
+# exactly these. Do not add to this list. Remove once no saved checkpoint can name them.
+alias az-brk-tech='az_brk_tech'
+alias claude-bhe='claude_bhe'
+alias claude-brk-commons='claude_brk_commons'
+alias claude-brk-tech='claude_brk_tech'
 alias brpmoff='printf "\e[?2004l"'
 [[ -n "$init_tool_clear" ]] && alias cls="$init_tool_clear"
 [[ -n "$init_tool_colordiff" ]] && alias diff="$init_tool_colordiff"

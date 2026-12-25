@@ -90,13 +90,13 @@ write_record "$$" _init_files_claude_bhe_run --session-id "$id_a" --model opus -
 out="$(python3 "${root}/claude/checkpoint.py" collect --output "${tmp}/a.json" 2>&1)"
 assert_eq 'one live session is found' "$(field "${tmp}/a.json" 'len(d["claude_sessions"])')" '1'
 assert_eq 'the launcher comes from the record, not from the gateway variable' \
-    "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude-bhe'
+    "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude_bhe'
 assert_eq 'and is marked as recorded' "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["launcher"]["source"]')" 'record'
 assert_eq 'the session id and the original session flag are dropped, the other arguments kept' \
     "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["launcher"]["args"]')" "['--model', 'opus', '--add-dir', '/tmp/two words']"
 assert_eq 'the restart command resumes the session with the same launcher and arguments' \
     "$(field "${tmp}/a.json" 'd["claude_sessions"][0]["restart"]["shell_command"]')" \
-    "cd '${tmp}/work dir' && CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR} claude-bhe --model opus --add-dir '/tmp/two words' --resume ${id_a}"
+    "cd '${tmp}/work dir' && CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR} claude_bhe --model opus --add-dir '/tmp/two words' --resume ${id_a}"
 assert_contains 'the summary names the session' "$out" "11111111"
 
 printf '\n=== secrets are never written to the checkpoint ===\n'
@@ -108,8 +108,8 @@ assert_eq 'the checkpoint file is private' "$(stat -c '%a' "${tmp}/a.json" 2> /d
 printf '\n=== without a record the launcher is inferred from the environment ===\n'
 rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
 python3 "${root}/claude/checkpoint.py" collect --output "${tmp}/b.json" > /dev/null 2>&1
-assert_eq 'a gateway variable means claude-brk-commons' \
-    "$(field "${tmp}/b.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude-brk-commons'
+assert_eq 'a gateway variable means claude_brk_commons' \
+    "$(field "${tmp}/b.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude_brk_commons'
 assert_eq 'and it is marked as inferred' "$(field "${tmp}/b.json" 'd["claude_sessions"][0]["launcher"]["source"]')" 'inferred'
 
 kill "$fake_pid" 2> /dev/null || true
@@ -118,8 +118,8 @@ rm -f "${CLAUDE_CONFIG_DIR}"/sessions/*.json
 id_b="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 start_fake "$id_b" AZURE_CONFIG_DIR="${tmp}/azure" BRK_TECH_OPS_DIR="${tmp}/ops" ANTHROPIC_BASE_URL=https://gateway.example
 python3 "${root}/claude/checkpoint.py" collect --output "${tmp}/c.json" > /dev/null 2>&1
-assert_eq 'the brk-tech directories mean claude-brk-tech' \
-    "$(field "${tmp}/c.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude-brk-tech'
+assert_eq 'the brk-tech directories mean claude_brk_tech' \
+    "$(field "${tmp}/c.json" 'd["claude_sessions"][0]["launcher"]["command"]')" 'claude_brk_tech'
 assert_eq 'the two non-secret directories are kept as hints' \
     "$(field "${tmp}/c.json" 'd["claude_sessions"][0]["launcher"]["env_hints"]["BRK_TECH_OPS_DIR"]')" "${tmp}/ops"
 
@@ -174,7 +174,7 @@ got="$(python3 - "${root}/claude/checkpoint.py" << 'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("cp", sys.argv[1])
 cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
-launcher = {"command": "claude-bhe"}
+launcher = {"command": "claude_bhe"}
 sess = {"session_id": "abcdef12-0000-4000-8000-000000000000", "tty": "ttys1", "name": "n", "launcher": launcher}
 orphan = {"session_id": "99999999-0000-4000-8000-000000000000", "tty": "ttys9", "name": "o", "launcher": launcher}
 layout = {"windows": [{"frame": {"x": 1, "y": 2, "w": 3, "h": 4}, "tabs": [{"title": "t", "root": {
@@ -184,7 +184,7 @@ layout = {"windows": [{"frame": {"x": 1, "y": 2, "w": 3, "h": 4}, "tabs": [{"tit
 print("\n".join(cp.render_layout({"claude_sessions": [sess, orphan], "iterm": layout})))
 PY
 )"
-assert_contains 'the tree labels a Claude pane with its session and launcher' "$got" '80x24  claude abcdef12 [claude-bhe] n'
+assert_contains 'the tree labels a Claude pane with its session and launcher' "$got" '80x24  claude abcdef12 [claude_bhe] n'
 assert_contains 'and any other pane with its program and directory' "$got" 'shell (vim) in /x'
 assert_not_contains 'the tree shows no window or tab title' "$got" ' tab 1'
 assert_eq 'the window line is followed straight by the layout' "$(sed -n 2p <<< "$got")" '    side by side:'
@@ -538,11 +538,11 @@ cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
 h = {"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_AZURE_CONFIG_DIR": "/x/az"}
 print(cp.infer_launcher(h))
 print(cp.infer_launcher({"AZURE_CONFIG_DIR": "/x/other"}))
-print(cp.restart_env({"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_OPS_DIR": "/ops"}, "claude-brk-tech"))
+print(cp.restart_env({"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_OPS_DIR": "/ops"}, "claude_brk_tech"))
 print(cp.restart_env({"AZURE_CONFIG_DIR": "/x/az", "BRK_TECH_OPS_DIR": "/ops"}, "claude"))
 PY
 )"
-assert_eq 'AZURE_CONFIG_DIR equal to BRK_TECH_AZURE_CONFIG_DIR reads as claude-brk-tech' "$(sed -n 1p <<< "$got")" 'claude-brk-tech'
+assert_eq 'AZURE_CONFIG_DIR equal to BRK_TECH_AZURE_CONFIG_DIR reads as claude_brk_tech' "$(sed -n 1p <<< "$got")" 'claude_brk_tech'
 assert_eq 'an unrelated inherited AZURE_CONFIG_DIR still reads as claude' "$(sed -n 2p <<< "$got")" 'claude'
 assert_eq 'brk-tech restores its ops dir and azure dir under its input names' "$(sed -n 3p <<< "$got")" "{'BRK_TECH_OPS_DIR': '/ops', 'BRK_TECH_AZURE_CONFIG_DIR': '/x/az'}"
 assert_eq 'other launchers restore neither' "$(sed -n 4p <<< "$got")" '{}'
@@ -618,7 +618,7 @@ cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
 print(cp.infer_launcher({"AZURE_CONFIG_DIR": "/x"}), cp.infer_launcher({"BRK_TECH_OPS_DIR": "/y"}))
 PY
 )"
-assert_eq 'an inherited Azure directory is plain claude, the ops directory is brk-tech' "$got" 'claude claude-brk-tech'
+assert_eq 'an inherited Azure directory is plain claude, the ops directory is brk-tech' "$got" 'claude claude_brk_tech'
 
 printf '\n=== saves never replace each other and never prune the file just published ===\n'
 rm -rf "${INIT_FILES_CLAUDE_CHECKPOINT_DIR}"
@@ -749,7 +749,7 @@ os.environ["INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS"] = "/one:/two"
 print([str(p) for p in cp.claude_dirs()][1:])
 PY
 )"
-assert_eq 'the brk-tech wrapper default Azure directory is a brk-tech hint, a different one is not' "$(sed -n 1p <<< "$got")" 'claude-brk-tech claude'
+assert_eq 'the brk-tech wrapper default Azure directory is a brk-tech hint, a different one is not' "$(sed -n 1p <<< "$got")" 'claude_brk_tech claude'
 assert_eq 'an explicit latest.json is resolved to the timestamped file' "$(sed -n 2p <<< "$got")" 'a.json'
 assert_eq 'extra configuration directories are scanned when the host names them' "$(sed -n 3p <<< "$got")" "['/one', '/two']"
 rm -f "${INIT_FILES_CLAUDE_LAUNCH_DIR}"/*.rec
@@ -782,10 +782,10 @@ got="$(python3 - "${root}/claude/iterm_layout.py" << 'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("il", sys.argv[1])
 il = importlib.util.module_from_spec(spec); spec.loader.exec_module(il)
-print(il.shell_command("cd /w && claude-bhe --resume X"))
+print(il.shell_command("cd /w && claude_bhe --resume X"))
 PY
 )"
-assert_eq 'the typed text starts bash, runs the command, and leaves a bash behind' "$got" "exec bash -ic 'cd /w && claude-bhe --resume X; exec bash -i'"
+assert_eq 'the typed text starts bash, runs the command, and leaves a bash behind' "$got" "exec bash -ic 'cd /w && claude_bhe --resume X; exec bash -i'"
 
 printf '\n=== an interpreter older than 3.8 is refused with a message ===\n'
 printf '#!/bin/sh\nexit 1\n' > "${tmp}/old-python"

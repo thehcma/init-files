@@ -7,7 +7,7 @@ iTerm layout half lives in iterm_layout.py because it needs the `iterm2` package
 A checkpoint is one JSON file (mode 0600) holding, for every live interactive Claude session:
   * its identity and state, read from the session's own file (~/.claude/sessions/<pid>.json): session id, name,
     working directory, idle/busy status, version;
-  * how it was started: the launcher (claude, claude-bhe, claude-brk-commons, claude-brk-tech) and its arguments,
+  * how it was started: the launcher (claude, claude_bhe, claude_brk_commons, claude_brk_tech) and its arguments,
     from the launch record the bashrc wrapper writes (exact), or inferred from the process (marked as such);
   * the shell command that resumes it; and
   * where it sat in iTerm: windows, tabs and the split tree.
@@ -40,9 +40,9 @@ SCHEMA_VERSION = 1
 # The bashrc runner behind each launcher (see _init_files_run_session_agent). The launch record stores the runner
 # name; the launcher is the interactive command that restart types.
 LAUNCHER_BY_RUNNER = {
-    "_init_files_claude_bhe_run": "claude-bhe",
-    "_init_files_claude_brk_commons_run": "claude-brk-commons",
-    "_init_files_claude_brk_tech_run": "claude-brk-tech",
+    "_init_files_claude_bhe_run": "claude_bhe",
+    "_init_files_claude_brk_commons_run": "claude_brk_commons",
+    "_init_files_claude_brk_tech_run": "claude_brk_tech",
     "_init_files_claude_run": "claude",
 }
 LAUNCHERS = frozenset(LAUNCHER_BY_RUNNER.values())
@@ -303,8 +303,8 @@ def proc_env_hints(pid: int) -> dict[str, Any]:
 def infer_launcher(hints: dict[str, Any]) -> str:
     """Best guess from the environment alone, used only when there is no launch record.
 
-    claude-brk-tech sets AZURE_CONFIG_DIR / BRK_TECH_OPS_DIR on top of the gateway; claude-brk-commons only the gateway;
-    claude-bhe and plain `claude` leave no trace (claude-bhe just clears variables), so those read as `claude`."""
+    claude_brk_tech sets AZURE_CONFIG_DIR / BRK_TECH_OPS_DIR on top of the gateway; claude_brk_commons only the gateway;
+    claude_bhe and plain `claude` leave no trace (claude_bhe just clears variables), so those read as `claude`."""
     # BRK_TECH_OPS_DIR is the wrapper's own, and so is an AZURE_CONFIG_DIR that is the wrapper's default
     # (~/.azure-brktech) or BRK_TECH_AZURE_CONFIG_DIR; a different AZURE_CONFIG_DIR alone can be inherited by a plain
     # `claude`, so it does not count.
@@ -314,9 +314,9 @@ def infer_launcher(hints: dict[str, Any]) -> str:
         "BRK_TECH_OPS_DIR" in hints
         or (isinstance(azure, str) and (Path(azure).name == ".azure-brktech" or (isinstance(own, str) and azure == own)))
     ):
-        return "claude-brk-tech"
+        return "claude_brk_tech"
     if "ANTHROPIC_BASE_URL" in hints:
-        return "claude-brk-commons"
+        return "claude_brk_commons"
     return "claude"
 
 
@@ -380,14 +380,14 @@ VARIADIC_FLAGS = frozenset({
 
 
 def restart_env(hints: dict[str, Any], launcher: str = "claude") -> dict[str, str]:
-    """The non-secret variables a resume needs. claude-brk-tech reads its own inputs (BRK_TECH_OPS_DIR, and
+    """The non-secret variables a resume needs. claude_brk_tech reads its own inputs (BRK_TECH_OPS_DIR, and
     BRK_TECH_AZURE_CONFIG_DIR, which it exports as AZURE_CONFIG_DIR), so the running session's values go back under
     those names: otherwise the wrapper picks its defaults and its own `cd` overrides the saved working directory."""
     env: dict[str, str] = {}
     value = hints.get("CLAUDE_CONFIG_DIR")
     if isinstance(value, str) and value:
         env["CLAUDE_CONFIG_DIR"] = value
-    if launcher == "claude-brk-tech":
+    if launcher == "claude_brk_tech":
         ops = hints.get("BRK_TECH_OPS_DIR")
         if isinstance(ops, str) and ops:
             env["BRK_TECH_OPS_DIR"] = ops
@@ -557,7 +557,8 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
     record = launch_record_for(pid, records)
     hints = proc_env_hints(pid)
     if record is not None:
-        launcher = LAUNCHER_BY_RUNNER.get(str(record.get("runner")), str(record.get("launcher") or "claude"))
+        # A launch record written before the underscore rename names the launcher with hyphens.
+        launcher = LAUNCHER_BY_RUNNER.get(str(record.get("runner")), str(record.get("launcher") or "claude").replace("-", "_"))
         source = "record"
         argv = [str(a) for a in record.get("args", [])]
         cwd = record.get("cwd") or cwd

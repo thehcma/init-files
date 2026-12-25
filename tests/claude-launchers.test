@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-bhe, claude-brk-commons, claude-brk-tech and az-brk-tech launch Claude Code with the right model environment, in a throwaway
+# claude_bhe, claude_brk_commons, claude_brk_tech and az_brk_tech launch Claude Code with the right model environment, in a throwaway
 # HOME with a fake `claude` that prints what it sees (never the real CLI, never the real gateway file).
 set -euo pipefail
 
@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Pull just the launcher functions out of bashrc so the test never sources the whole file.
 for fn in _init_files_claude_clear_env _init_files_claude_bhe_run _init_files_check_env_file \
     _init_files_load_brk_commons_gateway _init_files_claude_brk_commons_run _init_files_brk_tech_az_env \
-    _init_files_brk_tech_az_guard _init_files_brk_tech_az_check_subscriptions _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir claude-brk-tech; do
+    _init_files_brk_tech_az_guard _init_files_brk_tech_az_check_subscriptions _init_files_az_brk_tech_run _init_files_claude_brk_tech_run _init_files_brk_tech_ops_dir claude_brk_tech; do
     eval "$(sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc")"
 done
 
@@ -73,7 +73,7 @@ write_env()
     chmod 600 "$file"
 }
 
-printf '\n=== claude-brk-commons maps the opus alias to the gateway id ===\n'
+printf '\n=== claude_brk_commons maps the opus alias to the gateway id ===\n'
 write_env "${tmp}/gateway.env" \
     'ANTHROPIC_BASE_URL=https://gateway.example.test' \
     'ANTHROPIC_AUTH_TOKEN=test-token' \
@@ -116,7 +116,7 @@ assert_contains 'the launcher exits non-zero' "rc=${bad_rc}" 'rc=1'
 assert_contains 'the refusal names the missing variables' "$bad_out" 'ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN missing'
 assert_not_contains 'claude never ran' "$bad_out" 'args='
 
-printf '\n=== claude-bhe drops every gateway and model override ===\n'
+printf '\n=== claude_bhe drops every gateway and model override ===\n'
 # Exported in a subshell: unsetting a variable that a function-call prefix assignment set would expose
 # the outer value (bash scopes prefix assignments to the call), which is not how the real shell behaves.
 bhe_run()
@@ -132,7 +132,7 @@ assert_contains 'the gateway URL is dropped' "$out" 'base_url=<unset>'
 assert_contains 'the opus mapping is dropped' "$out" 'opus=<unset>'
 assert_contains 'the sonnet mapping is dropped' "$out" 'sonnet=<unset>'
 
-printf '\n=== claude-brk-tech: gateway backend, BRK Tech az dir, tenant guard ===\n'
+printf '\n=== claude_brk_tech: gateway backend, BRK Tech az dir, tenant guard ===\n'
 mkdir -p "${tmp}/ops"
 write_env "${tmp}/brktech.env" 'BRK_TECH_TENANT_ID=tenant-tech' "BRK_TECH_OPS_DIR=${tmp}/ops" "BRK_TECH_AZURE_CONFIG_DIR=${tmp}/azdir"
 tech_run()
@@ -157,7 +157,7 @@ assert_not_contains 'claude never ran for the wrong tenant' "$out" 'args='
 out_rc=0
 out="$(FAKE_AZ_TENANT='' tech_run)" || out_rc=$?
 assert_contains 'no az login makes the launcher exit non-zero' "rc=${out_rc}" 'rc=1'
-assert_contains 'the refusal says how to log in' "$out" 'az-brk-tech login'
+assert_contains 'the refusal says how to log in' "$out" 'az_brk_tech login'
 
 write_env "${tmp}/brktech-notenant.env" 'BRK_TECH_OPS_DIR=/nonexistent'
 nt_rc=0
@@ -180,7 +180,7 @@ out="$(stale_az_run)"
 assert_contains 'an inherited AZURE_CONFIG_DIR is replaced' "$out" "azdir=${tmp}/azdir"
 assert_contains 'inherited tenant, subscription and client variables are dropped' "$out" 'azenv=|||'
 
-printf '\n=== az-brk-tech ===\n'
+printf '\n=== az_brk_tech ===\n'
 az_tech()
 {
     BRK_TECH_AZURE_ENV="${tmp}/brktech.env" _init_files_az_brk_tech_run "$@" 2>&1
@@ -199,13 +199,13 @@ assert_contains 'and still in the BRK Tech config dir' "$out" "az-dir=${tmp}/azd
 # Called directly (not inside $(...)): the function's own subshell is what keeps the shell clean.
 unset AZURE_CONFIG_DIR AZURE_TENANT_ID
 FAKE_AZ_TENANT=tenant-tech BRK_TECH_AZURE_ENV="${tmp}/brktech.env" _init_files_az_brk_tech_run group list > /dev/null 2>&1
-assert_contains 'az-brk-tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
+assert_contains 'az_brk_tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
 cwd_before="$(pwd -P)"
 BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" BRK_TECH_AZURE_ENV="${tmp}/brktech.env" FAKE_AZ_TENANT=tenant-tech _init_files_claude_brk_tech_run > /dev/null 2>&1
-assert_contains 'claude-brk-tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
-assert_contains 'claude-brk-tech does not change the shell directory' "cwd=$(pwd -P)" "cwd=${cwd_before}"
+assert_contains 'claude_brk_tech does not leak AZURE_CONFIG_DIR into the shell' "azdir=${AZURE_CONFIG_DIR:-<unset>}" 'azdir=<unset>'
+assert_contains 'claude_brk_tech does not change the shell directory' "cwd=$(pwd -P)" "cwd=${cwd_before}"
 
-printf '\n=== az-brk-tech refuses a subscription from another tenant ===\n'
+printf '\n=== az_brk_tech refuses a subscription from another tenant ===\n'
 sub_rc=0
 out="$(FAKE_AZ_TENANT=tenant-tech FAKE_AZ_OTHER_SUB=sub-other az_tech group delete --name x --subscription sub-other)" || sub_rc=$?
 assert_contains 'a foreign --subscription is refused' "$out" "subscription 'sub-other' is not in tenant tenant-tech"
@@ -281,10 +281,10 @@ out="$(FAKE_AZ_TENANT=tenant-other BRK_TECH_TENANT_ID=tenant-other BRK_TECH_AZUR
 assert_contains 'a tenant id from a call prefix is not accepted' "$out" 'BRK_TECH_TENANT_ID missing'
 assert_contains 'with a non-zero exit' "rc=${pre_rc}" 'rc=1'
 
-printf '\n=== the public claude-brk-tech function ===\n'
+printf '\n=== the public claude_brk_tech function ===\n'
 pub_run()
 {
-    BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" FAKE_AZ_TENANT=tenant-tech claude-brk-tech "$@" 2>&1
+    BRK_COMMONS_LLM_GATEWAY_ENV="${tmp}/gateway.env" FAKE_AZ_TENANT=tenant-tech claude_brk_tech "$@" 2>&1
 }
 ops_real="$(cd "${tmp}/ops" && pwd -P)"
 out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run -p)"
@@ -303,7 +303,7 @@ write_env "${tmp}/brktech-rel-az.env" 'BRK_TECH_TENANT_ID=tenant-tech' "BRK_TECH
 out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-rel-az.env" pub_run)" || true
 assert_contains 'a relative BRK_TECH_AZURE_CONFIG_DIR is refused' "$out" 'must be absolute paths'
 rel_gw_rc=0
-out="$(cd "${tmp}" && BRK_COMMONS_LLM_GATEWAY_ENV=gateway.env BRK_TECH_AZURE_ENV="${tmp}/brktech.env" FAKE_AZ_TENANT=tenant-tech claude-brk-tech 2>&1)" || rel_gw_rc=$?
+out="$(cd "${tmp}" && BRK_COMMONS_LLM_GATEWAY_ENV=gateway.env BRK_TECH_AZURE_ENV="${tmp}/brktech.env" FAKE_AZ_TENANT=tenant-tech claude_brk_tech 2>&1)" || rel_gw_rc=$?
 assert_contains 'a relative BRK_COMMONS_LLM_GATEWAY_ENV is refused' "$out" 'must be an absolute path'
 assert_contains 'with a non-zero exit' "rc=${rel_gw_rc}" 'rc=1'
 assert_not_contains 'claude never ran' "$out" 'args='
@@ -312,10 +312,10 @@ out="$(cd "${tmp}" && BRK_TECH_AZURE_ENV="${tmp}/brktech-noops.env" pub_run)" ||
 assert_contains 'a missing ops clone is refused by the public function' "$out" 'no-such-dir does not exist'
 assert_contains 'with a non-zero exit' "rc=${pub_rc}" 'rc=1'
 assert_not_contains 'the wrapper never started' "$out" 'wrapper-cwd='
-# Checked inside the subshell, after pub_run: a regression that drops claude-brk-tech's own subshell would
+# Checked inside the subshell, after pub_run: a regression that drops claude_brk_tech's own subshell would
 # leave this directory changed, which a check outside the subshell cannot see.
 inner_cwd="$(cd "${tmp}" && before="$(pwd -P)" && BRK_TECH_AZURE_ENV="${tmp}/brktech.env" pub_run > /dev/null; printf 'before=%s after=%s' "$before" "$(pwd -P)")"
-assert_contains 'claude-brk-tech leaves the caller directory unchanged' "$inner_cwd" "after=$(cd "${tmp}" && pwd -P)"
+assert_contains 'claude_brk_tech leaves the caller directory unchanged' "$inner_cwd" "after=$(cd "${tmp}" && pwd -P)"
 assert_contains 'and the directory was the caller one before' "$inner_cwd" "before=$(cd "${tmp}" && pwd -P)"
 
 test_summary
