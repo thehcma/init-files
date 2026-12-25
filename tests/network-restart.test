@@ -33,7 +33,7 @@ Device: en3
 Hardware Port: Wi-Fi
 Device: en0
 X'
-stub curl 'printf "%s" "$CURL_BODY"'
+stub curl 'printf "%s\n%s" "$CURL_BODY" "${CURL_CODE:-200}"'
 
 run() { PATH="${stubs}:${PATH}" "$tool" "$@"; }
 
@@ -61,8 +61,21 @@ assert_eq "portal exits 3" "$rc" "3"
 assert_contains "--portal opens the page" "$(cat "$log")" 'open http://captive.apple.com'
 
 rc=0
-CURL_BODY='' run --wait 0 > /dev/null 2>&1 || rc=$?
+CURL_BODY='' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "empty-body redirect is a portal" "$rc" "3"
+
+rc=0
+CURL_BODY='' CURL_CODE=000 run --wait 0 > /dev/null 2>&1 || rc=$?
 assert_eq "no answer exits 4" "$rc" "4"
+
+# Ctrl-C between Wi-Fi off and on must turn it back on (the sleep stub interrupts the script).
+: > "$log"
+stub sleep 'kill -INT "$PPID"; sleep_rc=$?; exit 0'
+rc=0
+CURL_BODY='x' run > /dev/null 2>&1 || rc=$?
+assert_eq "interrupt exits 130" "$rc" "130"
+assert_contains "interrupt restores Wi-Fi" "$(cat "$log")" 'sudo networksetup -setairportpower en0 on'
+stub sleep 'exit 0'
 
 rc=0
 run --bogus > /dev/null 2>&1 || rc=$?

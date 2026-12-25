@@ -68,17 +68,30 @@ nr_find_wifi_device()
         wifi && /^Device:/ { print $2; exit }'
 }
 
-# Prints the probe result: open | portal | none.
+# Prints the probe result: open | portal | none. A portal often answers with a redirect and an empty
+# body, so the HTTP status counts as well as the body. $1 caps the request, in seconds.
 nr_probe()
 {
-    local body
-    body="$(curl -s -m 6 --max-redirs 0 "$nr_probe_url" 2> /dev/null || true)"
+    local out body code
+    out="$(curl -s -m "${1:-6}" --max-redirs 0 -w '\n%{http_code}' "$nr_probe_url" 2> /dev/null || true)"
+    body="${out%$'\n'*}"
+    code="${out##*$'\n'}"
     if [[ "$body" == *Success* ]]; then
         printf 'open'
-    elif [[ -n "$body" ]]; then
+    elif [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
         printf 'portal'
     else
         printf 'none'
+    fi
+}
+
+# Turns Wi-Fi back on if the script stopped (Ctrl-C, a failed step) between off and on.
+nr_wifi_off=0
+nr_cleanup()
+{
+    if [[ "$nr_wifi_off" -eq 1 ]]; then
+        printf '\nrestoring Wi-Fi (%s)\n' "$nr_device" >&2
+        sudo networksetup -setairportpower "$nr_device" on || true
     fi
 }
 
@@ -141,9 +154,15 @@ nr_main()
 
     if [[ "$nr_wifi" -eq 1 ]]; then
         nr_step "Wi-Fi (${nr_device}): power cycle, renew the lease"
+        if [[ "$nr_print_only" -eq 0 ]]; then
+            trap nr_cleanup EXIT
+            trap 'exit 130' INT TERM
+            nr_wifi_off=1
+        fi
         nr_sudo networksetup -setairportpower "$nr_device" off
         [[ "$nr_print_only" -eq 1 ]] || sleep 2
         nr_sudo networksetup -setairportpower "$nr_device" on
+        nr_wifi_off=0
         [[ "$nr_print_only" -eq 1 ]] || sleep 3
         nr_sudo ipconfig set "$nr_device" DHCP
     fi
@@ -151,12 +170,15 @@ nr_main()
     [[ "$nr_print_only" -eq 1 ]] && exit 0
 
     nr_step "Waiting up to ${nr_wait}s for the network"
-    local waited=0 state=none
-    while [[ "$waited" -le "$nr_wait" ]]; do
-        state="$(nr_probe)"
+    local deadline=$((SECONDS + nr_wait)) remaining state=none
+    while :; do
+        remaining=$((deadline - SECONDS))
+        [[ "$remaining" -gt 0 ]] || remaining=1
+        state="$(nr_probe "$((remaining < 6 ? remaining : 6))")"
         [[ "$state" == none ]] || break
-        sleep 2
-        waited=$((waited + 2))
+        remaining=$((deadline - SECONDS))
+        [[ "$remaining" -gt 0 ]] || break
+        sleep "$((remaining < 2 ? remaining : 2))"
     done
 
     case "$state" in
