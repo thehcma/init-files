@@ -46,10 +46,10 @@ check "3.9 is too old" 3.9.6 ok 1
 check "3.9 with a broken site is still too old" 3.9.6 nosite 1
 check "4.0 passes" 4.0.1 ok 0
 
+# shellcheck disable=SC2034  # read by python3_meets_minimum (eval-loaded above)
 init_tool_python3="${work}/missing"
 rc=0
 python3_meets_minimum || rc=$?
 assert_eq "no python3 fails" "$rc" "1"
 
-printf '%s passed, %s failed\n' "$pass" "$fail"
-[[ "$fail" -eq 0 ]]
+test_summary

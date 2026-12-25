@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # network_restart + its bashrc wrapper / completion. Hermetic: sudo, networksetup, killall, curl and
 # friends are PATH stubs that log their argv, so nothing touches the real network.
+# shellcheck disable=SC2016  # $1 / $* / $CURL_BODY stay literal: they expand in the stub scripts
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -84,5 +85,4 @@ comp="$(PATH="${stubs}:${PATH}" bash -c '
 assert_contains "completes options" "$comp" 'A:--no-wifi'
 assert_contains "completes devices after --device" "$comp" 'B:en3 en0'
 
-printf '%s passed, %s failed\n' "$pass" "$fail"
-[[ "$fail" -eq 0 ]]
+test_summary
