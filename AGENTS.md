@@ -2,7 +2,7 @@
 
 Guidance for agents maintaining this repo. Generic shell tooling here is prepared for a **public** repo; user-specific material (shared SSH, pubkeys, primary-user allowlist) lives in a **private config overlay** (`~/.local/share/config`, URL prompted / `INIT_FILES_CONFIG_REPO`).
 
-Human-oriented install/refresh steps live in [README.md](README.md). Platform isolation details also live in [.cursor/rules/platform-isolation.mdc](.cursor/rules/platform-isolation.mdc) (`alwaysApply`). Tool-path contract: [.cursor/rules/tool-path-consistency.mdc](.cursor/rules/tool-path-consistency.mdc) (`alwaysApply`) + shared [`lib/tool_path`](lib/tool_path) / [`lib/host_paths`](lib/host_paths). Local-install-over-Homebrew policy: [.cursor/rules/local-install-preference.mdc](.cursor/rules/local-install-preference.mdc) (`alwaysApply`) + shared [`lib/release_install`](lib/release_install). Error handling: [.cursor/rules/error-handling.mdc](.cursor/rules/error-handling.mdc) (`alwaysApply`) + [`lib/error`](lib/error) for standalone scripts. Interactive input: [.cursor/rules/interactive-input.mdc](.cursor/rules/interactive-input.mdc) (`alwaysApply`) + [`lib/interactive_input`](lib/interactive_input) for `bt` / `cache_ssh`. That tool-path rule also covers **admin vs non-admin** modern-macOS installs (MDM handoff via `print_brew_admin_copy_paste`). Prefer updating **both** this file and those rules when isolation or tool-path policy changes. Bash scripts in this repo do **not** use a `.sh` suffix — see [.cursor/rules/no-sh-extension.mdc](.cursor/rules/no-sh-extension.mdc).
+Human-oriented install/refresh steps live in [README.md](README.md). Platform isolation details also live in [.cursor/rules/platform-isolation.mdc](.cursor/rules/platform-isolation.mdc) (`alwaysApply`). Tool-path contract: [.cursor/rules/tool-path-consistency.mdc](.cursor/rules/tool-path-consistency.mdc) (`alwaysApply`) + shared [`lib/tool_path`](lib/tool_path) / [`lib/host_paths`](lib/host_paths). Local-install-over-Homebrew policy: [.cursor/rules/local-install-preference.mdc](.cursor/rules/local-install-preference.mdc) (`alwaysApply`) + shared [`lib/release_install`](lib/release_install). Error handling: [.cursor/rules/error-handling.mdc](.cursor/rules/error-handling.mdc) (`alwaysApply`) + [`lib/error`](lib/error) for standalone scripts. Interactive input: [.cursor/rules/interactive-input.mdc](.cursor/rules/interactive-input.mdc) (`alwaysApply`) + [`lib/interactive_input`](lib/interactive_input) for `bt` / `cache_ssh`. That tool-path rule also covers **admin vs non-admin** modern-macOS installs (MDM handoff via `print_brew_admin_copy_paste`). Prefer updating **both** this file and those rules when isolation or tool-path policy changes. Bash scripts in this repo do **not** use a `.sh` suffix — see [.cursor/rules/no-sh-extension.mdc](.cursor/rules/no-sh-extension.mdc). Shell function and alias names use **underscores, never hyphens** — see [.cursor/rules/shell-naming.mdc](.cursor/rules/shell-naming.mdc) (enforced by `tests/shell-naming.test`).
 
 ## Session startup
 
@@ -77,6 +77,7 @@ Tracked content is shared. Host-specific absolute tool paths are **generated on 
 | `scripts/check` | Local pre-PR runner: bash-n + shellcheck + `tests/*.test` (repository-helpers consumer pattern). |
 | `.github/workflows/ci.yml` | Guard + `.github/ci/bash-n` / `.github/ci/shellcheck` / `tests/*.test`. |
 | `.cursor/rules/no-sh-extension.mdc` | Always-on: no `.sh` suffix on tracked bash scripts. |
+| `.cursor/rules/shell-naming.mdc` | Always-on: shell function / alias names use `_`, never `-`; legacy hyphenated launcher aliases are the only exception (allowlisted in `tests/shell-naming.test`). |
 | `AGENTS.md` | This file — long-term agent management. |
 | `.cursor/rules/platform-isolation.mdc` | Always-on isolation rules for Cursor. |
 | `.cursor/rules/tool-path-consistency.mdc` | Always-on tool-path contract (absolute paths, shared verifier). |
@@ -298,6 +299,7 @@ Interactive history / completion / `shopt` / fzf behavior for operators: [docs/s
 
 Conventions:
 
+- **Names**: functions and aliases use `_` as the word separator (`refresh_init_files`, never `refresh-init-files`); see [.cursor/rules/shell-naming.mdc](.cursor/rules/shell-naming.mdc). Renaming something users type or that is saved keeps the old name only as a legacy alias in the marked `bashrc` block.
 - Call tools via `"$init_tool_…"` when an absolute path was recorded — not bare `git`/`gpg` when the tools file defines them.
 - Path acceptance is shared via `lib/tool_path` (`init_files_verify_tool_path`); never use bare `[[ -x ]]` as the only gate for recorded tools.
 - Prefer short **why** comments on non-obvious control flow (locks, OS-tier forks, PATH bookkeeping); operator UX belongs in [docs/shell-ux.md](docs/shell-ux.md), not a narrated bashrc.
@@ -426,6 +428,7 @@ Copying transcript UUID dirs is optional secondary context, not a substitute for
 - Defaulting a new brew-installable tool to brew without checking for a local (no-admin) install mechanism first (see `.cursor/rules/local-install-preference.mdc`).
 - Hand-rolling another "download a GitHub release, extract, symlink into `~/.local`" implementation instead of extending `lib/release_install`.
 - Adding tracked bash scripts with a `.sh` suffix (see `.cursor/rules/no-sh-extension.mdc`).
+- Defining a shell function or alias with a hyphen in its name (see `.cursor/rules/shell-naming.mdc`); extending the legacy hyphenated alias list for anything new.
 - Calling `exit` from sourced bashrc functions (use `return`; scripts use `init_files_die`).
 - Building a repo-wide argv sanitizer for interactive helpers (validate `bt` / `cache_ssh` entry points only).
 - Committing host `tools` files or secrets.

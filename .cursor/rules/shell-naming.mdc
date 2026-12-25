@@ -1,0 +1,40 @@
+---
+description: Shell function and alias names use underscores, never hyphens
+alwaysApply: true
+---
+
+# Shell names use `_`, not `-`
+
+Every **function and alias name** defined in `bashrc`, `lib/*` and the root-level scripts uses underscores as the word separator: `refresh_init_files`, `network_restart`, `claude_brk_tech`.
+
+## Why
+
+- It is the repo's convention (hundreds of functions) and matches variable names (`init_tool_*`, `init_files_*`), where a hyphen is not even legal.
+- A hyphenated function name is a bash extension: `sh` / `set -o posix` reject it. Names made of `[A-Za-z0-9_]` work everywhere.
+
+## Do
+
+- Name new functions and aliases with `_`: `update_pipx`, `_init_files_foo_bar` (private helpers keep the `_init_files_` prefix).
+- Rename an existing hyphenated one to `_` and update every reference (functions, completions, README / docs, `AGENTS.md`, tests, `claude/`).
+- When renaming something users type or that is saved (checkpoints, bookmarks), keep the old hyphenated name as a **legacy alias** in the "Legacy hyphenated launcher names" block of `bashrc`, and add it to the allowlist in `tests/shell-naming.test`.
+
+## Do not
+
+- Define a new function or alias with `-` in its name. `tests/shell-naming.test` (run by `scripts/check` and CI) fails on it.
+- Add to the legacy alias list for something new; it exists only for the pre-rename names.
+
+## Not covered (stay hyphenated where conventional)
+
+File names such as `tests/*.test`, `.github/ci/*`, and names owned by other tools (CLI flags, vendor binaries, git branches). The rule is about names *defined as shell functions or aliases* here.
+
+## Examples
+
+```bash
+# ❌ BAD
+function check-tool-versions() { :; }
+alias my-alias='...'
+
+# ✅ GOOD
+function check_tool_versions() { :; }
+alias my_alias='...'   # (aliases are usually single words, e.g. gd, gc)
+```

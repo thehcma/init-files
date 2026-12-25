@@ -127,7 +127,7 @@ async def dump_layout(connection: Any) -> dict[str, Any]:
 
 
 def shell_command(command: str) -> str:
-    """The text typed into a pane. The saved commands are functions from init-files' bashrc (claude-bhe, claude-brk-*),
+    """The text typed into a pane. The saved commands are functions from init-files' bashrc (claude_bhe, claude_brk_*),
     so they run in a bash that has loaded it; a default profile that starts zsh would not know them. `bash -ic` loads the
     interactive bashrc, runs the command, and then `exec bash -i` leaves a normal shell in the pane afterwards."""
     return "exec bash -ic " + shlex.quote(f"{command}; exec bash -i")
