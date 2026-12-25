@@ -8794,12 +8794,21 @@ function python3_has_pip()
 
 function python3_meets_minimum()
 {
-    local major minor
+    local major minor version
 
     command -v "$init_tool_python3" > /dev/null 2>&1 || return 1
-    major=$("$init_tool_python3" -c 'import sys; print(sys.version_info[0])' 2> /dev/null || printf 0)
-    minor=$("$init_tool_python3" -c 'import sys; print(sys.version_info[1])' 2> /dev/null || printf 0)
-    (( major > 3 || (major == 3 && minor >= 10) ))
+    # -I -S: skip site / user site / PYTHON* variables, so a half-upgraded site-packages (a brew
+    # upgrade in flight) cannot make the probe fail and read as "Python 0", which the daily
+    # report then cached as "requires Python 3.10+" on a host running 3.15. Fall back to the
+    # --version text, which never imports site either, when -c still fails.
+    version=$("$init_tool_python3" -I -S -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null || true)
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        version=$("$init_tool_python3" --version 2> /dev/null | awk '{print $2}' | cut -d. -f1,2)
+    fi
+    [[ "$version" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+    major="${BASH_REMATCH[1]}"
+    minor="${BASH_REMATCH[2]}"
+    (( 10#$major > 3 || (10#$major == 3 && 10#$minor >= 10) ))
 }
 
 # Resolve starship even when login PATH is incomplete (e.g. brew not yet visible).
