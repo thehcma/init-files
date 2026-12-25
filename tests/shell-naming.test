@@ -32,7 +32,26 @@ hyphenated_names() {
       }
       return s
     }
-    function scan(text,    line, rest) {
+    # A string as long as text: c for code, q inside quotes, # in a trailing comment.
+    function mask(text,    i, n, ch, st, prev, out) {
+      n = length(text); st = ""; out = ""; prev = " "
+      for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        if (st == "#") { out = out "#"; continue }
+        if (st == "\047") { out = out "q"; if (ch == "\047") st = ""; continue }
+        if (st == "\"") {
+          out = out "q"
+          if (ch == "\\") { i++; out = out "q" } else if (ch == "\"") st = ""
+          continue
+        }
+        if (ch == "\\") { out = out "cc"; i++; prev = "x"; continue }
+        if (ch == "\047" || ch == "\"") { st = ch; out = out "q"; prev = ch; continue }
+        if (ch == "#" && prev ~ /[[:space:];&|(]/) { st = "#"; out = out "#"; continue }
+        out = out "c"; prev = ch
+      }
+      return out
+    }
+    function scan(text,    line, rest, m, base, apos, before) {
       if (match(text, /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.:+-]*[[:space:]]*\(\)/)) {
         line = substr(text, RSTART, RLENGTH)
         sub(/^[[:space:]]*(function[[:space:]]+)?/, "", line)
@@ -43,17 +62,21 @@ hyphenated_names() {
         sub(/^[[:space:]]*function[[:space:]]+/, "", line)
         if (line ~ /-/) report("function", line)
       }
-      rest = text
+      rest = text; m = mask(text); base = 0
       while (match(rest, /(^|[;&|{(]|[[:space:]](then|do|else))[[:space:]]*((command|builtin)[[:space:]]+)?alias[[:space:]]/)) {
+        # The keyword must be code, not text inside a string or a comment.
+        apos = base + RSTART + RLENGTH - 6
+        if (substr(m, apos, 1) != "c") { base += RSTART + RLENGTH - 1; rest = substr(rest, RSTART + RLENGTH - 1); continue }
+        base += RSTART + RLENGTH - 1
         rest = substr(rest, RSTART + RLENGTH - 1)
         while (1) {
-          if (match(rest, /^[[:space:]]+-[^[:space:]]*/)) { rest = substr(rest, RLENGTH + 1); continue }
+          if (match(rest, /^[[:space:]]+-[^[:space:]]*/)) { base += RLENGTH; rest = substr(rest, RLENGTH + 1); continue }
           if (!match(rest, /^[[:space:]]+["\047]?[A-Za-z_][A-Za-z0-9_.:+-]*["\047]?=/)) break
           line = substr(rest, RSTART, RLENGTH)
-          rest = substr(rest, RSTART + RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH); base += RLENGTH
           gsub(/[[:space:]"\047=]/, "", line)
           if (line ~ /-/) report("alias", line)
-          rest = skip_value(rest)
+          before = length(rest); rest = skip_value(rest); base += before - length(rest)
         }
       }
     }
@@ -90,6 +113,8 @@ command alias bad-cmd='x'
 builtin alias bad-bi='x'
 alias ok3='1' \
   bad-cont='x'
+echo "hint: ; alias text-in-dq='x'" && echo 'a && alias text-in-sq=1'
+true # note; alias text-in-comment='x'
 # function commented-out() { :; }
 # alias commented-al='x'
 SAMPLE
