@@ -551,7 +551,7 @@ network_restart --no-wifi    # skip the Wi-Fi power cycle and DHCP renewal (wire
 network_restart --portal     # open the sign-in page when a captive portal answers
 ```
 
-Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides; a device that is not Wi-Fi is refused before anything is reset). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the Wi-Fi interfaces. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
+Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides; a device that is not Wi-Fi is refused before anything is reset). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the Wi-Fi interfaces. **Validation:** run for real only on Darwin 27 (macOS 26+). On older macOS (Darwin 21–24) the commands it uses (`dscacheutil`, `killall`, `arp`, `route`, `networksetup -setairportpower`, `ipconfig set`) exist, but recovery of a stuck network has not been confirmed there; try `network_restart --print` first. If a run is interrupted between Wi-Fi off and on, an exit trap turns Wi-Fi back on. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
 
 ## Termux (Android phone)
 
