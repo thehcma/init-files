@@ -51,7 +51,7 @@ out="$(run --print --device en9)"
 assert_contains "--device overrides" "$out" 'setairportpower en9 off'
 
 rc=0
-CURL_BODY='<HTML><TITLE>Success</TITLE></HTML>' run > /dev/null || rc=$?
+CURL_BODY='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' run > /dev/null || rc=$?
 assert_eq "open internet exits 0" "$rc" "0"
 assert_contains "runs the restart through sudo" "$(cat "$log")" 'sudo killall configd'
 
@@ -59,6 +59,14 @@ rc=0
 CURL_BODY='<html>login</html>' run --portal > /dev/null 2>&1 || rc=$?
 assert_eq "portal exits 3" "$rc" "3"
 assert_contains "--portal opens the page" "$(cat "$log")" 'open http://captive.apple.com'
+
+rc=0
+CURL_BODY='Successfully redirected; please sign in.' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "a portal page that says Success is still a portal" "$rc" "3"
+
+rc=0
+CURL_BODY='<title>Success</title>' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
+assert_eq "the marker on a redirect is a portal" "$rc" "3"
 
 rc=0
 CURL_BODY='' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
