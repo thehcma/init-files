@@ -7863,7 +7863,10 @@ function _init_files_network_restart_complete()
     case "$prev" in
         --device)
             local devs
-            devs="$(networksetup -listallhardwareports 2> /dev/null | awk '/^Device:/ { print $2 }')"
+            # Wi-Fi ports only: the command power-cycles Wi-Fi, so another device would fail late.
+            devs="$(networksetup -listallhardwareports 2> /dev/null | awk '
+                /^Hardware Port:/ { wifi = ($0 ~ /Wi-Fi|AirPort/) }
+                wifi && /^Device:/ { print $2 }')"
             while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "$devs" -- "$cur")
             return 0
             ;;

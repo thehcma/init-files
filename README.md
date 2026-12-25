@@ -551,7 +551,7 @@ network_restart --no-wifi    # skip the Wi-Fi power cycle and DHCP renewal (wire
 network_restart --portal     # open the sign-in page when a captive portal answers
 ```
 
-Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the interfaces. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
+Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides; a device that is not Wi-Fi is refused before anything is reset). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the Wi-Fi interfaces. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
 
 ## Termux (Android phone)
 

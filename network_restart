@@ -139,6 +139,12 @@ nr_main()
         [[ -n "$nr_device" ]] || init_files_die "no Wi-Fi interface found (use --device DEV, or --no-wifi)"
     fi
 
+    # Before anything is reset: a non-Wi-Fi device would fail at the power cycle, after DNS, routes
+    # and configd were already restarted.
+    if [[ "$nr_wifi" -eq 1 ]] && ! networksetup -getairportpower "$nr_device" 2> /dev/null | grep -q 'Wi-Fi Power'; then
+        init_files_die "${nr_device} is not a Wi-Fi interface (use --device with the Wi-Fi one, or --no-wifi)"
+    fi
+
     if [[ "$nr_print_only" -eq 0 && "$(id -u)" -ne 0 ]]; then
         printf 'sudo is needed for the restart steps.\n'
         sudo -v || init_files_die "sudo failed"
