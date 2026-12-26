@@ -15119,11 +15119,15 @@ function _init_files_net_deadline()
         esac
         # Job control gives the command its own process group (pid == pgid), so it can be signalled as a whole.
         # stdin is /dev/null, as for any background command without job control (these never read the terminal).
+        # The command keeps the caller's stderr (fd 8); this subshell's own stderr is silenced so job-control
+        # notices ("[1]+ Done ...") never reach the caller.
+        exec 8>&2 2> /dev/null
         set -m
-        "$@" < /dev/null &
+        "$@" < /dev/null 2>&8 &
         pid=$!
-        # Ctrl-C / TERM reach this watcher, not the command (own group): pass them on to the whole group.
-        trap '_init_files_net_signal TERM "$pid"; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
+        # Ctrl-C / TERM reach this watcher, not the command (own group): pass them on to the whole group, escalate
+        # to KILL after 1s like a timeout, and reap it so nothing outlives the watcher or holds the caller's pipe.
+        trap '_init_files_net_signal TERM "$pid"; sleep 1; _init_files_net_signal KILL "$pid"; wait "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
         start=$SECONDS
         while kill -0 "$pid" 2> /dev/null; do
             el=$((SECONDS - start))
@@ -15153,7 +15157,7 @@ function _init_files_net_deadline()
             if [[ -n "$tty_target" ]]; then
                 printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&9
             else
-                printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&2
+                printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&8
             fi
             exit 124
         fi
@@ -15195,9 +15199,10 @@ _init_files_git_https()
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
-        # Name the account first and take that account's token, so the login reported with the result is the one
+        # Name the account first (stored credentials only) and take that account's token, so the login reported with the result is the one
         # whose token this request used even if gh's active account changes meanwhile (one extra gh call).
-        if type _init_files_gh_active_account > /dev/null 2>&1; then
+        # An exported GH_TOKEN / GITHUB_TOKEN takes precedence in gh itself; `--user` would bypass it.
+        if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && type _init_files_gh_active_account > /dev/null 2>&1; then
             gh_login="$(_init_files_gh_active_account 2> /dev/null || true)"
         fi
         if [[ -n "$gh_login" ]]; then

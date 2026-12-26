@@ -202,6 +202,10 @@ resh="${tmpdir}/result3"; rm -f "$resh"; : > "${tmpdir}/gh.log"
 child_env GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resh" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_gh_active_account() { echo alice; }; _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
 assert_eq 'the result names the login the token came from' "$(cat "$resh" 2> /dev/null)" 'auth alice'
 assert_contains 'and the token was asked for that account' "$(cat "${tmpdir}/gh.log")" 'auth token --user alice'
+# An exported token keeps gh's own precedence: no account-qualified lookup.
+resi="${tmpdir}/result4"; rm -f "$resi"; : > "${tmpdir}/gh.log"
+child_env GH_TOKEN=exported GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resi" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_gh_active_account() { echo alice; }; _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+assert_not_contains 'with GH_TOKEN set the lookup is not account-qualified' "$(cat "${tmpdir}/gh.log")" '--user'
 rm -f "${tmpdir}/acct"
 # shellcheck disable=SC2016
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resh" bash -c "${loadfns} ${recorder/someone/bob}" _ "${root}/bashrc" > /dev/null 2>&1

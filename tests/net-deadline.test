@@ -39,6 +39,16 @@ assert_eq "output can be captured with \$(...)" "$out" 'got=captured'
 out="$(sh_run 'f() { echo "from-a-function $1"; }; _init_files_net_deadline 5 f arg' 2>&1)"
 assert_eq "a shell function can be the command" "$out" 'from-a-function arg'
 
+
+# No job-control notice ("[1]+ Done ...") leaks into the caller's stderr, even in an interactive shell.
+out="$(sh_run 'set -m; _init_files_net_deadline 5 echo hi' 2>&1)"
+assert_eq "no job-control notice reaches the caller" "$out" 'hi'
+# Cancelling the watcher (TERM) also stops a worker that ignores TERM, and returns promptly.
+sh_run '_init_files_net_deadline 30 sh -c "trap \"\" TERM; echo \$\$ > '"${work}"'/wpid; while :; do sleep 0.2; done" & w=$!; sleep 1; pkill -TERM -P $w; wait $w; echo done' > /dev/null 2>&1 || true
+sleep 0.5
+wpid="$(cat "${work}/wpid" 2> /dev/null || true)"
+if [[ -n "$wpid" ]] && kill -0 "$wpid" 2> /dev/null; then kill -9 "$wpid" 2> /dev/null; fail_case "cancelling the watcher also kills a TERM-ignoring worker"; else pass_case "cancelling the watcher also kills a TERM-ignoring worker"; fi
+
 # --- timeout, message, outage memory ------------------------------------------------------------------------
 start=$SECONDS
 out="$(sh_run 'INIT_FILES_NET_LABEL="checking things" _init_files_net_deadline 1 sleep 30; echo "rc=$?"' 2>&1)"
