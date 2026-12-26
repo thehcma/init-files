@@ -128,7 +128,8 @@ nr_diagnose()
     local iface ip gw
     nr_phase "Diagnose: is the network really stuck?"
     iface="$nr_device"
-    [[ -n "$iface" ]] || iface="$(route -n get default 2> /dev/null | awk '/interface:/ { print $2 }')"
+    # route exits nonzero when there is no default route: that is a finding, not a failure.
+    [[ -n "$iface" ]] || iface="$(route -n get default 2> /dev/null | awk '/interface:/ { print $2 }' || true)"
     if [[ -z "$iface" ]]; then
         nr_bad "no default route: nothing carries traffic"
     else
@@ -139,7 +140,7 @@ nr_diagnose()
             nr_bad "${iface} has no IPv4 address"
         fi
     fi
-    gw="$(route -n get default 2> /dev/null | awk '/gateway:/ { print $2 }')"
+    gw="$(route -n get default 2> /dev/null | awk '/gateway:/ { print $2 }' || true)"
     if [[ -z "$gw" ]]; then
         nr_bad "no default gateway"
     elif ping -c 1 -t 3 "$gw" > /dev/null 2>&1; then

@@ -28,7 +28,8 @@ stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"
 stub sleep 'exit 0'
 stub open 'echo "open $*" >> '"$log"
 stub ipconfig 'echo "${IP_ADDR-192.168.1.5}"'
-stub route 'printf "   route to: default\n  gateway: 192.168.1.1\n  interface: en0\n"'
+stub route 'if [ -n "${ROUTE_FAIL:-}" ]; then echo "route: writing to routing socket: not in table" >&2; exit 1; fi
+printf "   route to: default\n  gateway: 192.168.1.1\n  interface: en0\n"'
 stub ping 'exit "${PING_RC:-0}"'
 stub networksetup 'if [ "$1" = -getairportpower ]; then
   if [ "$2" = en0 ] || [ "$2" = en9 ]; then echo "Wi-Fi Power (en0): On"; else echo "$2 is not a Wi-Fi interface"; exit 1; fi
@@ -111,6 +112,15 @@ assert_contains "no address is reported" "$out" 'has no IPv4 address'
 reset_log; queue "$TIMEOUT" '0|302|'
 rc=0; run > /dev/null 2>&1 || rc=$?
 assert_eq "a portal after the restart exits 3" "$rc" "3"
+
+# No default route (route exits nonzero): reported, and the restart still runs, with and without --no-wifi.
+for extra in "" "--no-wifi"; do
+  reset_log; queue "$TIMEOUT" "$OPEN"
+  rc=0; out="$(ROUTE_FAIL=1 run $extra 2>&1)" || rc=$?
+  assert_eq "no default route (${extra:-wifi}) still restarts and recovers" "$rc" "0"
+  assert_contains "a missing default route or gateway is reported (${extra:-wifi})" "$out" 'no default'
+  assert_contains "the restart ran (${extra:-wifi})" "$(cat "$log")" 'sudo killall configd'
+done
 
 reset_log; queue "$TIMEOUT"
 rc=0; run --wait 0 > /dev/null 2>&1 || rc=$?
