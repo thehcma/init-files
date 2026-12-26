@@ -44,10 +44,20 @@ assert_eq "a shell function can be the command" "$out" 'from-a-function arg'
 out="$(sh_run 'set -m; _init_files_net_deadline 5 echo hi' 2>&1)"
 assert_eq "no job-control notice reaches the caller" "$out" 'hi'
 # Cancelling the watcher (TERM) also stops a worker that ignores TERM, and returns promptly.
-sh_run '_init_files_net_deadline 30 sh -c "trap \"\" TERM; echo \$\$ > '"${work}"'/wpid; while :; do sleep 0.2; done" & w=$!; sleep 1; pkill -TERM -P $w; wait $w; echo done' > /dev/null 2>&1 || true
-sleep 0.5
+cancel_out="$(sh_run '_init_files_net_deadline 30 sh -c "trap \"\" TERM; echo \$\$ > '"${work}"'/wpid; while :; do sleep 0.2; done" & w=$!; sleep 1; pkill -TERM -P $w; echo "pkill=$?"; t0=$SECONDS; wait $w; echo "wait=$? took=$((SECONDS - t0))"' 2>&1 || true)"
 wpid="$(cat "${work}/wpid" 2> /dev/null || true)"
-if [[ -n "$wpid" ]] && kill -0 "$wpid" 2> /dev/null; then kill -9 "$wpid" 2> /dev/null; fail_case "cancelling the watcher also kills a TERM-ignoring worker"; else pass_case "cancelling the watcher also kills a TERM-ignoring worker"; fi
+took="$(sed -n 's/.*took=\([0-9]*\).*/\1/p' <<< "$cancel_out")"
+assert_contains "the cancel signal was delivered to the watcher" "$cancel_out" 'pkill=0'
+assert_contains "the watcher reports cancellation (130)" "$cancel_out" 'wait=130'
+if [[ -n "$took" ]] && ((took < 10)); then pass_case "cancellation returns well before the 30s deadline"; else fail_case "cancellation returns well before the 30s deadline (took=${took:-?})"; fi
+sleep 0.5
+if [[ -n "$wpid" ]] && ! kill -0 "$wpid" 2> /dev/null; then pass_case "cancelling the watcher also kills a TERM-ignoring worker"; else [[ -z "$wpid" ]] || kill -9 "$wpid" 2> /dev/null; fail_case "cancelling the watcher also kills a TERM-ignoring worker"; fi
+# A limit that is not whole seconds is reported and replaced, not silently never reached.
+out="$(sh_run '_init_files_net_deadline 0.5 echo ok; _init_files_net_deadline 08 echo ok8' 2>&1)"
+assert_contains "a fractional limit is reported" "$out" 'not a whole number of seconds'
+assert_contains "and the command still runs" "$out" 'ok'
+assert_contains "a zero-padded limit is accepted" "$out" 'ok8'
+assert_eq "a zero-padded limit raises no warning" "$(grep -c WARNING <<< "$out")" 1
 
 # --- timeout, message, outage memory ------------------------------------------------------------------------
 start=$SECONDS

@@ -24,6 +24,8 @@ log="${tmpdir}/git.log"
 cat > "${stubs}/gh" << 'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == config && "${2:-}" == get ]]; then
+    # Only the exact call bashrc must make: github.com, the user key.
+    [[ "${3:-}" == -h && "${4:-}" == github.com && "${5:-}" == user && $# -eq 5 ]] || exit 1
     [[ -z "${GH_STUB_USER:-}" ]] || printf '%s\n' "$GH_STUB_USER"
     exit 0
 fi
@@ -73,7 +75,7 @@ statedir="${tmpdir}/state"
 marker="${statedir}/init-files/gh-anon-fallback.testhost"
 child_env() # extra VAR=value...; the common environment of every child
 {
-    env -u init_files_state_dir -u GH_TOKEN -u GITHUB_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS -u INIT_FILES_GIT_NO_ANON init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
+    env -u init_files_state_dir -u GH_HOST -u GH_ENTERPRISE_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS -u INIT_FILES_GIT_NO_ANON init_files_host=testhost XDG_STATE_HOME="$statedir" HOME="${tmpdir}/home" \
         PATH="${stubs}:${PATH}" GIT_STUB_LOG="$log" INIT_FILES_TTY="${tmpdir}/no-such-dir/tty" "$@"
 }
 

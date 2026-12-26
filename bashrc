@@ -15082,6 +15082,14 @@ function _init_files_net_deadline()
 {
     local secs="$1" label="${INIT_FILES_NET_LABEL:-network}" file hint progress=""
     shift
+    # A limit that is not a whole number of seconds (08, 0.5, "") would make the elapsed-time comparison fail on
+    # every poll and the command never reach its deadline: normalize digits, otherwise warn and use 60.
+    if [[ "$secs" =~ ^[0-9]+$ ]] && ((10#$secs > 0)); then
+        secs=$((10#$secs))
+    else
+        printf 'WARNING: network time limit "%s" is not a whole number of seconds; using 60\n' "$secs" >&2
+        secs=60
+    fi
     file="$(_init_files_net_outage_file)"
     hint='check the connection'
     if [[ "$OSTYPE" == darwin* ]] && type network_restart > /dev/null 2>&1; then
