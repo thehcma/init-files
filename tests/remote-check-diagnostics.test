@@ -37,6 +37,11 @@ chmod +x "$tmpdir/bin/git-test"
 # shellcheck disable=SC1090
 eval "$(sed -n '/^_init_files_describe_remote_check_failure()$/,/^}$/p' "$bashrc")"
 eval "$(sed -n '/^_init_files_expected_gh_handle()$/,/^}$/p;/^_init_files_print_gh_identity_hints()$/,/^}$/p' "$bashrc")"
+# The diagnosis probes through the network deadline wrappers (state kept in the temp dir, no progress bar).
+for _net_fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_deadline _init_files_net_check; do
+    eval "$(sed -n "/^function ${_net_fn}()\$/,/^}\$/p" "$bashrc")"
+done
+export XDG_STATE_HOME="$tmpdir/state" HOSTNAME=testhost INIT_FILES_NET_PROGRESS=0
 _init_files_read_recorded_gh_account() { [[ -n "${REMOTE_TEST_RECORDED:-}" ]] && printf '%s\n' "$REMOTE_TEST_RECORDED"; }
 _init_files_gh_accounts_detailed() { printf '%b' "${REMOTE_TEST_ACCOUNTS:-}"; }
 unset GH_TOKEN GITHUB_TOKEN

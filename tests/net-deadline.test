@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# _init_files_net_deadline (bashrc): a time limit for the network operations of the automatic / refresh paths, with an
+# elapsed / limit bar on a terminal, an outage message on expiry, and a short memory of the outage so the next
+# operations (and new shells) do not wait again. Only these functions are extracted from bashrc; nothing is sourced
+# whole, no network is touched: the "commands" are sleeps and echoes.
+# shellcheck disable=SC2016  # the bash -c programs are single-quoted on purpose
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# The deadline functions, extracted (the repo's tests never source the whole bashrc).
+src="${work}/funcs"
+for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_deadline \
+    _init_files_net_check _init_files_net_fetch _init_files_net_clone; do
+  sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc" >> "$src"
+done
+
+# Runs a snippet in a fresh bash with the functions loaded and state under $work (no real ~/.local/state).
+sh_run() {
+  HOME="${work}/home" XDG_STATE_HOME="${work}/state" HOSTNAME=testhost INIT_FILES_NET_PROGRESS=0 \
+    bash --norc --noprofile -c 'source "$1"; shift; eval "$1"' _ "$src" "$1"
+}
+
+# --- pass-through -------------------------------------------------------------------------------------------
+out="$(sh_run '_init_files_net_deadline 5 echo hello; echo "rc=$?"' 2>&1)"
+assert_eq "a quick command passes output and status through" "$out" $'hello\nrc=0'
+out="$(sh_run '_init_files_net_deadline 5 sh -c "echo oops >&2; exit 7"; echo "rc=$?"' 2>&1)"
+assert_eq "a failing command keeps its status and stderr" "$out" $'oops\nrc=7'
+out="$(sh_run 'x="$(_init_files_net_deadline 5 echo captured)"; echo "got=$x"' 2>&1)"
+assert_eq "output can be captured with \$(...)" "$out" 'got=captured'
+out="$(sh_run 'f() { echo "from-a-function $1"; }; _init_files_net_deadline 5 f arg' 2>&1)"
+assert_eq "a shell function can be the command" "$out" 'from-a-function arg'
+
+# --- timeout, message, outage memory ------------------------------------------------------------------------
+start=$SECONDS
+out="$(sh_run 'INIT_FILES_NET_LABEL="checking things" _init_files_net_deadline 1 sleep 30; echo "rc=$?"' 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a hung command returns 124" "$out" 'rc=124'
+assert_contains "the message names the operation and the outage" "$out" 'checking things: no answer after 1s: network outage?'
+if ((took <= 6)); then pass_case "the hung command was cut off in ${took}s (limit 1s)"; else fail_case "the hung command ran ${took}s (limit 1s)"; fi
+if [[ -s "${work}/state/init-files/net-outage.testhost" ]]; then pass_case "the outage is remembered"; else fail_case "the outage is remembered"; fi
+
+start=$SECONDS
+out="$(sh_run 'INIT_FILES_NET_LABEL="again" _init_files_net_deadline 30 sleep 30; echo "rc=$?"' 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a second operation is skipped, not waited for" "$out" 'skipped, a network outage was detected moments ago'
+assert_contains "the skip returns 124" "$out" 'rc=124'
+if ((took <= 3)); then pass_case "the skip was immediate (${took}s)"; else fail_case "the skip took ${took}s"; fi
+
+out="$(sh_run 'INIT_FILES_NET_OUTAGE_MEMORY=0 _init_files_net_deadline 5 echo back; echo "rc=$?"' 2>&1)"
+assert_eq "with no memory the operation runs again" "$out" $'back\nrc=0'
+if [[ -e "${work}/state/init-files/net-outage.testhost" ]]; then fail_case "a success clears the outage memory"; else pass_case "a success clears the outage memory"; fi
+
+# Wrappers use their class limits and labels.
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_FETCH=1 _init_files_net_fetch "fetching x" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_fetch uses its limit and label" "$out" 'fetching x: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_CHECK=1 _init_files_net_check "checking y" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_check uses its limit and label" "$out" 'checking y: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_CLONE=1 _init_files_net_clone "cloning z" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_clone uses its limit and label" "$out" 'cloning z: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+
+# --- progress bar on a terminal -----------------------------------------------------------------------------
+if command -v python3 > /dev/null 2>&1; then
+  pty_out="$(python3 - "$src" "$work" <<'PY'
+import os, pty, sys
+src, work = sys.argv[1:3]
+env = dict(os.environ, HOME=work + "/home", XDG_STATE_HOME=work + "/state", HOSTNAME="testhost", TERM="xterm", LC_ALL="en_US.UTF-8")
+env.pop("INIT_FILES_NET_PROGRESS", None)
+chunks = []
+def read(fd):
+    d = os.read(fd, 4096); chunks.append(d); return d
+prog = 'source "$1"; INIT_FILES_NET_LABEL="waiting for GitHub" _init_files_net_deadline 6 sleep 4; echo "rc=$?"'
+os.environ.update(env)
+pty.spawn(["bash", "--norc", "--noprofile", "-c", prog, "_", src], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+)"
+  assert_contains "the bar shows the label on a terminal" "$pty_out" 'waiting for GitHub'
+  assert_contains "the bar shows elapsed / limit" "$pty_out" 's / 6s'
+  assert_contains "the bar clears itself and the command finishes" "$pty_out" 'rc=0'
+  rm -f "${work}/state/init-files/net-outage.testhost"
+  # No bar when not on a terminal (stderr captured above had none: INIT_FILES_NET_PROGRESS=0 and no tty).
+  out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" HOSTNAME=testhost bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 6 sleep 3; echo done' _ "$src" 2>&1)"
+  assert_eq "no bar when stderr is not a terminal" "$out" 'done'
+fi
+
+test_summary

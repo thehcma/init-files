@@ -299,6 +299,7 @@ Interactive history / completion / `shopt` / fzf behavior for operators: [docs/s
 
 Conventions:
 
+- **Network calls in the automatic / refresh paths** (daily check, `refresh_*`, clone) go through `_init_files_net_check` / `_init_files_net_fetch` / `_init_files_net_clone` (the `_init_files_net_deadline` family: time limit, progress bar, outage message, 60 s outage memory), never a bare `git fetch` / `ls-remote` / `clone`; do not make a credential-recovery offer when `_init_files_net_outage_recent` is true. User-typed git is not wrapped. README "Network deadlines", `tests/net-deadline.test`.
 - **Names**: functions and aliases use `_` as the word separator (`refresh_init_files`, never `refresh-init-files`); see [.cursor/rules/shell-naming.mdc](.cursor/rules/shell-naming.mdc). Renaming something users type or that is saved keeps the old name only as a legacy alias in the marked `bashrc` block.
 - Call tools via `"$init_tool_…"` when an absolute path was recorded — not bare `git`/`gpg` when the tools file defines them.
 - Path acceptance is shared via `lib/tool_path` (`init_files_verify_tool_path`); never use bare `[[ -x ]]` as the only gate for recorded tools.
@@ -428,6 +429,7 @@ Copying transcript UUID dirs is optional secondary context, not a substitute for
 - Defaulting a new brew-installable tool to brew without checking for a local (no-admin) install mechanism first (see `.cursor/rules/local-install-preference.mdc`).
 - Hand-rolling another "download a GitHub release, extract, symlink into `~/.local`" implementation instead of extending `lib/release_install`.
 - Adding tracked bash scripts with a `.sh` suffix (see `.cursor/rules/no-sh-extension.mdc`).
+- A bare `git fetch` / `ls-remote` / `clone` in a refresh or startup path (a dead network hangs the shell; use the `_init_files_net_*` wrappers).
 - Defining a shell function or alias with a hyphen in its name (see `.cursor/rules/shell-naming.mdc`); extending the legacy hyphenated alias list for anything new.
 - Calling `exit` from sourced bashrc functions (use `return`; scripts use `init_files_die`).
 - Building a repo-wide argv sanitizer for interactive helpers (validate `bt` / `cache_ssh` entry points only).
