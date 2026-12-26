@@ -4378,7 +4378,9 @@ EOF
         member=""
         for c in "$target_base" "$target" "${target#/}" "${target#./}" "./$target_base" \
             "$target_base/" "$target/" "${target#/}/" "${target#./}/" "./$target_base/"; do
-            if grep -Fxq -- "$c" <<< "$listing"; then
+            # bsdtar prints a backslash doubled in a listing; GNU (literal
+            # quoting) does not, so accept both spellings.
+            if grep -Fxq -- "$c" <<< "$listing" || grep -Fxq -- "${c//\\/\\\\}" <<< "$listing"; then
                 member="$c"
                 break
             fi
@@ -4412,7 +4414,10 @@ EOF
         if tar --no-wildcards -tf "$tmp_tar" > /dev/null 2>&1; then
             tar --no-wildcards -xOf "$tmp_tar" -- "$member"
         else
-            tar -xOf "$tmp_tar" -- "$member"
+            # bsdtar matches members as patterns: backslash-escape the
+            # pattern characters so the name stays literal.
+            pat="$(printf '%s' "$member" | sed 's/[][\\*?]/\\&/g')"
+            tar -xOf "$tmp_tar" -- "$pat"
         fi
     )
 }
