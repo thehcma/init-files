@@ -189,6 +189,8 @@ for e in envs:
     k, _, v = e.partition("=")
     os.environ[k] = v
 os.environ.pop("CLICOLOR_FORCE", None)
+# A real terminal type: CI runners export TERM=dumb, which (rightly) turns colour off.
+os.environ["TERM"] = "xterm"
 chunks = []
 def read(fd):
     data = os.read(fd, 4096)
