@@ -542,16 +542,24 @@ Tests: `tests/browser-profile.test` (fake `Local State` files and stubbed `open`
 
 ## Network restart (`network_restart`)
 
-macOS only. For a (hotel) Wi-Fi that is connected but dead, `network_restart` does in one go what you would otherwise type by hand: flush the DNS cache and restart `mDNSResponder`, flush the ARP table and routes, restart `configd`, power-cycle Wi-Fi (`networksetup -setairportpower`), renew the DHCP lease (`ipconfig set DEV DHCP`), then wait for an address and probe Apple's captive-portal check.
+macOS only. For a (hotel) Wi-Fi that is connected but dead. It runs in numbered phases, each printing the commands it runs (indented, dim) under a coloured header; colour appears only on a terminal (`NO_COLOR=1` off, `CLICOLOR_FORCE=1` on):
+
+1. **Diagnose** (read-only, no sudo): the interface's address, the gateway, and Apple's captive-portal check (which also tells a DNS failure from a connection failure). If the internet answers it says so and **stops** (exit 0, nothing restarted); if a captive portal answers it tells you to sign in and stops (exit 3; `--portal` opens the page), because restarting would not help. Only a network that really has no answer goes on. `--force` restarts anyway.
+2. **DNS**: `dscacheutil -flushcache`, restart `mDNSResponder`.
+3. **ARP and routes**: `arp -a -d`, `route -n flush`.
+4. **configd**: restart it (launchd brings it back).
+5. **Wi-Fi**: power-cycle (`networksetup -setairportpower`), renew the lease (`ipconfig set DEV DHCP`).
+6. **Verify**: wait for an address and probe again.
 
 ```bash
-network_restart              # the whole sequence (sudo asked once, up front)
-network_restart --print      # show the commands, run nothing
+network_restart              # diagnose; restart only if the network is stuck (sudo asked once, after the diagnosis)
+network_restart --print      # show every phase's commands, run nothing (skips the diagnosis)
+network_restart --force      # restart even when the diagnosis finds nothing wrong
 network_restart --no-wifi    # skip the Wi-Fi power cycle and DHCP renewal (wired / tethered)
 network_restart --portal     # open the sign-in page when a captive portal answers
 ```
 
-Exit 0: the internet answers; 3: restarted but a captive portal is in the way (sign in); 4: no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides; a device that is not Wi-Fi is refused before anything is reset). It never touches DNS servers, proxies or saved networks. Tab completion covers the options and, after `--device`, the Wi-Fi interfaces. **Validation:** run for real only on Darwin 27 (macOS 26+). On older macOS (Darwin 21–24) the commands it uses (`dscacheutil`, `killall`, `arp`, `route`, `networksetup -setairportpower`, `ipconfig set`) exist, but recovery of a stuck network has not been confirmed there; try `network_restart --print` first. If a run is interrupted between Wi-Fi off and on, an exit trap turns Wi-Fi back on. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl`).
+Exit 0: the internet answers (or already did); 3: a captive portal is in the way (sign in); 4: restarted, but no address or no answer within `--wait` seconds (default 20). The Wi-Fi interface is found with `networksetup` (`--device DEV` overrides; a device that is not Wi-Fi is refused before anything is reset). It never touches DNS servers, proxies or saved networks. **Validation:** run for real only on Darwin 27 (macOS 26+). On older macOS (Darwin 21–24) the commands it uses (`dscacheutil`, `killall`, `arp`, `route`, `networksetup -setairportpower`, `ipconfig set`) exist, but recovery of a stuck network has not been confirmed there; try `network_restart --print` first. If a run is interrupted between Wi-Fi off and on, an exit trap turns Wi-Fi back on. Tab completion covers the options and, after `--device`, the Wi-Fi interfaces. Tests: `tests/network-restart.test` (stubbed `sudo` / `networksetup` / `curl` / `route` / `ping`).
 
 ## Termux (Android phone)
 

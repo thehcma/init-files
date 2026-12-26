@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# network_restart + its bashrc wrapper / completion. Hermetic: sudo, networksetup, killall, curl and
-# friends are PATH stubs that log their argv, so nothing touches the real network.
-# shellcheck disable=SC2016  # $1 / $* / $CURL_BODY stay literal: they expand in the stub scripts
+# network_restart + its bashrc wrapper / completion. Hermetic: sudo, networksetup, ipconfig, route, ping, curl and
+# friends are PATH stubs that log their argv (curl answers from a queue), so nothing touches the real network.
+# shellcheck disable=SC2016  # $1 / $* / $CURL_QUEUE stay literal: they expand in the stub scripts
 set -euo pipefail
 
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
@@ -18,14 +18,20 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stubs="${work}/stubs"
 log="${work}/log"
+export CURL_QUEUE="${work}/curlq"
 mkdir -p "$stubs"
 : > "$log"
 
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "${stubs}/$1"; chmod +x "${stubs}/$1"; }
 stub uname 'echo Darwin'
-stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"
+stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"'
+if [ -n "${SUDO_NOISE:-}" ]; then echo "out-line"; echo "err-line" >&2; fi'
 stub sleep 'exit 0'
 stub open 'echo "open $*" >> '"$log"
+stub ipconfig 'echo "${IP_ADDR-192.168.1.5}"'
+stub route 'if [ -n "${ROUTE_FAIL:-}" ]; then echo "route: writing to routing socket: not in table" >&2; exit 1; fi
+printf "   route to: default\n  gateway: 192.168.1.1\n  interface: en0\n"'
+stub ping 'exit "${PING_RC:-0}"'
 stub networksetup 'if [ "$1" = -getairportpower ]; then
   if [ "$2" = en0 ] || [ "$2" = en9 ]; then echo "Wi-Fi Power (en0): On"; else echo "$2 is not a Wi-Fi interface"; exit 1; fi
   exit 0
@@ -37,90 +43,182 @@ Device: en3
 Hardware Port: Wi-Fi
 Device: en0
 X'
-stub curl 'printf "%s\n%s" "$CURL_BODY" "${CURL_CODE:-200}"'
+# curl answers from $CURL_QUEUE: lines "rc|http_code|body"; the first line is consumed while more remain, the last repeats.
+stub curl 'line=$(head -n1 "$CURL_QUEUE")
+if [ "$(wc -l < "$CURL_QUEUE")" -gt 1 ]; then tail -n +2 "$CURL_QUEUE" > "$CURL_QUEUE.t"; mv "$CURL_QUEUE.t" "$CURL_QUEUE"; fi
+rc=${line%%|*}; rest=${line#*|}; code=${rest%%|*}; body=${rest#*|}
+printf "%s\n%s" "$body" "$code"; exit "$rc"'
 
 run() { PATH="${stubs}:${PATH}" "$tool" "$@"; }
+queue() { printf '%s\n' "$@" > "$CURL_QUEUE"; }
+reset_log() { : > "$log"; }
+OPEN='0|200|<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>'
+DNS_DOWN='6|000|'
+TIMEOUT='28|000|'
 
+# --- --print -------------------------------------------------------------------------------------------------
 out="$(run --print)"
-assert_contains "print names the mDNSResponder restart" "$out" '$ sudo killall mDNSResponder'
+assert_contains "print names the mDNSResponder restart, indented" "$out" '    $ sudo killall mDNSResponder'
 assert_contains "print names the configd restart" "$out" '$ sudo killall configd'
 assert_contains "print finds the Wi-Fi device" "$out" 'networksetup -setairportpower en0 off'
 assert_contains "print renews DHCP" "$out" '$ sudo ipconfig set en0 DHCP'
+assert_contains "print numbers the phases" "$out" '[1/6]'
+assert_contains "print shows the last phase" "$out" '[6/6]'
+assert_contains "print skips the diagnosis" "$out" 'skipped with --print'
 assert_eq "print runs nothing" "$(cat "$log")" ""
-
 out="$(run --print --no-wifi)"
-if grep -q networksetup <<<"$out"; then fail_case "--no-wifi skips the power cycle"; else pass_case "--no-wifi skips the power cycle"; fi
-
+if grep -q setairportpower <<<"$out"; then fail_case "--no-wifi skips the power cycle"; else pass_case "--no-wifi skips the power cycle"; fi
+assert_contains "--no-wifi says so" "$out" 'skipped with --no-wifi'
 out="$(run --print --device en9)"
 assert_contains "--device overrides" "$out" 'setairportpower en9 off'
 
-rc=0
-CURL_BODY='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' run > /dev/null || rc=$?
-assert_eq "open internet exits 0" "$rc" "0"
-assert_contains "runs the restart through sudo" "$(cat "$log")" 'sudo killall configd'
+# --- phase 1: diagnose and bail ------------------------------------------------------------------------------
+reset_log; queue "$OPEN"
+rc=0; out="$(run)" || rc=$?
+assert_eq "healthy network exits 0" "$rc" "0"
+assert_contains "healthy network says nothing to restart" "$out" 'nothing to restart'
+assert_contains "diagnosis reports the address" "$out" 'en0 has address 192.168.1.5'
+assert_eq "healthy network restarts nothing" "$(cat "$log")" ""
 
-rc=0
-CURL_BODY='<html>login</html>' run --portal > /dev/null 2>&1 || rc=$?
-assert_eq "portal exits 3" "$rc" "3"
+reset_log; queue "$OPEN" "$OPEN"
+rc=0; run --force > /dev/null || rc=$?
+assert_eq "--force exits 0" "$rc" "0"
+assert_contains "--force restarts anyway" "$(cat "$log")" 'sudo killall configd'
+
+reset_log; queue '0|302|'
+rc=0; out="$(run --portal 2>&1)" || rc=$?
+assert_eq "a portal at the diagnosis exits 3" "$rc" "3"
+assert_contains "it says sign in" "$out" 'sign in'
+assert_eq "it restarts nothing for a portal" "$(grep -c 'sudo ' "$log" || true)" "0"
 assert_contains "--portal opens the page" "$(cat "$log")" 'open http://captive.apple.com'
 
-rc=0
-CURL_BODY='Successfully redirected; please sign in.' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
-assert_eq "a portal page that says Success is still a portal" "$rc" "3"
+for body in 'Successfully redirected; please sign in.' '<title>Success</title>'; do
+  reset_log; queue "0|302|${body}"
+  rc=0; run > /dev/null 2>&1 || rc=$?
+  assert_eq "a 302 carrying '${body}' is a portal" "$rc" "3"
+done
 
-rc=0
-CURL_BODY='<title>Success</title>' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
-assert_eq "the marker on a redirect is a portal" "$rc" "3"
+# --- stuck -> restart -> verify ------------------------------------------------------------------------------
+reset_log; queue "$DNS_DOWN" "$OPEN"
+rc=0; out="$(run)" || rc=$?
+assert_eq "stuck then recovered exits 0" "$rc" "0"
+assert_contains "diagnosis names the DNS failure" "$out" 'DNS does not resolve'
+assert_contains "restart runs through sudo" "$(cat "$log")" 'sudo killall configd'
+assert_contains "verify reports success" "$out" 'the internet answers'
 
-rc=0
-CURL_BODY='' CURL_CODE=302 run --portal > /dev/null 2>&1 || rc=$?
-assert_eq "empty-body redirect is a portal" "$rc" "3"
+reset_log; queue "$TIMEOUT" "$OPEN"
+out="$(IP_ADDR='' run 2> /dev/null)" || true
+assert_contains "no address is reported" "$out" 'has no IPv4 address'
 
-rc=0
-CURL_BODY='' CURL_CODE=000 run --wait 0 > /dev/null 2>&1 || rc=$?
-assert_eq "no answer exits 4" "$rc" "4"
+reset_log; queue "$TIMEOUT" '0|302|'
+rc=0; run > /dev/null 2>&1 || rc=$?
+assert_eq "a portal after the restart exits 3" "$rc" "3"
+
+# No default route (route exits nonzero): reported, and the restart still runs, with and without --no-wifi.
+for extra in "" "--no-wifi"; do
+  reset_log; queue "$TIMEOUT" "$OPEN"
+  rc=0; out="$(ROUTE_FAIL=1 run $extra 2>&1)" || rc=$?
+  assert_eq "no default route (${extra:-wifi}) still restarts and recovers" "$rc" "0"
+  assert_contains "a missing default route or gateway is reported (${extra:-wifi})" "$out" 'no default'
+  assert_contains "the restart ran (${extra:-wifi})" "$(cat "$log")" 'sudo killall configd'
+done
+
+reset_log; queue "$TIMEOUT"
+rc=0; run --wait 0 > /dev/null 2>&1 || rc=$?
+assert_eq "no answer after the restart exits 4" "$rc" "4"
+assert_contains "the restart did run" "$(cat "$log")" 'sudo killall configd'
+
+# --wait 1, no answer: probes inside the budget only, then gives up (exit 4; ~1s).
+reset_log; queue "$TIMEOUT"
+rc=0; run --wait 1 > /dev/null 2>&1 || rc=$?
+assert_eq "--wait 1 with no answer ends in exit 4" "$rc" "4"
 
 # Ctrl-C between Wi-Fi off and on must turn it back on (the sleep stub interrupts the script).
-: > "$log"
-stub sleep 'kill -INT "$PPID"; sleep_rc=$?; exit 0'
-rc=0
-CURL_BODY='x' run > /dev/null 2>&1 || rc=$?
+reset_log; queue "$TIMEOUT"
+stub sleep 'kill -INT "$PPID"; exit 0'
+rc=0; run > /dev/null 2>&1 || rc=$?
 assert_eq "interrupt exits 130" "$rc" "130"
 assert_contains "interrupt restores Wi-Fi" "$(cat "$log")" 'sudo networksetup -setairportpower en0 on'
 stub sleep 'exit 0'
 
-# --wait 1 with no answer: probes inside the budget only, then gives up (exit 4; ~1s, no GNU timeout needed).
-rc=0
-CURL_BODY='' CURL_CODE=000 run --wait 1 > /dev/null 2>&1 || rc=$?
-assert_eq "--wait 1 with no answer ends in exit 4" "$rc" "4"
+# An HTTP 200 whose transfer dies before Apple's marker (curl 28) is not a portal: the restart proceeds.
+reset_log; queue '28|200|' "$OPEN"
+rc=0; out="$(run 2>&1)" || rc=$?
+assert_eq "an incomplete 200 is not a portal (exit 0 after the restart)" "$rc" "0"
+assert_contains "an incomplete 200 restarts" "$(cat "$log")" 'sudo killall configd'
 
-# A non-Wi-Fi device is refused before any step runs (nothing reset, nothing logged).
-: > "$log"
-rc=0
-err="$(run --device en3 2>&1)" || rc=$?
+# Actionable failures go to stderr; a command's own stderr stays on stderr, indented.
+reset_log; queue '0|302|'
+run > "${work}/o" 2> "${work}/e" || true
+assert_contains "the portal explanation is on stderr" "$(cat "${work}/e")" 'sign in'
+reset_log; queue "$TIMEOUT"
+run --wait 0 > "${work}/o" 2> "${work}/e" || true
+assert_contains "the no-answer explanation is on stderr" "$(cat "${work}/e")" 'no answer after 0s'
+reset_log; queue "$DNS_DOWN" "$OPEN"
+SUDO_NOISE=1 run > "${work}/o" 2> "${work}/e" || true
+assert_contains "a command's stdout is indented on stdout" "$(cat "${work}/o")" '      out-line'
+assert_contains "a command's stderr is indented on stderr" "$(cat "${work}/e")" '      err-line'
+
+# --- argument and platform checks ----------------------------------------------------------------------------
+reset_log; queue "$TIMEOUT"
+rc=0; err="$(run --device en3 2>&1)" || rc=$?
 assert_eq "non-Wi-Fi --device exits 1" "$rc" "1"
 assert_contains "names the problem" "$err" 'en3 is not a Wi-Fi interface'
 assert_eq "nothing was reset before the refusal" "$(cat "$log")" ""
 
-rc=0
-run --bogus > /dev/null 2>&1 || rc=$?
+rc=0; run --bogus > /dev/null 2>&1 || rc=$?
 assert_eq "unknown argument exits 2" "$rc" "2"
 
 stub uname 'echo Linux'
-rc=0
-run --print > /dev/null 2>&1 || rc=$?
+rc=0; run --print > /dev/null 2>&1 || rc=$?
 assert_eq "fails closed off macOS" "$rc" "1"
 stub uname 'echo Darwin'
 
-# Completion: options, and interfaces after --device.
+# --- colour ---------------------------------------------------------------------------------------------------
+esc=$'\033['
+out="$(run --print)"
+if grep -qF "$esc" <<<"$out"; then fail_case "no colour when not on a terminal"; else pass_case "no colour when not on a terminal"; fi
+out="$(CLICOLOR_FORCE=1 run --print)"
+assert_contains "CLICOLOR_FORCE=1 colours the phase header" "$out" "${esc}1;36m"
+# On a real terminal colour must appear WITHOUT CLICOLOR_FORCE (colour is decided before any $(...) pipe).
+pty_run() { # [ENV=VAL...] -> prints what the script wrote to a pseudo-terminal
+  PATH="${stubs}:${PATH}" python3 - "$tool" "$@" <<'PY'
+import os, pty, sys
+tool, *envs = sys.argv[1:]
+for e in envs:
+    k, _, v = e.partition("=")
+    os.environ[k] = v
+os.environ.pop("CLICOLOR_FORCE", None)
+# A real terminal type: CI runners export TERM=dumb, which (rightly) turns colour off.
+os.environ["TERM"] = "xterm"
+chunks = []
+def read(fd):
+    data = os.read(fd, 4096)
+    chunks.append(data)
+    return data
+pty.spawn([tool, "--print"], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+}
+if command -v python3 > /dev/null 2>&1; then
+  out="$(pty_run)"
+  assert_contains "colour appears on a real terminal without CLICOLOR_FORCE" "$out" "${esc}1;36m"
+  out="$(pty_run NO_COLOR=1)"
+  if grep -qF "$esc" <<<"$out"; then fail_case "NO_COLOR wins on a real terminal"; else pass_case "NO_COLOR wins on a real terminal"; fi
+fi
+
+out="$(CLICOLOR_FORCE=1 NO_COLOR=1 run --print)"
+if grep -qF "$esc" <<<"$out"; then fail_case "NO_COLOR wins over CLICOLOR_FORCE"; else pass_case "NO_COLOR wins over CLICOLOR_FORCE"; fi
+
+# --- completion -----------------------------------------------------------------------------------------------
 comp="$(PATH="${stubs}:${PATH}" bash -c '
   _init_is_darwin() { true; }
   src="$(sed -n "/^function _init_files_network_restart_complete()/,/^}/p" "$1")"
   eval "$src"
-  COMP_WORDS=(network_restart --no); COMP_CWORD=1; _init_files_network_restart_complete; echo "A:${COMPREPLY[*]}"
+  COMP_WORDS=(network_restart --fo); COMP_CWORD=1; _init_files_network_restart_complete; echo "A:${COMPREPLY[*]}"
   COMP_WORDS=(network_restart --device ""); COMP_CWORD=2; _init_files_network_restart_complete; echo "B:${COMPREPLY[*]}"
 ' _ "${root}/bashrc")"
-assert_contains "completes options" "$comp" 'A:--no-wifi'
+assert_contains "completes --force" "$comp" 'A:--force'
 assert_eq "completes only Wi-Fi devices after --device" "$(grep '^B:' <<<"$comp")" 'B:en0'
 
 test_summary
