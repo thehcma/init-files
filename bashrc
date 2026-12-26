@@ -9663,6 +9663,11 @@ _init_files_offer_remote_check_retry()
     else
         diagnosis=$?
     fi
+    if _init_files_net_outage_recent; then
+        # The diagnosis itself may have timed out (creating the marker after the check above).
+        echo "  Network outage detected: skipping credential handling and the retry prompt." >&2
+        return 1
+    fi
     if type _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host; then
         is_https=1
         # Multiple `gh auth login` accounts: if a different account previously
@@ -10446,14 +10451,20 @@ function refresh_init_files()
                     && _init_files_net_clone 'cloning init-files' _init_files_git_https "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; }; then
                 if [[ $quiet -eq 0 ]]; then
                     echo "refresh_init_files: failed to clone $init_files_repo" >&2
-                    echo "  Fix credentials, then retry: gh auth login && refresh_init_files --github-https" >&2
+                    if _init_files_net_outage_recent; then
+                        echo "  Network outage: retry refresh_init_files when the connection is back." >&2
+                    else
+                        echo "  Fix credentials, then retry: gh auth login && refresh_init_files --github-https" >&2
+                    fi
                 fi
                 return 1
             fi
         else
             if ! _init_files_net_clone 'cloning init-files' "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; then
                 if [[ $quiet -eq 0 ]]; then
-                    if type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
+                    if _init_files_net_outage_recent; then
+                        echo "refresh_init_files: failed to clone $init_files_repo (network outage); retry when the connection is back." >&2
+                    elif type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
                         _init_files_print_github_ssh_auth_help refresh_init_files
                     else
                         echo "refresh_init_files: failed to clone $init_files_repo" >&2
@@ -15041,6 +15052,18 @@ function _init_files_net_outage_recent()
     (( now >= ts && now - ts < ${INIT_FILES_NET_OUTAGE_MEMORY:-60} ))
 }
 
+# Signals the whole process group of the command started by _init_files_net_deadline (it runs as its own group
+# leader), so nested helpers (git -> git-remote-https -> ssh) go down with it and none is left holding a pipe
+# open; falls back to the direct children when the group is not there.
+function _init_files_net_signal()
+{
+    local sig="$1" pid="$2"
+    kill "-${sig}" -- "-${pid}" 2> /dev/null && return 0
+    pkill "-${sig}" -P "$pid" 2> /dev/null || true
+    kill "-${sig}" "$pid" 2> /dev/null || true
+    return 0
+}
+
 # Usage: INIT_FILES_NET_LABEL='what it does' _init_files_net_deadline SECONDS COMMAND [ARGS...]
 # stdout / stderr / the exit status of COMMAND pass through; 124 means it timed out (or was skipped).
 function _init_files_net_deadline()
@@ -15082,20 +15105,21 @@ function _init_files_net_deadline()
             *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ;;
             *) full='#'; empty='-' ;;
         esac
-        "$@" &
+        # Job control gives the command its own process group (pid == pgid), so it can be signalled as a whole.
+        # stdin is /dev/null, as for any background command without job control (these never read the terminal).
+        set -m
+        "$@" < /dev/null &
         pid=$!
-        # Ctrl-C / TERM reach this watcher, not the background command (which ignores SIGINT): pass them on.
-        trap 'pkill -TERM -P "$pid" 2> /dev/null; kill -TERM "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
+        # Ctrl-C / TERM reach this watcher, not the command (own group): pass them on to the whole group.
+        trap '_init_files_net_signal TERM "$pid"; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
         start=$SECONDS
         while kill -0 "$pid" 2> /dev/null; do
             el=$((SECONDS - start))
             if ((el >= secs)); then
                 timed_out=1
-                pkill -TERM -P "$pid" 2> /dev/null
-                kill -TERM "$pid" 2> /dev/null
+                _init_files_net_signal TERM "$pid"
                 sleep 1
-                pkill -KILL -P "$pid" 2> /dev/null
-                kill -KILL "$pid" 2> /dev/null
+                _init_files_net_signal KILL "$pid"
                 break
             fi
             if [[ -n "$progress" ]] && ((el >= 2)); then

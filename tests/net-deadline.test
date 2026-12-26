@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 
 # The deadline functions, extracted (the repo's tests never source the whole bashrc).
 src="${work}/funcs"
-for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_deadline \
+for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_deadline \
     _init_files_net_check _init_files_net_fetch _init_files_net_clone; do
   sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc" >> "$src"
 done
@@ -130,5 +130,22 @@ iterm_fn="$(sed -n '/^function _init_iterm2_git_run()/,/^}/p' "${root}/bashrc")"
 assert_contains "the iTerm helper bounds its own git calls" "$iterm_fn" "_init_files_net_fetch 'fetching iTerm settings' _init_files_git_https"
 assert_contains "the iTerm helper skips credential recovery during an outage" "$iterm_fn" '! _init_files_net_outage_recent'
 assert_contains "refresh_init_files skips the gh credential repair during an outage" "$(<"${root}/bashrc")" '! _init_files_net_outage_recent && type _init_files_ensure_github_https_creds'
+
+# --- the whole process tree goes down, not just the direct child ---------------------------------------------------
+rm -f "${work}/state/init-files/"net-outage.*
+rm -f "${work}/gc.pid"
+start=$SECONDS
+out="$(sh_run "x=\"\$(INIT_FILES_NET_LABEL=tree _init_files_net_deadline 1 sh -c 'sleep 31 & echo \$! > ${work}/gc.pid; wait')\"; echo \"rc=\$?\"" 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a nested command times out" "$out" 'rc=124'
+if ((took <= 8)); then pass_case "\$(...) is not held open by a grandchild (${took}s)"; else fail_case "\$(...) was held open for ${took}s by a grandchild"; fi
+gc="$(cat "${work}/gc.pid" 2> /dev/null || true)"
+if [[ -n "$gc" ]] && ! kill -0 "$gc" 2> /dev/null; then pass_case "the grandchild is gone"; else fail_case "the grandchild (${gc:-?}) survived the timeout"; [[ -z "$gc" ]] || kill "$gc" 2> /dev/null || true; fi
+rm -f "${work}/state/init-files/"net-outage.*
+
+# --- clone failures do not blame credentials during an outage ----------------------------------------------------
+bashrc_text="$(<"${root}/bashrc")"
+assert_contains "an HTTPS clone failure in an outage does not say 'fix credentials'" "$bashrc_text" 'Network outage: retry refresh_init_files when the connection is back.'
+assert_contains "an SSH clone failure in an outage does not print the SSH auth help" "$bashrc_text" '(network outage); retry when the connection is back.'
 
 test_summary
