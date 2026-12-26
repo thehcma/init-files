@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 
 # The deadline functions, extracted (the repo's tests never source the whole bashrc).
 src="${work}/funcs"
-for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_deadline \
+for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_descendants _init_files_net_deadline \
     _init_files_net_check _init_files_net_fetch _init_files_net_clone; do
   sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc" >> "$src"
 done
@@ -41,7 +41,7 @@ assert_eq "a shell function can be the command" "$out" 'from-a-function arg'
 
 
 # No job-control notice ("[1]+ Done ...") leaks into the caller's stderr, even in an interactive shell.
-out="$(sh_run 'set -m; _init_files_net_deadline 5 echo hi' 2>&1)"
+out="$(sh_run '_init_files_net_deadline 5 echo hi' 2>&1)"
 assert_eq "no job-control notice reaches the caller" "$out" 'hi'
 # Cancelling the watcher (TERM) also stops a worker that ignores TERM, and returns promptly.
 cancel_out="$(sh_run '_init_files_net_deadline 30 sh -c "trap \"\" TERM; echo \$\$ > '"${work}"'/wpid; while :; do sleep 0.2; done" & w=$!; sleep 1; pkill -TERM -P $w; echo "pkill=$?"; t0=$SECONDS; wait $w; echo "wait=$? took=$((SECONDS - t0))"' 2>&1 || true)"
@@ -58,6 +58,29 @@ assert_contains "a fractional limit is reported" "$out" 'not a whole number of s
 assert_contains "and the command still runs" "$out" 'ok'
 assert_contains "a zero-padded limit is accepted" "$out" 'ok8'
 assert_eq "a zero-padded limit raises no warning" "$(grep -c WARNING <<< "$out")" 1
+
+# An interactive shell must not print bash's "child setpgid: Operation not permitted" (no job control is used).
+pty_out="$(python3 - "$src" <<'PY' 2>&1 || true
+import os, pty, sys
+src = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update(init_files_host="t", INIT_FILES_NET_PROGRESS="0", HOME="/tmp", XDG_STATE_HOME="/tmp/nd-state")
+    os.execvp("bash", ["bash", "--norc", "-i", "-c", 'source "%s"; x=$(_init_files_net_deadline 5 echo hi); echo "[$x]"' % src])
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4000)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+print(out.decode(errors="replace").replace("\r", ""))
+PY
+)"
+assert_contains "the command's output is captured in an interactive shell" "$pty_out" '[hi]'
+assert_not_contains "no setpgid message in an interactive shell" "$pty_out" 'setpgid'
 
 # --- timeout, message, outage memory ------------------------------------------------------------------------
 start=$SECONDS

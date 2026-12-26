@@ -7305,9 +7305,20 @@ function init_files_doctor()
     local git_bin="${init_tool_git:-$(command -v git 2>/dev/null || true)}"
     local wrapper
 
-    _doc_ok() { printf 'OK    %s\n' "$*"; }
-    _doc_warn() { printf 'WARN  %s\n' "$*"; warn=$((warn + 1)); }
-    _doc_fail() { printf 'FAIL  %s\n' "$*"; fail=$((fail + 1)); }
+    # Status word coloured when stdout is a terminal (NO_COLOR / TERM=dumb off), padded so the text lines up.
+    _doc_status() # CODE WORD TEXT...
+    {
+        local code="$1" word="$2"
+        shift 2
+        if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb && -t 1 ]]; then
+            printf '\033[%sm%-5s\033[0m %s\n' "$code" "$word" "$*"
+        else
+            printf '%-5s %s\n' "$word" "$*"
+        fi
+    }
+    _doc_ok() { _doc_status '1;32' OK "$@"; }
+    _doc_warn() { _doc_status '1;33' WARN "$@"; warn=$((warn + 1)); }
+    _doc_fail() { _doc_status '1;31' FAIL "$@"; fail=$((fail + 1)); }
 
     printf '=== init_files_doctor (%s) user=%s ===\n' "${init_files_host:-?}" "${USER:-?}"
 
@@ -7593,7 +7604,9 @@ function init_files_doctor()
         _doc_ok "mode: --no-dev (toolchain checks softened)"
     fi
 
-    printf '%s\n' "--- summary: ${fail} fail, ${warn} warn ---"
+    if [[ $fail -gt 0 ]]; then _doc_fail "summary: ${fail} fail, ${warn} warn"
+    elif [[ $warn -gt 0 ]]; then _doc_warn "summary: 0 fail, ${warn} warn"
+    else _doc_ok "summary: 0 fail, 0 warn"; fi
     if [[ $fail -gt 0 ]]; then
         return 1
     fi
@@ -15064,16 +15077,28 @@ function _init_files_net_outage_recent()
     (( now >= ts && now - ts < ${INIT_FILES_NET_OUTAGE_MEMORY:-60} ))
 }
 
-# Signals the whole process group of the command started by _init_files_net_deadline (it runs as its own group
-# leader), so nested helpers (git -> git-remote-https -> ssh) go down with it and none is left holding a pipe
-# open; falls back to the direct children when the group is not there.
+# Signals the command started by _init_files_net_deadline and all its descendants (git -> git-remote-https -> ssh),
+# so none is left holding a pipe open.
 function _init_files_net_signal()
 {
-    local sig="$1" pid="$2"
-    kill "-${sig}" -- "-${pid}" 2> /dev/null && return 0
-    pkill "-${sig}" -P "$pid" 2> /dev/null || true
-    kill "-${sig}" "$pid" 2> /dev/null || true
+    local sig="$1" pid="$2" p
+    # No job control (set -m makes bash print "child setpgid: Operation not permitted" in an interactive shell's
+    # command substitution), so the command is not a group leader: signal it and every descendant, found by walking
+    # pgrep -P. Children first, so none is re-parented before it is signalled.
+    for p in $(_init_files_net_descendants "$pid") "$pid"; do
+        kill "-${sig}" "$p" 2> /dev/null || true
+    done
     return 0
+}
+
+# PIDs of every descendant of $1, deepest first.
+function _init_files_net_descendants()
+{
+    local c
+    for c in $(pgrep -P "$1" 2> /dev/null); do
+        _init_files_net_descendants "$c"
+        printf '%s\n' "$c"
+    done
 }
 
 # Usage: INIT_FILES_NET_LABEL='what it does' _init_files_net_deadline SECONDS COMMAND [ARGS...]
@@ -15125,15 +15150,12 @@ function _init_files_net_deadline()
             *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ;;
             *) full='#'; empty='-' ;;
         esac
-        # Job control gives the command its own process group (pid == pgid), so it can be signalled as a whole.
-        # stdin is /dev/null, as for any background command without job control (these never read the terminal).
-        # The command keeps the caller's stderr (fd 8); this subshell's own stderr is silenced so job-control
+        # stdin is /dev/null (these never read the terminal). The command keeps the caller's stderr (fd 8); this subshell's own stderr is silenced so job-control
         # notices ("[1]+ Done ...") never reach the caller.
         exec 8>&2 2> /dev/null
-        set -m
         "$@" < /dev/null 2>&8 &
         pid=$!
-        # Ctrl-C / TERM reach this watcher, not the command (own group): pass them on to the whole group, escalate
+        # Ctrl-C / TERM reach this watcher, not the command: pass them on to the command and its descendants, escalate
         # to KILL after 1s like a timeout, and reap it so nothing outlives the watcher or holds the caller's pipe.
         trap '_init_files_net_signal TERM "$pid"; sleep 1; _init_files_net_signal KILL "$pid"; wait "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
         start=$SECONDS
