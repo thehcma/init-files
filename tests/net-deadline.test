@@ -60,6 +60,7 @@ assert_contains "a zero-padded limit is accepted" "$out" 'ok8'
 assert_eq "a zero-padded limit raises no warning" "$(grep -c WARNING <<< "$out")" 1
 
 # An interactive shell must not print bash's "child setpgid: Operation not permitted" (no job control is used).
+if command -v python3 > /dev/null 2>&1; then
 pty_out="$(python3 - "$src" <<'PY' 2>&1 || true
 import os, pty, sys
 src = sys.argv[1]
@@ -81,6 +82,7 @@ PY
 )"
 assert_contains "the command's output is captured in an interactive shell" "$pty_out" '[hi]'
 assert_not_contains "no setpgid message in an interactive shell" "$pty_out" 'setpgid'
+fi
 
 # A descendant that ignores TERM while its parent exits on TERM (so it is re-parented) is still killed on timeout.
 rm -f "${work}/gpid"
@@ -90,6 +92,16 @@ gpid="$(cat "${work}/gpid" 2> /dev/null || true)"
 if [[ -n "$gpid" ]] && ! kill -0 "$gpid" 2> /dev/null; then pass_case "a TERM-ignoring descendant is killed on timeout"; else [[ -z "$gpid" ]] || kill -9 "$gpid" 2> /dev/null; fail_case "a TERM-ignoring descendant is killed on timeout"; fi
 
 rm -rf "${work}/state"   # the timeout above recorded an outage; the next cases start clean
+
+# Descendant discovery needs no pgrep: with it hidden from PATH a TERM-ignoring child is still found and killed.
+mkdir -p "${work}/nopgrep"
+for b in ps sh sleep kill bash cat date mkdir rm; do ln -sf "$(command -v "$b")" "${work}/nopgrep/$b" 2> /dev/null || true; done
+rm -f "${work}/gpid2"
+HOME="${work}/home" XDG_STATE_HOME="${work}/state2" init_files_host=testhost INIT_FILES_NET_PROGRESS=0 PATH="${work}/nopgrep" \
+  "$(command -v bash)" --norc --noprofile -c 'source "$1"; _init_files_net_deadline 2 sh -c "(trap \"\" TERM; echo \$\$ > '"${work}"'/gpid2; while :; do sleep 0.2; done) & wait"' _ "$src" > /dev/null 2>&1 || true
+sleep 0.5
+gpid2="$(cat "${work}/gpid2" 2> /dev/null || true)"
+if [[ -n "$gpid2" ]] && ! kill -0 "$gpid2" 2> /dev/null; then pass_case "descendants are found without pgrep"; else [[ -z "$gpid2" ]] || kill -9 "$gpid2" 2> /dev/null; fail_case "descendants are found without pgrep"; fi
 
 # --- timeout, message, outage memory ------------------------------------------------------------------------
 start=$SECONDS

@@ -29,4 +29,8 @@ assert_contains 'a real local file is a conflict' "$out" $'conflict\ttasks/a.md'
 assert_contains 'the other file is linked' "$out" $'ok\ttasks/b.md'
 out="$(init_files_blumkin_config_link_all || true)"
 assert_eq 'a second run is quiet about the linked one and still flags the real file' "$out" $'conflict\ttasks/a.md'
+# A hard link is not a maintained link: the same inode under another path stays a conflict.
+rm -rf "${work}/dest/tasks"; mkdir "${work}/dest/tasks"; ln "${work}/overlay/tasks/a.md" "${work}/dest/tasks/a.md"
+out="$(init_files_blumkin_config_link_all || true)"
+assert_contains 'a hard link is still reported as a conflict' "$out" $'conflict\ttasks/a.md'
 test_summary

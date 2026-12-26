@@ -41,9 +41,9 @@ init_files_blumkin_config_link_all()
         [[ -n "$file" ]] || continue
         rel="${file#"$src"/}"
         target="${dest}/${rel}"
-        # Already the overlay file, whether by a link of its own or through a directory that is itself a link into
-        # the overlay: nothing to do, and not a conflict.
-        if [[ -e "$target" && "$target" -ef "$file" ]]; then
+        # Already the overlay file through a directory that is itself a link into the overlay (same resolved path):
+        # nothing to do, and not a conflict. Resolved paths, not inode identity: a hard link is not a maintained link.
+        if [[ -e "$target" && "$(cd "$(dirname "$target")" 2> /dev/null && pwd -P)/${target##*/}" == "$(cd "$(dirname "$file")" 2> /dev/null && pwd -P)/${file##*/}" ]]; then
             linked=0
             continue
         fi

@@ -322,6 +322,8 @@ print_next_steps()
 
     for line in "${next_steps[@]}"; do printf '  %s\n' "$line"; done
 }
+# On every exit (a failing step or init_files_die included), so a queued instruction is never lost; once.
+trap print_next_steps EXIT
 
 # Migrate Bonjour-scoped prefs onto ComputerName, then resolve tools/flag paths.
 _init_files_migrate_bonjour_scoped_files
@@ -3605,4 +3607,3 @@ print_brew_bash_login_shell_tip
 
 print_non_admin_brew_reminder
 log_todo "Reload this shell: source ~/.bashrc   (new login shells pick it up automatically)"
-print_next_steps

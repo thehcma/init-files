@@ -15093,14 +15093,31 @@ function _init_files_net_terminate()
     return 0
 }
 
-# PIDs of every descendant of $1, deepest first.
+# PIDs of every descendant of $1, deepest first, from one `ps` snapshot (POSIX ps, so no pgrep dependency; present
+# on macOS, Linux and Termux). Bash 3.2-portable: no associative arrays.
 function _init_files_net_descendants()
 {
-    local c
-    for c in $(pgrep -P "$1" 2> /dev/null); do
-        _init_files_net_descendants "$c"
-        printf '%s\n' "$c"
+    local root="$1" pid ppid changed=1 p found
+    local -a pids=() ppids=() order=("$root")
+    while read -r pid ppid; do
+        [[ "$pid" =~ ^[0-9]+$ && "$ppid" =~ ^[0-9]+$ ]] || continue
+        pids+=("$pid"); ppids+=("$ppid")
+    done < <(ps -A -o pid= -o ppid= 2> /dev/null)
+    # Breadth-first: each pass adds the children of everything found so far.
+    while ((changed)); do
+        changed=0
+        for ((i = 0; i < ${#pids[@]}; i++)); do
+            for p in "${order[@]}"; do
+                [[ "${ppids[i]}" == "$p" ]] || continue
+                found=0
+                for pid in "${order[@]}"; do [[ "$pid" == "${pids[i]}" ]] && found=1; done
+                if ((! found)); then order+=("${pids[i]}"); changed=1; fi
+                break
+            done
+        done
     done
+    # Deepest first = reverse of discovery order, without the root itself.
+    for ((i = ${#order[@]} - 1; i > 0; i--)); do printf '%s\n' "${order[i]}"; done
 }
 
 # Usage: INIT_FILES_NET_LABEL='what it does' _init_files_net_deadline SECONDS COMMAND [ARGS...]
