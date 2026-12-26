@@ -15203,12 +15203,13 @@ _init_files_git_https()
         # whose token this request used even if gh's active account changes meanwhile (one extra gh call).
         # An exported GH_TOKEN / GITHUB_TOKEN takes precedence in gh itself; `--user` would bypass it.
         # `gh config get user` reads the local config only (no API call that a stalled network could hold up).
-        if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+        # Only for a github.com target: elsewhere (GH_HOST / Enterprise) the unqualified lookup stays.
+        if [[ $gh_target -eq 1 && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_HOST:-}${GH_ENTERPRISE_TOKEN:-}" ]]; then
             gh_login="$("$gh_bin" config get -h github.com user 2> /dev/null || true)"
             [[ "$gh_login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || gh_login=""
         fi
         if [[ -n "$gh_login" ]]; then
-            token=$("$gh_bin" auth token --user "$gh_login" 2>/dev/null || true)
+            token=$("$gh_bin" auth token --hostname github.com --user "$gh_login" 2>/dev/null || true)
         else
             token=$("$gh_bin" auth token 2>/dev/null || true)
         fi
@@ -15333,13 +15334,10 @@ _init_files_ensure_github_https_creds()
     [[ -n "$git_bin" && -x "$git_bin" ]] || return 0
     gh_bin="$(command -v gh 2>/dev/null || true)"
     [[ -n "$gh_bin" && -x "$gh_bin" ]] || return 0
-    # Bounded, and skipped during a known outage: this runs before the refresh's own deadlines.
-    if type _init_files_net_outage_recent > /dev/null 2>&1; then
-        _init_files_net_outage_recent && return 0
-        _init_files_net_check 'checking the gh login' "$gh_bin" auth status > /dev/null 2>&1 || return 0
-    else
-        "$gh_bin" auth status >/dev/null 2>&1 || return 0
-    fi
+    # A local config read, not `gh auth status`: that one calls the API (it can stall on a dead network) and can
+    # rotate refreshable credentials, which a kill timer must not interrupt. Skipped during a known outage.
+    if type _init_files_net_outage_recent > /dev/null 2>&1 && _init_files_net_outage_recent; then return 0; fi
+    [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" || -n "$("$gh_bin" config get -h github.com user 2>/dev/null || true)" ]] || return 0
 
     helper=$("$git_bin" config --global --get credential.https://github.com.helper 2>/dev/null || true)
     if [[ "$helper" == "$gh_helper" ]]; then
