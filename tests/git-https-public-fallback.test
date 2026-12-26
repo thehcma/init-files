@@ -24,6 +24,7 @@ log="${tmpdir}/git.log"
 cat > "${stubs}/gh" << 'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == auth && "${2:-}" == token ]]; then
+    [[ -z "${GH_STUB_LOG:-}" ]] || printf '%s\n' "$*" >> "$GH_STUB_LOG"
     [[ -n "${GH_STUB_NO_TOKEN:-}" ]] || printf 'ghp_stubtoken\n'
     exit 0
 fi
@@ -195,6 +196,16 @@ child_env INIT_FILES_GIT_RESULT_FILE="$resg" GIT_STUB_MODE=valid bash -c "${load
 assert_eq 'an authenticated call in between does not turn the anonymous one into "auth"' "$(cat "$resf")" 'anon'
 # shellcheck disable=SC2016
 recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; _init_files_gh_active_account() { echo someone; }; _init_files_gh_account_stamp_path() { echo "$ACCT_FILE"; }; _init_files_record_gh_account lbl "$RESULT_FILE"'
+# The result names the account the token came from (follow-up of #54, issue #55), and the recorder keeps that one.
+resh="${tmpdir}/result3"; rm -f "$resh"; : > "${tmpdir}/gh.log"
+# shellcheck disable=SC2016
+child_env GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resh" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_gh_active_account() { echo alice; }; _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'the result names the login the token came from' "$(cat "$resh" 2> /dev/null)" 'auth alice'
+assert_contains 'and the token was asked for that account' "$(cat "${tmpdir}/gh.log")" 'auth token --user alice'
+rm -f "${tmpdir}/acct"
+# shellcheck disable=SC2016
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resh" bash -c "${loadfns} ${recorder/someone/bob}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_eq 'the recorder keeps the named login, not the active account' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'alice'
 rm -f "${tmpdir}/acct"
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resf" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
 if [[ -e "${tmpdir}/acct" ]]; then fail_case 'after an anonymous call the gh account is not recorded'; else pass_case 'after an anonymous call the gh account is not recorded'; fi

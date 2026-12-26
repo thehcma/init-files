@@ -14849,15 +14849,22 @@ _init_files_read_recorded_gh_account()
 # Usage: _init_files_record_gh_account LABEL [GIT-RESULT-FILE]
 _init_files_record_gh_account()
 {
-    local label="${1:-}" path dir account
+    local label="${1:-}" path dir account=""
 
     [[ -n "$label" ]] || return 0
     # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then the
     # active account did not reach this remote, so it is not recorded as the one that did.
     # A result file that was supplied must say "auth": empty or unreadable (the write failed, or the call was
     # not through gh's token) is not evidence that the active account reached the remote. No file: as before.
-    if [[ -n "${2:-}" ]] && [[ ! -r "$2" || "$(cat "$2" 2> /dev/null)" != auth ]]; then return 0; fi
-    account="$(_init_files_gh_active_account 2>/dev/null || true)"
+    # "auth <login>" names the account whose token the request used: that one is recorded, not whichever
+    # account is active by now. A bare "auth" (login unknown) falls back to the active account.
+    local result=""
+    if [[ -n "${2:-}" ]]; then
+        result="$(cat "$2" 2> /dev/null || true)"
+        case "$result" in auth | "auth "*) ;; *) return 0 ;; esac
+        account="${result#auth}"; account="${account# }"
+    fi
+    [[ -n "$account" ]] || account="$(_init_files_gh_active_account 2>/dev/null || true)"
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
     dir=$(dirname -- "$path")
@@ -14931,7 +14938,7 @@ _init_files_is_github_https_host()
 
 
 # Reports how a _init_files_git_https call authenticated, for the caller that asked
-# (INIT_FILES_GIT_RESULT_FILE=<file>): "auth" with gh's token, "anon" after the anonymous retry. Per call, so it
+# (INIT_FILES_GIT_RESULT_FILE=<file>): "auth <login>" with gh's token (login = the account it came from), "anon" after the anonymous retry. Per call, so it
 # survives command substitutions and cannot be changed by a concurrent refresh.
 _init_files_git_result()
 {
@@ -15183,12 +15190,21 @@ function _init_files_net_clone()
 _init_files_git_https()
 {
     local git_bin="$1"
-    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0
+    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0 gh_login=""
     _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
-        token=$("$gh_bin" auth token 2>/dev/null || true)
+        # Name the account first and take that account's token, so the login reported with the result is the one
+        # whose token this request used even if gh's active account changes meanwhile (one extra gh call).
+        if type _init_files_gh_active_account > /dev/null 2>&1; then
+            gh_login="$(_init_files_gh_active_account 2> /dev/null || true)"
+        fi
+        if [[ -n "$gh_login" ]]; then
+            token=$("$gh_bin" auth token --user "$gh_login" 2>/dev/null || true)
+        else
+            token=$("$gh_bin" auth token 2>/dev/null || true)
+        fi
         if [[ -n "$token" ]]; then
             basic=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
             err_file="$(mktemp 2>/dev/null || true)"
@@ -15209,7 +15225,7 @@ _init_files_git_https()
                 cat "$err_file" >&2
                 rm -f "$err_file"
                 if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)"; fi
-                _init_files_git_result auth
+                _init_files_git_result "auth${gh_login:+ $gh_login}"
                 return 0
             fi
             # Reads only: a push or any write must not be retried anonymously, and a diagnostic probe
