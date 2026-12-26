@@ -41,6 +41,12 @@ init_files_blumkin_config_link_all()
         [[ -n "$file" ]] || continue
         rel="${file#"$src"/}"
         target="${dest}/${rel}"
+        # Already the overlay file through a directory that is itself a link into the overlay (same resolved path):
+        # nothing to do, and not a conflict. Resolved paths, not inode identity: a hard link is not a maintained link.
+        if [[ -e "$target" && "$(cd "$(dirname "$target")" 2> /dev/null && pwd -P)/${target##*/}" == "$(cd "$(dirname "$file")" 2> /dev/null && pwd -P)/${file##*/}" ]]; then
+            linked=0
+            continue
+        fi
         if [[ -L "$target" ]]; then
             if [[ "$(readlink "$target" 2>/dev/null)" == "$file" ]]; then
                 linked=0
@@ -174,7 +180,7 @@ link_blumkin_config()
             ok) declare -F log > /dev/null 2>&1 \
                 && log "OK       linked blumkin config: profiles/personal/${rel}" ;;
             conflict) declare -F log > /dev/null 2>&1 \
-                && log "WARN     blumkin config profiles/personal/${rel} already exists locally (skipped)" ;;
+                && log "WARN     blumkin config profiles/personal/${rel} could not be linked to the overlay: something else is already there or the link could not be created (left as is; check it, move it aside to link it)" ;;
         esac
     done <<< "$out"
 

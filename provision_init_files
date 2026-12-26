@@ -183,7 +183,8 @@ _init_files_rewrite_stale_pipx_wrapper()
     py="${tools_py:-}"
     [[ -n "$py" && -x "$py" ]] || py="$(command -v python3 2>/dev/null || true)"
     [[ -n "$py" && -x "$py" ]] || {
-        log "WARN     stale pipx wrapper at $wrapper but no python3 to rebake; run update_pipx after fixing python"
+        log "WARN     stale pipx wrapper at $wrapper but no python3 to rebake"
+        log_todo "After fixing python3: update_pipx"
         return 0
     }
 
@@ -281,8 +282,48 @@ log()
     # cannot see the use.
     # shellcheck disable=SC2034
     init_files_log_quiet=$quiet
-    init_files_log "$@"
+    local msg="$*" lead rest word code
+    local paint=0
+    # Decided here, in the caller's shell: inside $(...) fd 1 is a pipe and would never look like a terminal.
+    init_files_use_color 1 && paint=1
+    # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is coloured on a terminal and
+    # normalized to upper case: green OK, yellow WARN / SKIP / optional-missing, red FAIL / MISSING / BROKEN / REJECT.
+    if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|WARN|WARNING|SKIP|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing)([[:space:]]+)(.*)$ ]]; then
+        lead="${BASH_REMATCH[1]}"; word="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[4]}"
+        case "$word" in
+            OK | ok) code='1;32'; word=OK ;;
+            WARN | WARNING | SKIP | missing) code='1;33'; word="$(printf '%s' "$word" | tr '[:lower:]' '[:upper:]')" ;;
+            *) code='1;31' ;;
+        esac
+        word="$(printf '%-8s' "$word")"
+        if ((paint)); then word=$'\033['"${code}m${word}"$'\033[0m'; fi
+        msg="${lead}${word} ${rest}"
+    fi
+    init_files_log "$msg"
 }
+
+# Instructions for the operator are collected while the run goes on and printed once, at the end, so they are not
+# buried between status lines. Usage: log_todo "do this" ["and this" ...] (each argument is one line).
+next_steps=()
+log_todo()
+{
+    local line
+    for line in "$@"; do next_steps+=("$line"); done
+}
+
+print_next_steps()
+{
+    local line
+    [[ $quiet -eq 1 ]] && return 0
+    ((${#next_steps[@]} > 0)) || return 0
+    printf '\n'
+    init_files_paint 1 1 'Next steps'
+    printf '\n'
+
+    for line in "${next_steps[@]}"; do printf '  %s\n' "$line"; done
+}
+# On every exit (a failing step or init_files_die included), so a queued instruction is never lost; once.
+trap print_next_steps EXIT
 
 # Migrate Bonjour-scoped prefs onto ComputerName, then resolve tools/flag paths.
 _init_files_migrate_bonjour_scoped_files
@@ -2666,7 +2707,8 @@ ensure_github_known_hosts()
         if grep -q 'github.com' "$known" 2>/dev/null; then
             log "Added    github.com to ~/.ssh/known_hosts"
         else
-            log "WARN     could not ssh-keyscan github.com (check later with: ssh -T git@github.com)"
+            log "WARN     could not ssh-keyscan github.com"
+            log_todo "Check GitHub SSH later with: ssh -T git@github.com"
         fi
     fi
 }
@@ -2683,11 +2725,12 @@ ensure_github_https_credentials()
     gh_bin="$(command -v gh 2>/dev/null || true)"
     [[ -n "$gh_bin" && -x "$gh_bin" ]] || {
         log "WARN     gh not on PATH; HTTPS git may prompt for credentials"
-        log "         Install gh, then: gh auth login && provision_init_files --github-https"
+        log_todo "Install gh, then: gh auth login && provision_init_files --github-https"
         return 0
     }
     if ! "$gh_bin" auth status >/dev/null 2>&1; then
-        log "WARN     gh not logged in; run: gh auth login && provision_init_files --github-https"
+        log "WARN     gh not logged in; HTTPS git may prompt for credentials"
+        log_todo "Log in to GitHub: gh auth login && provision_init_files --github-https"
         return 0
     fi
 
@@ -2776,8 +2819,8 @@ warn_if_github_key_missing()
         return 0
     done < <(init_files_github_identity_files_from_template "$ssh_github_config_src")
     log "WARN     no GitHub SSH keys from ${ssh_github_config_src/#$HOME/~} on this host"
-    log "         Copy a GitHub-registered key, then: cache_ssh && ssh -T git@github.com"
-    log "         Or: provision_init_files --github-https if this host uses gh/HTTPS instead."
+    log_todo "Copy a GitHub-registered key, then: cache_ssh && ssh -T git@github.com" \
+        "  (or, if this host uses gh/HTTPS instead: provision_init_files --github-https)"
 }
 
 # GitHub transport (HTTPS credential helper / SSH insteadOf) before private
@@ -2788,13 +2831,13 @@ init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
 # Hint when overlay clone is behind cached origin/main (full pull is daily -q).
 if [[ $quiet -eq 0 ]] && declare -F init_files_private_config_behind_cached > /dev/null 2>&1 \
     && init_files_private_config_behind_cached; then
-    log "WARN     private config behind origin/main — pull, then re-run provision:"
-    log "         git -C $(init_files_private_config_dir) pull --ff-only"
+    log "WARN     private config is behind origin/main"
+    log_todo "Update the private config, then re-run provision_init_files: git -C $(init_files_private_config_dir) pull --ff-only"
 fi
 if [[ $quiet -eq 0 ]] && declare -F init_files_private_config_url_drifted > /dev/null 2>&1 \
     && init_files_private_config_url_drifted; then
     log "WARN     private config remembered URL differs from clone origin"
-    log "         check INIT_FILES_CONFIG_REPO / ~/.config/init-files/config-repo"
+    log_todo "Check INIT_FILES_CONFIG_REPO / ~/.config/init-files/config-repo (remembered private config URL)"
 fi
 ssh_auth_src="$(init_files_config_ssh_authorized_keys_path 2>/dev/null || true)"
 ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || true)"
@@ -2847,7 +2890,6 @@ link_bashrc_to_repo()
 }
 
 link_bashrc_to_repo
-log "Run: source ~/.bashrc"
 
 # ~/.vimrc symlink + vim-plug bootstrap + headless PlugInstall (warn-only on fail).
 # Single config: vim/vimrc covers terminal vim and MacVim/gvim (GUI via GUIEnter).
@@ -3394,7 +3436,6 @@ EOF
 }
 
 ensure_login_shell_sources_bashrc
-log "Note: this shell still needs: source ~/.bashrc   (new login shells pick it up automatically)"
 
 # --- macOS: curated iTerm2 prefs + Homebrew bash login-shell tip ---------------
 
@@ -3550,18 +3591,11 @@ print_brew_bash_login_shell_tip()
         return 0
     fi
 
-    cat <<EOF
-
-To use Homebrew bash as your login shell (Apple /bin/bash is 3.2.x):
-  1. Add the Cellar path to /etc/shells (chpass wants a regular file, not the brew bin symlink):
-       $cellar
-     (or: grep -qxF $cellar /etc/shells || echo $cellar | sudo tee -a /etc/shells)
-  2. chsh -s $cellar
-  3. Quit and reopen the terminal (Default login shell)
-
-Note: /opt/homebrew/bin/bash is only a symlink; chsh to the Cellar path above.
-If chsh rejects your Full Name field, remove commas from that GECOS field (or use System Settings → Users), then retry.
-EOF
+    log_todo "Use Homebrew bash as your login shell (Apple /bin/bash is 3.2.x):" \
+        "  1. add the Cellar path to /etc/shells: grep -qxF $cellar /etc/shells || echo $cellar | sudo tee -a /etc/shells" \
+        "  2. chsh -s $cellar   (the brew bin path is only a symlink; use the Cellar path; if chsh rejects your Full Name" \
+        "     field, remove commas from that GECOS field or use System Settings → Users)" \
+        "  3. quit and reopen the terminal"
 }
 
 maybe_install_iterm_prefs
@@ -3572,3 +3606,4 @@ maybe_link_blumkin_config
 print_brew_bash_login_shell_tip
 
 print_non_admin_brew_reminder
+log_todo "Reload this shell: source ~/.bashrc   (new login shells pick it up automatically)"
