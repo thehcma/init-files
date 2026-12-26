@@ -4376,11 +4376,14 @@ EOF
         # stored the path as typed (GNU tar strips the leading "/"); some tars
         # add "./". A directory is stored as "<name>/".
         member=""
+        literal_list=0
+        tar --quoting-style=literal -tf "$tmp_tar" > /dev/null 2>&1 && literal_list=1
         for c in "$target_base" "$target" "${target#/}" "${target#./}" "./$target_base" \
             "$target_base/" "$target/" "${target#/}/" "${target#./}/" "./$target_base/"; do
-            # bsdtar prints a backslash doubled in a listing; GNU (literal
-            # quoting) does not, so accept both spellings.
-            if grep -Fxq -- "$c" <<< "$listing" || grep -Fxq -- "${c//\\/\\\\}" <<< "$listing"; then
+            # bsdtar prints a backslash doubled in a listing (no literal quoting
+            # style); a literal GNU listing is compared as is.
+            if grep -Fxq -- "$c" <<< "$listing" \
+                || { ((! literal_list)) && grep -Fxq -- "$(printf '%s' "$c" | sed 's/\\/&&/g')" <<< "$listing"; }; then
                 member="$c"
                 break
             fi
@@ -14849,22 +14852,19 @@ _init_files_read_recorded_gh_account()
 # Usage: _init_files_record_gh_account LABEL [GIT-RESULT-FILE]
 _init_files_record_gh_account()
 {
-    local label="${1:-}" path dir account=""
+    local label="${1:-}" path dir account="" result=""
 
     [[ -n "$label" ]] || return 0
-    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then the
-    # active account did not reach this remote, so it is not recorded as the one that did.
-    # A result file that was supplied must say "auth": empty or unreadable (the write failed, or the call was
-    # not through gh's token) is not evidence that the active account reached the remote. No file: as before.
-    # "auth <login>" names the account whose token the request used: that one is recorded, not whichever
-    # account is active by now. A bare "auth" (login unknown) falls back to the active account.
-    local result=""
+    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then no gh
+    # account reached this remote. "auth <login>" names the account whose token the request used and is what gets
+    # recorded; a bare "auth", empty or unreadable file is not evidence of which account worked, so nothing is
+    # recorded. No result file: the active account, as before.
     if [[ -n "${2:-}" ]]; then
         result="$(cat "$2" 2> /dev/null || true)"
-        case "$result" in auth | "auth "*) ;; *) return 0 ;; esac
-        account="${result#auth}"; account="${account# }"
+        case "$result" in "auth "?*) account="${result#auth }" ;; *) return 0 ;; esac
+    else
+        account="$(_init_files_gh_active_account 2>/dev/null || true)"
     fi
-    [[ -n "$account" ]] || account="$(_init_files_gh_active_account 2>/dev/null || true)"
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
     dir=$(dirname -- "$path")
@@ -15199,11 +15199,13 @@ _init_files_git_https()
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
-        # Name the account first (stored credentials only) and take that account's token, so the login reported with the result is the one
+        # Name the account first (stored credentials only, from local config) and take that account's token, so the login reported with the result is the one
         # whose token this request used even if gh's active account changes meanwhile (one extra gh call).
         # An exported GH_TOKEN / GITHUB_TOKEN takes precedence in gh itself; `--user` would bypass it.
-        if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && type _init_files_gh_active_account > /dev/null 2>&1; then
-            gh_login="$(_init_files_gh_active_account 2> /dev/null || true)"
+        # `gh config get user` reads the local config only (no API call that a stalled network could hold up).
+        if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+            gh_login="$("$gh_bin" config get -h github.com user 2> /dev/null || true)"
+            [[ "$gh_login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || gh_login=""
         fi
         if [[ -n "$gh_login" ]]; then
             token=$("$gh_bin" auth token --user "$gh_login" 2>/dev/null || true)
@@ -15331,7 +15333,13 @@ _init_files_ensure_github_https_creds()
     [[ -n "$git_bin" && -x "$git_bin" ]] || return 0
     gh_bin="$(command -v gh 2>/dev/null || true)"
     [[ -n "$gh_bin" && -x "$gh_bin" ]] || return 0
-    "$gh_bin" auth status >/dev/null 2>&1 || return 0
+    # Bounded, and skipped during a known outage: this runs before the refresh's own deadlines.
+    if type _init_files_net_outage_recent > /dev/null 2>&1; then
+        _init_files_net_outage_recent && return 0
+        _init_files_net_check 'checking the gh login' "$gh_bin" auth status > /dev/null 2>&1 || return 0
+    else
+        "$gh_bin" auth status >/dev/null 2>&1 || return 0
+    fi
 
     helper=$("$git_bin" config --global --get credential.https://github.com.helper 2>/dev/null || true)
     if [[ "$helper" == "$gh_helper" ]]; then

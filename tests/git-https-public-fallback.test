@@ -23,6 +23,10 @@ log="${tmpdir}/git.log"
 # gh: prints a token (or nothing when GH_STUB_NO_TOKEN is set).
 cat > "${stubs}/gh" << 'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == config && "${2:-}" == get ]]; then
+    [[ -z "${GH_STUB_USER:-}" ]] || printf '%s\n' "$GH_STUB_USER"
+    exit 0
+fi
 if [[ "${1:-}" == auth && "${2:-}" == token ]]; then
     [[ -z "${GH_STUB_LOG:-}" ]] || printf '%s\n' "$*" >> "$GH_STUB_LOG"
     [[ -n "${GH_STUB_NO_TOKEN:-}" ]] || printf 'ghp_stubtoken\n'
@@ -199,12 +203,12 @@ recorder='eval "$(sed -n "/^_init_files_record_gh_account()\$/,/^}\$/p" "$1")"; 
 # The result names the account the token came from (follow-up of #54, issue #55), and the recorder keeps that one.
 resh="${tmpdir}/result3"; rm -f "$resh"; : > "${tmpdir}/gh.log"
 # shellcheck disable=SC2016
-child_env GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resh" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_gh_active_account() { echo alice; }; _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+child_env GH_STUB_USER=alice GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resh" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
 assert_eq 'the result names the login the token came from' "$(cat "$resh" 2> /dev/null)" 'auth alice'
 assert_contains 'and the token was asked for that account' "$(cat "${tmpdir}/gh.log")" 'auth token --user alice'
 # An exported token keeps gh's own precedence: no account-qualified lookup.
 resi="${tmpdir}/result4"; rm -f "$resi"; : > "${tmpdir}/gh.log"
-child_env GH_TOKEN=exported GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resi" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_gh_active_account() { echo alice; }; _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
+child_env GH_STUB_USER=alice GH_TOKEN=exported GH_STUB_LOG="${tmpdir}/gh.log" INIT_FILES_GIT_RESULT_FILE="$resi" GIT_STUB_MODE=valid bash -c "${loadfns} _init_files_git_https git -C /x fetch origin main" _ "${root}/bashrc" > /dev/null 2>&1
 assert_not_contains 'with GH_TOKEN set the lookup is not account-qualified' "$(cat "${tmpdir}/gh.log")" '--user'
 rm -f "${tmpdir}/acct"
 # shellcheck disable=SC2016
@@ -219,7 +223,10 @@ if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an empty result file is not eviden
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/missing-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
 if [[ -e "${tmpdir}/acct" ]]; then fail_case 'an unreadable result file is not evidence either'; else pass_case 'an unreadable result file is not evidence either'; fi
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="$resg" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
-assert_contains 'after an authenticated call it is recorded' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
+assert_eq 'a bare "auth" (login unknown) records nothing' "$(cat "${tmpdir}/acct" 2> /dev/null)" ''
+printf 'auth carol\n' > "${tmpdir}/named-result"
+child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="${tmpdir}/named-result" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
+assert_contains 'after an authenticated call with a named login it is recorded' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'carol'
 rm -f "${tmpdir}/acct"
 child_env ACCT_FILE="${tmpdir}/acct" RESULT_FILE="" bash -c "${loadfns} ${recorder}" _ "${root}/bashrc" > /dev/null 2>&1
 assert_contains 'with no result file it is recorded as before' "$(cat "${tmpdir}/acct" 2> /dev/null)" 'someone'
