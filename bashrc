@@ -7872,7 +7872,7 @@ function _init_files_network_restart_complete()
             ;;
         --wait) return 0 ;;
     esac
-    while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "--print --no-wifi --device --portal --wait --help" -- "$cur")
+    while IFS= read -r line; do COMPREPLY+=("$line"); done < <(compgen -W "--print --force --no-wifi --device --portal --wait --help" -- "$cur")
 }
 
 function normalize_version()
