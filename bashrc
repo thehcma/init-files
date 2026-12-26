@@ -15375,13 +15375,6 @@ if [[ -n "$init_tool_aria2c" ]]; then
     alias aria="$init_tool_aria2c --continue=true --max-tries=0 --retry-wait=5 --timeout=60 --split=16 --max-connection-per-server=16 --min-split-size=10M --file-allocation=none --enable-dht=true --seed-time=0"
 fi
 [[ -n "$init_tool_bc" ]] && alias bc="$init_tool_bc -l"
-# Legacy hyphenated launcher names, kept only so checkpoints and muscle memory from before the
-# underscore rename (.cursor/rules/shell-naming.mdc) still work; tests/shell-naming.test allowlists
-# exactly these. Do not add to this list. Remove once no saved checkpoint can name them.
-alias az-brk-tech='az_brk_tech'
-alias claude-bhe='claude_bhe'
-alias claude-brk-commons='claude_brk_commons'
-alias claude-brk-tech='claude_brk_tech'
 alias brpmoff='printf "\e[?2004l"'
 [[ -n "$init_tool_clear" ]] && alias cls="$init_tool_clear"
 [[ -n "$init_tool_colordiff" ]] && alias diff="$init_tool_colordiff"

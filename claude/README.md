@@ -31,8 +31,6 @@ iTerm2 sometimes rewrites `~/.claude/settings.json` in place when (re)installing
 
 ## Launchers: `claude`, `claude_bhe`, `claude_brk_commons`, `claude_brk_tech`
 
-The launchers were hyphenated (`claude-bhe`, …) before the underscore naming rule (`.cursor/rules/shell-naming.mdc`); the old names remain as legacy aliases so saved checkpoints and habits still work.
-
 Four shell functions in `bashrc` start Claude Code against different backends. All four forward their arguments and run inside the iTerm2 session wrapper.
 
 | Function | Backend | Environment |

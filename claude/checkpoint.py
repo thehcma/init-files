@@ -557,8 +557,7 @@ def describe_session(path: Path, records: list[dict[str, Any]]) -> dict[str, Any
     record = launch_record_for(pid, records)
     hints = proc_env_hints(pid)
     if record is not None:
-        # A launch record written before the underscore rename names the launcher with hyphens.
-        launcher = LAUNCHER_BY_RUNNER.get(str(record.get("runner")), str(record.get("launcher") or "claude").replace("-", "_"))
+        launcher = LAUNCHER_BY_RUNNER.get(str(record.get("runner")), str(record.get("launcher") or "claude"))
         source = "record"
         argv = [str(a) for a in record.get("args", [])]
         cwd = record.get("cwd") or cwd

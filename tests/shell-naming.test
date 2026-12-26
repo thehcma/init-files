@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Naming rule (.cursor/rules/shell-naming.mdc): shell functions and aliases defined by bashrc, lib/* and the
-# root-level scripts use underscores, never hyphens. The only exception: the legacy aliases of the marked block
-# in bashrc, kept for pre-rename checkpoints and muscle memory (allowlist below; do not extend).
+# root-level scripts use underscores, never hyphens. There are no exceptions.
 #
 # Two layers:
 #  1. runtime (authoritative): source bashrc in a throwaway non-interactive shell and ask bash itself what
@@ -19,9 +18,6 @@ source "${script_dir}/lib/test-assert"
 test_init
 
 root="$(cd "${script_dir}/.." && pwd)"
-
-# Legacy hyphenated aliases (the "Legacy hyphenated launcher names" block of bashrc). Do not extend.
-allow=' az-brk-tech claude-bhe claude-brk-commons claude-brk-tech '
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -112,35 +108,19 @@ for f in "${root}"/*; do
   head -n1 "$f" | grep -q 'bash' && files+=("$f")
 done
 
-# Runtime: no hyphenated function at all; a hyphenated alias only when allowlisted.
+# Runtime: no hyphenated function or alias at all.
 offenders=""
 while read -r kind name; do
   [[ -n "$name" ]] || continue
-  if [[ "$kind" == alias ]]; then case "$allow" in *" ${name} "*) continue ;; esac; fi
   offenders+="runtime: ${kind} ${name}"$'\n'
 done < <(runtime_names "${root}/bashrc")
 
-# Static: an alias in bashrc inside the marked legacy block, with an allowlisted name, is the only exemption.
-marker="$(grep -n '^# Legacy hyphenated launcher names' "${root}/bashrc" | head -n1 | cut -d: -f1)"
-block_end="$marker"
-if [[ -n "$marker" ]]; then
-  while IFS= read -r l; do
-    case "$l" in '#'* | alias\ *) block_end=$((block_end + 1)) ;; *) break ;; esac
-  done < <(tail -n +"$((marker + 1))" "${root}/bashrc")
-fi
+# Static: the same for anything a gated-off block defines.
 while IFS=: read -r file line kind name; do
   [[ -n "$name" ]] || continue
-  if [[ "$kind" == alias && "$file" == "${root}/bashrc" && -n "$marker" && "$line" -gt "$marker" && "$line" -le "$block_end" ]]; then
-    case "$allow" in *" ${name} "*) continue ;; esac
-  fi
   offenders+="${file#"${root}"/}:${line}: ${kind} ${name}"$'\n'
 done < <(static_names "${files[@]}")
 
-assert_eq "no hyphenated function or alias names outside the legacy alias block" "$offenders" ""
-
-# The allowlist must not outlive the aliases it covers.
-for name in $allow; do
-  if grep -qE "^alias ${name}=" "${root}/bashrc"; then pass_case "legacy alias ${name} is still defined"; else fail_case "legacy alias ${name} is allowlisted but not defined (drop it from the allowlist)"; fi
-done
+assert_eq "no hyphenated function or alias names" "$offenders" ""
 
 test_summary
