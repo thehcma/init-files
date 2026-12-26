@@ -56,7 +56,16 @@ nr_state=none
 nr_probe_rc=0
 
 # --- output -----------------------------------------------------------------------------------------------
-nr_c() { init_files_paint 1 "$1" "$2"; }
+# Colour is decided once, in nr_main, from the real descriptors: inside $(...) fd 1 is a pipe, so asking
+# init_files_use_color there would never see the terminal.
+nr_color_out=0
+nr_color_err=0
+nr_paint() # FLAG CODE TEXT
+{
+    if [[ "$1" -eq 1 ]]; then printf '\033[%sm%s\033[0m' "$2" "$3"; else printf '%s' "$3"; fi
+}
+nr_c() { nr_paint "$nr_color_out" "$1" "$2"; }
+nr_ce() { nr_paint "$nr_color_err" "$1" "$2"; }
 
 nr_phase()
 {
@@ -66,6 +75,9 @@ nr_phase()
 nr_ok() { printf '  %s %s\n' "$(nr_c 32 '✓')" "$*"; }
 nr_bad() { printf '  %s %s\n' "$(nr_c 31 '✗')" "$*"; }
 nr_warn() { printf '  %s %s\n' "$(nr_c 33 '!')" "$*"; }
+# The same lines on stderr, for the explanation of a non-zero exit (redirecting progress must not hide it).
+nr_bad_err() { printf '  %s %s\n' "$(nr_ce 31 '✗')" "$*" >&2; }
+nr_warn_err() { printf '  %s %s\n' "$(nr_ce 33 '!')" "$*" >&2; }
 nr_note() { printf '  %s\n' "$(nr_c 2 "· $*")"; }
 
 # Prints the command (indented, dim), runs it with sudo unless --print, and indents what it prints.
@@ -74,9 +86,13 @@ nr_sudo()
 {
     printf '    %s\n' "$(nr_c 2 "\$ sudo $*")"
     [[ "$nr_print_only" -eq 1 ]] && return 0
-    local rc=0 out
-    out="$(sudo "$@" 2>&1)" || rc=$?
-    [[ -z "$out" ]] || printf '%s\n' "$out" | sed 's/^/      /'
+    local rc=0 outf errf
+    outf="$(mktemp)" && errf="$(mktemp)" || return 1
+    # shellcheck disable=SC2024  # the redirects are to our own temp files, on purpose
+    sudo "$@" > "$outf" 2> "$errf" || rc=$?
+    [[ ! -s "$outf" ]] || sed 's/^/      /' "$outf"
+    [[ ! -s "$errf" ]] || sed 's/^/      /' "$errf" >&2
+    rm -f "$outf" "$errf"
     return "$rc"
 }
 
@@ -104,6 +120,9 @@ nr_probe()
     # or a 302 that mentions success, must not pass.
     if [[ "$code" == 200 && "$lower" == *'<title>success</title>'* ]]; then
         nr_state=open
+    elif [[ "$code" == 200 && "$nr_probe_rc" -ne 0 ]]; then
+        # The transfer died after the status line: no marker yet is not a portal answer.
+        nr_state=none
     elif [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
         nr_state=portal
     else
@@ -197,7 +216,7 @@ nr_parse_args()
 
 nr_portal_exit()
 {
-    nr_warn "sign in on the network's login page; restarting would not help"
+    nr_warn_err "sign in on the network's login page; restarting would not help"
     printf '    %s\n' "$(nr_c 2 "\$ open ${nr_probe_url}")"
     [[ "$nr_portal" -eq 0 ]] || open "$nr_probe_url" || true
     exit 3
@@ -206,6 +225,8 @@ nr_portal_exit()
 nr_main()
 {
     nr_parse_args "$@"
+    if init_files_use_color 1; then nr_color_out=1; fi
+    if init_files_use_color 2; then nr_color_err=1; fi
     [[ "$(uname -s)" == Darwin ]] || init_files_die "network_restart is macOS only"
 
     if [[ "$nr_wifi" -eq 1 && -z "$nr_device" ]]; then
@@ -294,8 +315,7 @@ nr_main()
         open) nr_ok "the internet answers" ;;
         portal) nr_portal_exit ;;
         *)
-            nr_bad "no answer after ${nr_wait}s"
-            nr_note "try again, or forget the Wi-Fi network and rejoin it"
+            nr_bad_err "no answer after ${nr_wait}s; try again, or forget the Wi-Fi network and rejoin it"
             exit 4
             ;;
     esac

@@ -24,7 +24,8 @@ mkdir -p "$stubs"
 
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "${stubs}/$1"; chmod +x "${stubs}/$1"; }
 stub uname 'echo Darwin'
-stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"
+stub sudo 'if [ "$1" = -v ]; then exit 0; fi; echo "sudo $*" >> '"$log"'
+if [ -n "${SUDO_NOISE:-}" ]; then echo "out-line"; echo "err-line" >&2; fi'
 stub sleep 'exit 0'
 stub open 'echo "open $*" >> '"$log"
 stub ipconfig 'echo "${IP_ADDR-192.168.1.5}"'
@@ -140,6 +141,24 @@ assert_eq "interrupt exits 130" "$rc" "130"
 assert_contains "interrupt restores Wi-Fi" "$(cat "$log")" 'sudo networksetup -setairportpower en0 on'
 stub sleep 'exit 0'
 
+# An HTTP 200 whose transfer dies before Apple's marker (curl 28) is not a portal: the restart proceeds.
+reset_log; queue '28|200|' "$OPEN"
+rc=0; out="$(run 2>&1)" || rc=$?
+assert_eq "an incomplete 200 is not a portal (exit 0 after the restart)" "$rc" "0"
+assert_contains "an incomplete 200 restarts" "$(cat "$log")" 'sudo killall configd'
+
+# Actionable failures go to stderr; a command's own stderr stays on stderr, indented.
+reset_log; queue '0|302|'
+run > "${work}/o" 2> "${work}/e" || true
+assert_contains "the portal explanation is on stderr" "$(cat "${work}/e")" 'sign in'
+reset_log; queue "$TIMEOUT"
+run --wait 0 > "${work}/o" 2> "${work}/e" || true
+assert_contains "the no-answer explanation is on stderr" "$(cat "${work}/e")" 'no answer after 0s'
+reset_log; queue "$DNS_DOWN" "$OPEN"
+SUDO_NOISE=1 run > "${work}/o" 2> "${work}/e" || true
+assert_contains "a command's stdout is indented on stdout" "$(cat "${work}/o")" '      out-line'
+assert_contains "a command's stderr is indented on stderr" "$(cat "${work}/e")" '      err-line'
+
 # --- argument and platform checks ----------------------------------------------------------------------------
 reset_log; queue "$TIMEOUT"
 rc=0; err="$(run --device en3 2>&1)" || rc=$?
@@ -161,6 +180,31 @@ out="$(run --print)"
 if grep -qF "$esc" <<<"$out"; then fail_case "no colour when not on a terminal"; else pass_case "no colour when not on a terminal"; fi
 out="$(CLICOLOR_FORCE=1 run --print)"
 assert_contains "CLICOLOR_FORCE=1 colours the phase header" "$out" "${esc}1;36m"
+# On a real terminal colour must appear WITHOUT CLICOLOR_FORCE (colour is decided before any $(...) pipe).
+pty_run() { # [ENV=VAL...] -> prints what the script wrote to a pseudo-terminal
+  PATH="${stubs}:${PATH}" python3 - "$tool" "$@" <<'PY'
+import os, pty, sys
+tool, *envs = sys.argv[1:]
+for e in envs:
+    k, _, v = e.partition("=")
+    os.environ[k] = v
+os.environ.pop("CLICOLOR_FORCE", None)
+chunks = []
+def read(fd):
+    data = os.read(fd, 4096)
+    chunks.append(data)
+    return data
+pty.spawn([tool, "--print"], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+}
+if command -v python3 > /dev/null 2>&1; then
+  out="$(pty_run)"
+  assert_contains "colour appears on a real terminal without CLICOLOR_FORCE" "$out" "${esc}1;36m"
+  out="$(pty_run NO_COLOR=1)"
+  if grep -qF "$esc" <<<"$out"; then fail_case "NO_COLOR wins on a real terminal"; else pass_case "NO_COLOR wins on a real terminal"; fi
+fi
+
 out="$(CLICOLOR_FORCE=1 NO_COLOR=1 run --print)"
 if grep -qF "$esc" <<<"$out"; then fail_case "NO_COLOR wins over CLICOLOR_FORCE"; else pass_case "NO_COLOR wins over CLICOLOR_FORCE"; fi
 
