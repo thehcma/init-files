@@ -25,7 +25,7 @@ done
 
 # Runs a snippet in a fresh bash with the functions loaded and state under $work (no real ~/.local/state).
 sh_run() {
-  HOME="${work}/home" XDG_STATE_HOME="${work}/state" HOSTNAME=testhost INIT_FILES_NET_PROGRESS=0 \
+  HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=testhost INIT_FILES_NET_PROGRESS=0 \
     bash --norc --noprofile -c 'source "$1"; shift; eval "$1"' _ "$src" "$1"
 }
 
@@ -75,7 +75,7 @@ if command -v python3 > /dev/null 2>&1; then
   pty_out="$(python3 - "$src" "$work" <<'PY'
 import os, pty, sys
 src, work = sys.argv[1:3]
-env = dict(os.environ, HOME=work + "/home", XDG_STATE_HOME=work + "/state", HOSTNAME="testhost", TERM="xterm", LC_ALL="en_US.UTF-8")
+env = dict(os.environ, HOME=work + "/home", XDG_STATE_HOME=work + "/state", init_files_host="testhost", TERM="xterm", LC_ALL="en_US.UTF-8")
 env.pop("INIT_FILES_NET_PROGRESS", None)
 chunks = []
 def read(fd):
@@ -91,8 +91,44 @@ PY
   assert_contains "the bar clears itself and the command finishes" "$pty_out" 'rc=0'
   rm -f "${work}/state/init-files/net-outage.testhost"
   # No bar when not on a terminal (stderr captured above had none: INIT_FILES_NET_PROGRESS=0 and no tty).
-  out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" HOSTNAME=testhost bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 6 sleep 3; echo done' _ "$src" 2>&1)"
+  out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=testhost bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 6 sleep 3; echo done' _ "$src" 2>&1)"
   assert_eq "no bar when stderr is not a terminal" "$out" 'done'
 fi
+
+
+# --- the outage marker is keyed by the canonical host key, not the raw hostname --------------------------------
+rm -f "${work}/state/init-files/"net-outage.*
+sh_run 'INIT_FILES_NET_LABEL=x _init_files_net_deadline 1 sleep 30' > /dev/null 2>&1 || true
+if [[ -s "${work}/state/init-files/net-outage.testhost" ]]; then pass_case "the marker uses init_files_host"; else fail_case "the marker uses init_files_host"; fi
+out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=otherhost HOSTNAME=testhost INIT_FILES_NET_PROGRESS=0 \
+  bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 5 echo ran' _ "$src" 2>&1)"
+assert_eq "another host's outage does not suppress this host" "$out" 'ran'
+rm -f "${work}/state/init-files/"net-outage.*
+
+# --- the outage message survives a caller that discards stderr -------------------------------------------------
+if command -v python3 > /dev/null 2>&1; then
+  pty_out="$(python3 - "$src" "$work" <<'PY'
+import os, pty, sys
+src, work = sys.argv[1:3]
+os.environ.update(HOME=work + "/home", XDG_STATE_HOME=work + "/state", init_files_host="testhost", TERM="dumb", INIT_FILES_NET_PROGRESS="0")
+chunks = []
+def read(fd):
+    d = os.read(fd, 4096); chunks.append(d); return d
+# An interactive shell on a terminal; the caller throws stderr away, as the daily check does.
+prog = 'source "$1"; INIT_FILES_NET_LABEL="daily check" _init_files_net_deadline 1 sleep 30 2> /dev/null; echo "rc=$?"'
+pty.spawn(["bash", "--norc", "--noprofile", "-i", "-c", prog, "_", src], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+)"
+  assert_contains "the outage message reaches the terminal despite 2>/dev/null, TERM=dumb and no bar" "$pty_out" 'daily check: no answer after 1s: network outage?'
+  rm -f "${work}/state/init-files/"net-outage.*
+fi
+
+# --- structure: recovery stays out of the background, and is skipped during an outage -------------------------
+if grep -qE '_init_files_net_fetch .*_init_iterm2_git_run' "${root}/bashrc"; then fail_case "_init_iterm2_git_run is not wrapped whole (its recovery reads the terminal)"; else pass_case "_init_iterm2_git_run is not wrapped whole (its recovery reads the terminal)"; fi
+iterm_fn="$(sed -n '/^function _init_iterm2_git_run()/,/^}/p' "${root}/bashrc")"
+assert_contains "the iTerm helper bounds its own git calls" "$iterm_fn" "_init_files_net_fetch 'fetching iTerm settings' _init_files_git_https"
+assert_contains "the iTerm helper skips credential recovery during an outage" "$iterm_fn" '! _init_files_net_outage_recent'
+assert_contains "refresh_init_files skips the gh credential repair during an outage" "$(<"${root}/bashrc")" '! _init_files_net_outage_recent && type _init_files_ensure_github_https_creds'
 
 test_summary

@@ -9577,6 +9577,14 @@ _init_files_describe_remote_check_failure()
         fi
     fi
 
+    if [[ "$rc" -eq 124 ]]; then
+        # The deadline helper's own status: the probe timed out (or was skipped after a recent timeout).
+        printf '  Cause: network outage: the check timed out; this is not an authentication failure.\n' >&2
+        if [[ "${OSTYPE:-}" == darwin* ]] && type network_restart > /dev/null 2>&1; then
+            printf '  If the Wi-Fi is stuck, try: network_restart\n' >&2
+        fi
+        return 1
+    fi
     if [[ "$fetch_error" =~ [Ss]econdary[[:space:]]rate[[:space:]]limit|[Aa]buse[[:space:]]detection|[Rr]ate[[:space:]]limit[[:space:]]exceeded ]]; then
         diagnosis=3
         printf '  Cause: GitHub explicitly reported an API/abuse rate limit; wait and retry, not reauthentication.\n' >&2
@@ -9645,6 +9653,11 @@ _init_files_offer_remote_check_retry()
     local reply is_https=0 diagnosis=1
 
     echo "init-files: could not reach ${label} origin/main." >&2
+    if _init_files_net_outage_recent; then
+        # The deadline helper already said so; credential hints and a retry prompt would only hit the same outage.
+        echo "  Network outage detected: skipping credential checks and the retry prompt." >&2
+        return 1
+    fi
     if _init_files_describe_remote_check_failure "$label" "${2:-}" "${3:-}"; then
         diagnosis=0
     else
@@ -10461,8 +10474,8 @@ function refresh_init_files()
             git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
             if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_fetch 'fetching init-files' _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                 fetch_ok=1
-            elif type _init_files_ensure_github_https_creds > /dev/null 2>&1; then
-                # Helper may be missing/stale; re-point at gh and retry once.
+            elif ! _init_files_net_outage_recent && type _init_files_ensure_github_https_creds > /dev/null 2>&1; then
+                # Helper may be missing/stale; re-point at gh and retry once (not during an outage: gh would hit the network again).
                 git config --global --unset-all credential.https://github.com.helper 2>/dev/null || true
                 _init_files_ensure_github_https_creds
                 : > "$fetch_err_file"
@@ -10797,20 +10810,22 @@ function _init_iterm2_git_run()
     if [[ "$url" == https://* ]] && type _init_files_git_https > /dev/null 2>&1; then
         local rc=0 err_file
         err_file="$(mktemp "${TMPDIR:-/tmp}/iterm2-git.err.XXXXXX")" || {
-            _init_files_git_https "$git_bin" -C "$dir" "$@"
+            _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@"
             return $?
         }
-        _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
-        if [[ $rc -ne 0 ]] && command grep -qiE 'authentication failed|401|403|terminal prompts disabled|repository not found' "$err_file" \
+        _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
+        # The deadline wraps only the git calls; the interactive credential recovery stays in the foreground
+        # (it reads from the terminal), and is skipped during an outage (gh would hit the network again).
+        if [[ $rc -ne 0 ]] && ! _init_files_net_outage_recent && command grep -qiE 'authentication failed|401|403|terminal prompts disabled|repository not found' "$err_file" \
             && _init_files_gh_auth_recover 'init-files' "$dir" "$git_bin"; then
             rc=0
-            _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
+            _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
         fi
         cat "$err_file" >&2
         rm -f "$err_file"
         return "$rc"
     fi
-    GIT_TERMINAL_PROMPT=0 "$git_bin" -C "$dir" "$@"
+    GIT_TERMINAL_PROMPT=0 _init_files_net_fetch 'fetching iTerm settings' "$git_bin" -C "$dir" "$@"
 }
 
 function _init_iterm2_live_curated()
@@ -10883,7 +10898,7 @@ EOF
             printf 'test_iterm_settings: %s is not a git clone (pass --local)\n' "$repo_dir" >&2
             return 1
         fi
-        if ! _init_files_net_fetch 'fetching iTerm settings' _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main; then
+        if ! _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main; then
             printf 'test_iterm_settings: git fetch failed (pass --local to skip)\n' >&2
             if type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
                 _init_files_print_github_ssh_auth_help test_iterm_settings
@@ -10971,7 +10986,7 @@ EOF
         return 1
     fi
 
-    if ! _init_files_net_fetch 'fetching iTerm settings' _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main; then
+    if ! _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main; then
         printf 'refresh_iterm_settings: git fetch failed\n' >&2
         if type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
             _init_files_print_github_ssh_auth_help refresh_iterm_settings
@@ -11066,7 +11081,7 @@ function upload_iterm_settings()
     fi
 
     # Ensure origin/main exists for ahead-count.
-    _init_files_net_fetch 'fetching iTerm settings' _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main 2>/dev/null || true
+    _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main 2>/dev/null || true
     if "$git_bin" -C "$repo_dir" rev-parse --verify origin/main >/dev/null 2>&1; then
         ahead="$("$git_bin" -C "$repo_dir" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"
     else
@@ -15009,7 +15024,9 @@ _init_files_warn_gh_token_unusable()
 # `timeout`, hence the polling watchdog. INIT_FILES_NET_PROGRESS=0 hides the bar.
 function _init_files_net_outage_file()
 {
-    printf '%s/init-files/net-outage.%s' "${XDG_STATE_HOME:-$HOME/.local/state}" "${HOSTNAME%%.*}"
+    # The canonical per-host key (ComputerName on macOS, the model on Termux), not the raw hostname: a shared
+    # home must not let one host's outage suppress operations on a healthy peer.
+    printf '%s/init-files/net-outage.%s' "${XDG_STATE_HOME:-$HOME/.local/state}" "${init_files_host:-${HOSTNAME%%.*}}"
 }
 
 # True when a network operation timed out within the last INIT_FILES_NET_OUTAGE_MEMORY seconds.
@@ -15035,20 +15052,28 @@ function _init_files_net_deadline()
     if [[ "$OSTYPE" == darwin* ]] && type network_restart > /dev/null 2>&1; then
         hint='if the Wi-Fi is stuck, try: network_restart'
     fi
+    # Where a human can see messages even when the caller redirected stderr (2>/dev/null, $(...)): stderr
+    # when it is a terminal, else /dev/tty in an interactive shell. The progress bar is a separate switch.
+    local tty_target=""
+    if [[ -t 2 ]]; then
+        tty_target=err
+    elif [[ $- == *i* ]] && { : > /dev/tty; } 2> /dev/null; then
+        tty_target="tty"
+    fi
     if _init_files_net_outage_recent; then
-        printf '%s: skipped, a network outage was detected moments ago (%s)\n' "$label" "$hint" >&2
+        if [[ "$tty_target" == tty ]]; then
+            printf '%s: skipped, a network outage was detected moments ago (%s)\n' "$label" "$hint" > /dev/tty
+        else
+            printf '%s: skipped, a network outage was detected moments ago (%s)\n' "$label" "$hint" >&2
+        fi
         return 124
     fi
-    if [[ "${INIT_FILES_NET_PROGRESS:-1}" != 0 && "${TERM:-dumb}" != dumb ]]; then
-        if [[ -t 2 ]]; then
-            progress=err
-        elif [[ $- == *i* ]] && { : > /dev/tty; } 2> /dev/null; then
-            progress="tty"
-        fi
+    if [[ -n "$tty_target" && "${INIT_FILES_NET_PROGRESS:-1}" != 0 && "${TERM:-dumb}" != dumb ]]; then
+        progress="$tty_target"
     fi
     (
         local pid start el timed_out=0 rc=0 filled i bar full='█' empty='░'
-        case "$progress" in
+        case "$tty_target" in
             err) exec 9>&2 ;;
             tty) exec 9> /dev/tty ;;
             *) exec 9> /dev/null ;;
@@ -15089,7 +15114,7 @@ function _init_files_net_deadline()
         [[ -z "$progress" ]] || printf '\r\033[K' >&9
         if ((timed_out)); then
             if mkdir -p "${file%/*}" 2> /dev/null; then date +%s > "$file" 2> /dev/null || true; fi
-            if [[ -n "$progress" ]]; then
+            if [[ -n "$tty_target" ]]; then
                 printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&9
             else
                 printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&2
