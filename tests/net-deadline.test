@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 
 # The deadline functions, extracted (the repo's tests never source the whole bashrc).
 src="${work}/funcs"
-for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_descendants _init_files_net_deadline \
+for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_terminate _init_files_net_descendants _init_files_net_deadline \
     _init_files_net_check _init_files_net_fetch _init_files_net_clone; do
   sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc" >> "$src"
 done
@@ -81,6 +81,15 @@ PY
 )"
 assert_contains "the command's output is captured in an interactive shell" "$pty_out" '[hi]'
 assert_not_contains "no setpgid message in an interactive shell" "$pty_out" 'setpgid'
+
+# A descendant that ignores TERM while its parent exits on TERM (so it is re-parented) is still killed on timeout.
+rm -f "${work}/gpid"
+sh_run '_init_files_net_deadline 2 sh -c "(trap \"\" TERM; echo \$\$ > '"${work}"'/gpid; while :; do sleep 0.2; done) & wait"' > /dev/null 2>&1 || true
+sleep 0.5
+gpid="$(cat "${work}/gpid" 2> /dev/null || true)"
+if [[ -n "$gpid" ]] && ! kill -0 "$gpid" 2> /dev/null; then pass_case "a TERM-ignoring descendant is killed on timeout"; else [[ -z "$gpid" ]] || kill -9 "$gpid" 2> /dev/null; fail_case "a TERM-ignoring descendant is killed on timeout"; fi
+
+rm -rf "${work}/state"   # the timeout above recorded an outage; the next cases start clean
 
 # --- timeout, message, outage memory ------------------------------------------------------------------------
 start=$SECONDS

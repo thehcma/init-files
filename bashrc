@@ -15077,17 +15077,19 @@ function _init_files_net_outage_recent()
     (( now >= ts && now - ts < ${INIT_FILES_NET_OUTAGE_MEMORY:-60} ))
 }
 
-# Signals the command started by _init_files_net_deadline and all its descendants (git -> git-remote-https -> ssh),
-# so none is left holding a pipe open.
-function _init_files_net_signal()
+# Ends the command started by _init_files_net_deadline and all its descendants (git -> git-remote-https -> ssh), so
+# none is left holding a pipe open. The set of PIDs is taken once, before anything is signalled: a descendant that
+# ignores TERM is re-parented when its parent exits and could no longer be found from the original PID by the KILL
+# pass. Usage: _init_files_net_terminate PID [GRACE-SECONDS]
+function _init_files_net_terminate()
 {
-    local sig="$1" pid="$2" p
-    # No job control (set -m makes bash print "child setpgid: Operation not permitted" in an interactive shell's
-    # command substitution), so the command is not a group leader: signal it and every descendant, found by walking
-    # pgrep -P. Children first, so none is re-parented before it is signalled.
-    for p in $(_init_files_net_descendants "$pid") "$pid"; do
-        kill "-${sig}" "$p" 2> /dev/null || true
-    done
+    local pid="$1" grace="${2:-1}" p
+    local -a tree=()
+    for p in $(_init_files_net_descendants "$pid"); do tree+=("$p"); done
+    tree+=("$pid")
+    for p in "${tree[@]}"; do kill -TERM "$p" 2> /dev/null || true; done
+    sleep "$grace"
+    for p in "${tree[@]}"; do kill -KILL "$p" 2> /dev/null || true; done
     return 0
 }
 
@@ -15157,15 +15159,13 @@ function _init_files_net_deadline()
         pid=$!
         # Ctrl-C / TERM reach this watcher, not the command: pass them on to the command and its descendants, escalate
         # to KILL after 1s like a timeout, and reap it so nothing outlives the watcher or holds the caller's pipe.
-        trap '_init_files_net_signal TERM "$pid"; sleep 1; _init_files_net_signal KILL "$pid"; wait "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
+        trap '_init_files_net_terminate "$pid"; wait "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
         start=$SECONDS
         while kill -0 "$pid" 2> /dev/null; do
             el=$((SECONDS - start))
             if ((el >= secs)); then
                 timed_out=1
-                _init_files_net_signal TERM "$pid"
-                sleep 1
-                _init_files_net_signal KILL "$pid"
+                _init_files_net_terminate "$pid"
                 break
             fi
             if [[ -n "$progress" ]] && ((el >= 2)); then
