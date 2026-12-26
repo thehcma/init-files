@@ -36,15 +36,22 @@ chmod +x "$tmpdir/bin/git-test"
 
 # shellcheck disable=SC1090
 eval "$(sed -n '/^_init_files_describe_remote_check_failure()$/,/^}$/p' "$bashrc")"
+eval "$(sed -n '/^_init_files_offer_remote_check_retry()$/,/^}$/p' "$bashrc")"
 eval "$(sed -n '/^_init_files_expected_gh_handle()$/,/^}$/p;/^_init_files_print_gh_identity_hints()$/,/^}$/p' "$bashrc")"
+# The diagnosis probes through the network deadline wrappers (state kept in the temp dir, no progress bar).
+for _net_fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_deadline _init_files_net_check; do
+    eval "$(sed -n "/^function ${_net_fn}()\$/,/^}\$/p" "$bashrc")"
+done
+export XDG_STATE_HOME="$tmpdir/state" init_files_host=testhost INIT_FILES_NET_PROGRESS=0
 _init_files_read_recorded_gh_account() { [[ -n "${REMOTE_TEST_RECORDED:-}" ]] && printf '%s\n' "$REMOTE_TEST_RECORDED"; }
 _init_files_gh_accounts_detailed() { printf '%b' "${REMOTE_TEST_ACCOUNTS:-}"; }
 unset GH_TOKEN GITHUB_TOKEN
 
 _init_files_is_github_https_host() { return 0; }
 _init_files_git_https() {
+    [[ -z "${REMOTE_TEST_SLEEP:-}" ]] || sleep "$REMOTE_TEST_SLEEP"
     printf '%s\n' "${REMOTE_TEST_ERROR:-fatal: Authentication failed for 'https://github.com/owner/repo.git'}" >&2
-    return 128
+    return "${REMOTE_TEST_RC:-128}"
 }
 _init_files_gh_active_account() { printf 'personal-account\n'; }
 _init_files_gh_token_probe_status() { printf '%s\n' "${REMOTE_TEST_TOKEN_STATUS:-invalid}"; }
@@ -100,5 +107,31 @@ assert_contains 'reports invalid stored account' "$got" 'gh auth switch -u thehc
 
 got="$(GH_TOKEN=x REMOTE_TEST_TOKEN_STATUS=valid _init_files_describe_remote_check_failure init-files "$tmpdir/repo" "$tmpdir/bin/git-test" 2>&1)" && rc=0 || rc=$?
 assert_contains 'flags GH_TOKEN override' "$got" 'GH_TOKEN/GITHUB_TOKEN is set'
+
+
+# A timed-out probe (the deadline helper's status 124) is an outage, not an authentication failure.
+got="$(REMOTE_TEST_RC=124 REMOTE_TEST_ERROR='' _init_files_describe_remote_check_failure init-files "$tmpdir/repo" "$tmpdir/bin/git-test" 2>&1)" && rc=0 || rc=$?
+assert_exit_nonzero 'a timed-out probe is a failed remote check' "$rc"
+assert_contains 'a timed-out probe is reported as a network outage' "$got" 'network outage: the check timed out'
+assert_not_contains 'a timed-out probe is not blamed on credentials' "$got" 'reauth'
+
+# During a recent outage the retry coordinator offers nothing (no credential hints, no cache_ssh, no prompt).
+mkdir -p "$tmpdir/state/init-files"
+date +%s > "$tmpdir/state/init-files/net-outage.testhost"
+got="$(_init_files_offer_remote_check_retry init-files "$tmpdir/repo" "$tmpdir/bin/git-test" 2>&1 < /dev/null)" && rc=0 || rc=$?
+assert_eq 'the retry coordinator declines during an outage' "$rc" '1'
+assert_contains 'it says why' "$got" 'Network outage detected'
+assert_not_contains 'it offers no credential hint' "$got" 'cache_ssh'
+rm -f "$tmpdir/state/init-files/net-outage.testhost"
+
+# The diagnosis itself times out (no marker beforehand): it creates the marker, and the coordinator must notice
+# right after it, before any credential handling or prompt.
+rm -f "$tmpdir/state/init-files/net-outage.testhost"
+got="$(REMOTE_TEST_SLEEP=30 INIT_FILES_NET_TIMEOUT_CHECK=1 _init_files_offer_remote_check_retry init-files "$tmpdir/repo" "$tmpdir/bin/git-test" 2>&1 < /dev/null)" && rc=0 || rc=$?
+assert_eq 'the coordinator declines when the diagnosis itself timed out' "$rc" '1'
+assert_contains 'it reports the outage after the diagnosis' "$got" 'skipping credential handling and the retry prompt'
+assert_not_contains 'it offers no cache_ssh hint after a timed-out diagnosis' "$got" 'cache_ssh'
+assert_not_contains 'it shows no retry prompt after a timed-out diagnosis' "$got" 'Retry init-files remote check'
+rm -f "$tmpdir/state/init-files/net-outage.testhost"
 
 test_summary

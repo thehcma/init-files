@@ -16,12 +16,12 @@ Every **function and alias name** defined in `bashrc`, `lib/*` and the root-leve
 
 - Name new functions and aliases with `_`: `update_pipx`, `_init_files_foo_bar` (private helpers keep the `_init_files_` prefix).
 - Rename an existing hyphenated one to `_` and update every reference (functions, completions, README / docs, `AGENTS.md`, tests, `claude/`).
-- When renaming something users type or that is saved (checkpoints, bookmarks), keep the old hyphenated name as a **legacy alias** in the "Legacy hyphenated launcher names" block of `bashrc`, and add it to the allowlist in `tests/shell-naming.test`.
+- When a rename changes something users type or that is saved (checkpoints, bookmarks, docs in other repos), update those references; the old hyphenated name is not kept as an alias.
 
 ## Do not
 
 - Define a new function or alias with `-` in its name. `tests/shell-naming.test` (run by `scripts/check` and CI) fails on it.
-- Add to the legacy alias list for something new; it exists only for the pre-rename names.
+- Keep a hyphenated alias for compatibility: there are no exceptions, so `tests/shell-naming.test` has no allowlist.
 
 ## Not covered (stay hyphenated where conventional)
 

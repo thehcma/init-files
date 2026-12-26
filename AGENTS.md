@@ -77,7 +77,7 @@ Tracked content is shared. Host-specific absolute tool paths are **generated on 
 | `scripts/check` | Local pre-PR runner: bash-n + shellcheck + `tests/*.test` (repository-helpers consumer pattern). |
 | `.github/workflows/ci.yml` | Guard + `.github/ci/bash-n` / `.github/ci/shellcheck` / `tests/*.test`. |
 | `.cursor/rules/no-sh-extension.mdc` | Always-on: no `.sh` suffix on tracked bash scripts. |
-| `.cursor/rules/shell-naming.mdc` | Always-on: shell function / alias names use `_`, never `-`; legacy hyphenated launcher aliases are the only exception (allowlisted in `tests/shell-naming.test`). |
+| `.cursor/rules/shell-naming.mdc` | Always-on: shell function / alias names use `_`, never `-`; no exceptions (`tests/shell-naming.test` has no allowlist). |
 | `AGENTS.md` | This file — long-term agent management. |
 | `.cursor/rules/platform-isolation.mdc` | Always-on isolation rules for Cursor. |
 | `.cursor/rules/tool-path-consistency.mdc` | Always-on tool-path contract (absolute paths, shared verifier). |
@@ -299,7 +299,8 @@ Interactive history / completion / `shopt` / fzf behavior for operators: [docs/s
 
 Conventions:
 
-- **Names**: functions and aliases use `_` as the word separator (`refresh_init_files`, never `refresh-init-files`); see [.cursor/rules/shell-naming.mdc](.cursor/rules/shell-naming.mdc). Renaming something users type or that is saved keeps the old name only as a legacy alias in the marked `bashrc` block.
+- **Network calls in the automatic / refresh paths** (daily check, `refresh_*`, clone) go through `_init_files_net_check` / `_init_files_net_fetch` / `_init_files_net_clone` (the `_init_files_net_deadline` family: time limit, progress bar, outage message, 60 s outage memory), never a bare `git fetch` / `ls-remote` / `clone`; do not make a credential-recovery offer when `_init_files_net_outage_recent` is true. User-typed git is not wrapped. README "Network deadlines", `tests/net-deadline.test`.
+- **Names**: functions and aliases use `_` as the word separator (`refresh_init_files`, never `refresh-init-files`); see [.cursor/rules/shell-naming.mdc](.cursor/rules/shell-naming.mdc).
 - Call tools via `"$init_tool_…"` when an absolute path was recorded — not bare `git`/`gpg` when the tools file defines them.
 - Path acceptance is shared via `lib/tool_path` (`init_files_verify_tool_path`); never use bare `[[ -x ]]` as the only gate for recorded tools.
 - Prefer short **why** comments on non-obvious control flow (locks, OS-tier forks, PATH bookkeeping); operator UX belongs in [docs/shell-ux.md](docs/shell-ux.md), not a narrated bashrc.
@@ -428,7 +429,8 @@ Copying transcript UUID dirs is optional secondary context, not a substitute for
 - Defaulting a new brew-installable tool to brew without checking for a local (no-admin) install mechanism first (see `.cursor/rules/local-install-preference.mdc`).
 - Hand-rolling another "download a GitHub release, extract, symlink into `~/.local`" implementation instead of extending `lib/release_install`.
 - Adding tracked bash scripts with a `.sh` suffix (see `.cursor/rules/no-sh-extension.mdc`).
-- Defining a shell function or alias with a hyphen in its name (see `.cursor/rules/shell-naming.mdc`); extending the legacy hyphenated alias list for anything new.
+- A bare `git fetch` / `ls-remote` / `clone` in a refresh or startup path (a dead network hangs the shell; use the `_init_files_net_*` wrappers).
+- Defining a shell function or alias with a hyphen in its name (see `.cursor/rules/shell-naming.mdc`).
 - Calling `exit` from sourced bashrc functions (use `return`; scripts use `init_files_die`).
 - Building a repo-wide argv sanitizer for interactive helpers (validate `bt` / `cache_ssh` entry points only).
 - Committing host `tools` files or secrets.

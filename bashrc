@@ -4376,9 +4376,14 @@ EOF
         # stored the path as typed (GNU tar strips the leading "/"); some tars
         # add "./". A directory is stored as "<name>/".
         member=""
+        literal_list=0
+        tar --quoting-style=literal -tf "$tmp_tar" > /dev/null 2>&1 && literal_list=1
         for c in "$target_base" "$target" "${target#/}" "${target#./}" "./$target_base" \
             "$target_base/" "$target/" "${target#/}/" "${target#./}/" "./$target_base/"; do
-            if grep -Fxq -- "$c" <<< "$listing"; then
+            # bsdtar prints a backslash doubled in a listing (no literal quoting
+            # style); a literal GNU listing is compared as is.
+            if grep -Fxq -- "$c" <<< "$listing" \
+                || { ((! literal_list)) && grep -Fxq -- "$(printf '%s' "$c" | sed 's/\\/&&/g')" <<< "$listing"; }; then
                 member="$c"
                 break
             fi
@@ -4412,7 +4417,10 @@ EOF
         if tar --no-wildcards -tf "$tmp_tar" > /dev/null 2>&1; then
             tar --no-wildcards -xOf "$tmp_tar" -- "$member"
         else
-            tar -xOf "$tmp_tar" -- "$member"
+            # bsdtar matches members as patterns: backslash-escape the
+            # pattern characters so the name stays literal.
+            pat="$(printf '%s' "$member" | sed 's/[][\\*?]/\\&/g')"
+            tar -xOf "$tmp_tar" -- "$pat"
         fi
     )
 }
@@ -9393,13 +9401,13 @@ _init_files_probe_origin_main()
         is_https=1
         git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
         remote_head=$(
-            INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
+            INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_check 'checking for updates' _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
                 | awk '{ print $1; exit }'
         )
     else
         remote_head=$(
             GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1" \
-                "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
+                _init_files_net_check 'checking for updates' "$git_bin" -C "$dir" ls-remote --heads origin main 2>/dev/null \
                 | awk '{ print $1; exit }'
         )
     fi
@@ -9561,7 +9569,7 @@ _init_files_describe_remote_check_failure()
         && _init_files_is_github_https_host; then
         is_https=1
         # No anonymous fallback in the probe: after a failed write (push) the authentication failure itself is what is diagnosed.
-        if fetch_error="$(INIT_FILES_GIT_NO_ANON=1 _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
+        if fetch_error="$(INIT_FILES_GIT_NO_ANON=1 _init_files_net_check 'probing the remote' _init_files_git_https "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
             printf '  Cause: the remote is reachable now; retry the update check.\n' >&2
             return 0
         else
@@ -9569,7 +9577,7 @@ _init_files_describe_remote_check_failure()
         fi
     else
         if fetch_error="$(GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1" \
-            "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
+            _init_files_net_check 'probing the remote' "$git_bin" -C "$dir" ls-remote --heads origin main 2>&1)"; then
             printf '  Cause: the remote is reachable now; retry the update check.\n' >&2
             return 0
         else
@@ -9577,6 +9585,14 @@ _init_files_describe_remote_check_failure()
         fi
     fi
 
+    if [[ "$rc" -eq 124 ]]; then
+        # The deadline helper's own status: the probe timed out (or was skipped after a recent timeout).
+        printf '  Cause: network outage: the check timed out; this is not an authentication failure.\n' >&2
+        if [[ "${OSTYPE:-}" == darwin* ]] && type network_restart > /dev/null 2>&1; then
+            printf '  If the Wi-Fi is stuck, try: network_restart\n' >&2
+        fi
+        return 1
+    fi
     if [[ "$fetch_error" =~ [Ss]econdary[[:space:]]rate[[:space:]]limit|[Aa]buse[[:space:]]detection|[Rr]ate[[:space:]]limit[[:space:]]exceeded ]]; then
         diagnosis=3
         printf '  Cause: GitHub explicitly reported an API/abuse rate limit; wait and retry, not reauthentication.\n' >&2
@@ -9645,10 +9661,20 @@ _init_files_offer_remote_check_retry()
     local reply is_https=0 diagnosis=1
 
     echo "init-files: could not reach ${label} origin/main." >&2
+    if _init_files_net_outage_recent; then
+        # The deadline helper already said so; credential hints and a retry prompt would only hit the same outage.
+        echo "  Network outage detected: skipping credential checks and the retry prompt." >&2
+        return 1
+    fi
     if _init_files_describe_remote_check_failure "$label" "${2:-}" "${3:-}"; then
         diagnosis=0
     else
         diagnosis=$?
+    fi
+    if _init_files_net_outage_recent; then
+        # The diagnosis itself may have timed out (creating the marker after the check above).
+        echo "  Network outage detected: skipping credential handling and the retry prompt." >&2
+        return 1
     fi
     if type _init_files_is_github_https_host > /dev/null 2>&1 && _init_files_is_github_https_host; then
         is_https=1
@@ -9985,11 +10011,11 @@ function refresh_init_config()
     if [[ "$origin" == https://* ]] && type _init_files_git_https > /dev/null 2>&1; then
         local git_result
         git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
-        INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
+        INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_fetch 'fetching private config' _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
             '+refs/heads/main:refs/remotes/origin/main' || {
             echo "refresh_init_config: fetch failed" >&2
-            if ! _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
-                || ! INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
+            if _init_files_net_outage_recent || ! _init_files_gh_auth_recover 'private-config' "$dir" "$git_bin" \
+                || ! INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_fetch 'fetching private config' _init_files_git_https "$git_bin" -C "$dir" fetch --quiet origin \
                     '+refs/heads/main:refs/remotes/origin/main'; then
                 [[ -z "$git_result" ]] || rm -f "$git_result"
                 return 1
@@ -9997,7 +10023,7 @@ function refresh_init_config()
         }
         type _init_files_record_gh_account > /dev/null 2>&1 && _init_files_record_gh_account 'private-config' "$git_result"
         [[ -z "$git_result" ]] || rm -f "$git_result"
-    elif ! GIT_TERMINAL_PROMPT=0 "$git_bin" -C "$dir" fetch --quiet origin \
+    elif ! GIT_TERMINAL_PROMPT=0 _init_files_net_fetch 'fetching private config' "$git_bin" -C "$dir" fetch --quiet origin \
         '+refs/heads/main:refs/remotes/origin/main'; then
         echo "refresh_init_config: fetch failed" >&2
         return 1
@@ -10426,20 +10452,27 @@ function refresh_init_files()
     if [[ ! -d "$init_files_dir/.git" ]]; then
         mkdir -p "$(dirname "$init_files_dir")" || return 1
         if [[ $github_https -eq 1 ]]; then
-            if ! _init_files_git_https "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1 \
+            if ! _init_files_net_clone 'cloning init-files' _init_files_git_https "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1 \
                 && ! { [[ $quiet -eq 0 ]] \
+                    && ! _init_files_net_outage_recent \
                     && _init_files_offer_gh_reauth "$(_init_files_expected_gh_handle 'init-files' "$init_files_repo")" 'init-files' \
-                    && _init_files_git_https "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; }; then
+                    && _init_files_net_clone 'cloning init-files' _init_files_git_https "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; }; then
                 if [[ $quiet -eq 0 ]]; then
                     echo "refresh_init_files: failed to clone $init_files_repo" >&2
-                    echo "  Fix credentials, then retry: gh auth login && refresh_init_files --github-https" >&2
+                    if _init_files_net_outage_recent; then
+                        echo "  Network outage: retry refresh_init_files when the connection is back." >&2
+                    else
+                        echo "  Fix credentials, then retry: gh auth login && refresh_init_files --github-https" >&2
+                    fi
                 fi
                 return 1
             fi
         else
-            if ! "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; then
+            if ! _init_files_net_clone 'cloning init-files' "$init_tool_git" clone --depth 1 --branch main "$init_files_repo" "$init_files_dir" >/dev/null 2>&1; then
                 if [[ $quiet -eq 0 ]]; then
-                    if type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
+                    if _init_files_net_outage_recent; then
+                        echo "refresh_init_files: failed to clone $init_files_repo (network outage); retry when the connection is back." >&2
+                    elif type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
                         _init_files_print_github_ssh_auth_help refresh_init_files
                     else
                         echo "refresh_init_files: failed to clone $init_files_repo" >&2
@@ -10458,14 +10491,14 @@ function refresh_init_files()
         if [[ $github_https -eq 1 ]]; then
             fetch_ok=0
             git_result="$(mktemp "${TMPDIR:-/tmp}/init-files-git-result.XXXXXX" 2> /dev/null || true)"
-            if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
+            if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_fetch 'fetching init-files' _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                 fetch_ok=1
-            elif type _init_files_ensure_github_https_creds > /dev/null 2>&1; then
-                # Helper may be missing/stale; re-point at gh and retry once.
+            elif ! _init_files_net_outage_recent && type _init_files_ensure_github_https_creds > /dev/null 2>&1; then
+                # Helper may be missing/stale; re-point at gh and retry once (not during an outage: gh would hit the network again).
                 git config --global --unset-all credential.https://github.com.helper 2>/dev/null || true
                 _init_files_ensure_github_https_creds
                 : > "$fetch_err_file"
-                if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
+                if INIT_FILES_GIT_RESULT_FILE="$git_result" _init_files_net_fetch 'fetching init-files' _init_files_git_https "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                     fetch_ok=1
                 fi
             fi
@@ -10475,14 +10508,17 @@ function refresh_init_files()
             [[ -z "$git_result" ]] || rm -f "$git_result"
         else
             fetch_ok=0
-            if "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
+            if _init_files_net_fetch 'fetching init-files' "$init_tool_git" -C "$init_files_dir" fetch --quiet origin main 2>"$fetch_err_file"; then
                 fetch_ok=1
             fi
         fi
         if [[ $fetch_ok -eq 0 ]]; then
             fetch_err=$(cat "$fetch_err_file" 2>/dev/null || true)
             rm -f "$fetch_err_file" 2>/dev/null || true
-            if [[ $quiet -eq 0 ]]; then
+            if _init_files_net_outage_recent; then
+                # Already reported by the deadline helper; the auth / credential hints below would mislead.
+                [[ $quiet -eq 1 ]] || echo "refresh_init_files: network outage; keeping current clone" >&2
+            elif [[ $quiet -eq 0 ]]; then
                 if printf '%s' "$fetch_err" | command grep -qiE 'permission denied|publickey|could not read from remote|authentication failed|401|403|terminal prompts disabled'; then
                     if [[ $github_https -eq 1 ]]; then
                         echo "refresh_init_files: git fetch failed (GitHub HTTPS auth)." >&2
@@ -10793,20 +10829,22 @@ function _init_iterm2_git_run()
     if [[ "$url" == https://* ]] && type _init_files_git_https > /dev/null 2>&1; then
         local rc=0 err_file
         err_file="$(mktemp "${TMPDIR:-/tmp}/iterm2-git.err.XXXXXX")" || {
-            _init_files_git_https "$git_bin" -C "$dir" "$@"
+            _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@"
             return $?
         }
-        _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
-        if [[ $rc -ne 0 ]] && command grep -qiE 'authentication failed|401|403|terminal prompts disabled|repository not found' "$err_file" \
+        _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
+        # The deadline wraps only the git calls; the interactive credential recovery stays in the foreground
+        # (it reads from the terminal), and is skipped during an outage (gh would hit the network again).
+        if [[ $rc -ne 0 ]] && ! _init_files_net_outage_recent && command grep -qiE 'authentication failed|401|403|terminal prompts disabled|repository not found' "$err_file" \
             && _init_files_gh_auth_recover 'init-files' "$dir" "$git_bin"; then
             rc=0
-            _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
+            _init_files_net_fetch 'fetching iTerm settings' _init_files_git_https "$git_bin" -C "$dir" "$@" 2>"$err_file" || rc=$?
         fi
         cat "$err_file" >&2
         rm -f "$err_file"
         return "$rc"
     fi
-    GIT_TERMINAL_PROMPT=0 "$git_bin" -C "$dir" "$@"
+    GIT_TERMINAL_PROMPT=0 _init_files_net_fetch 'fetching iTerm settings' "$git_bin" -C "$dir" "$@"
 }
 
 function _init_iterm2_live_curated()
@@ -11157,20 +11195,20 @@ EOF
             if type _init_files_git_https > /dev/null 2>&1; then
                 origin_url="$("$init_tool_git" -C "$repo_dir" remote get-url origin 2>/dev/null || true)"
                 if [[ "$origin_url" == https://* ]]; then
-                    _init_files_git_https "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
+                    _init_files_net_fetch 'fetching vim settings' _init_files_git_https "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
                         || {
                             printf 'refresh_vimrc: warning: git fetch failed\n' >&2
-                            if _init_files_gh_auth_recover 'init-files' "$repo_dir" "$init_tool_git"; then
-                                _init_files_git_https "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
+                            if ! _init_files_net_outage_recent && _init_files_gh_auth_recover 'init-files' "$repo_dir" "$init_tool_git"; then
+                                _init_files_net_fetch 'fetching vim settings' _init_files_git_https "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
                                     || printf 'refresh_vimrc: warning: git fetch failed\n' >&2
                             fi
                         }
                 else
-                    GIT_TERMINAL_PROMPT=0 "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
+                    GIT_TERMINAL_PROMPT=0 _init_files_net_fetch 'fetching vim settings' "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
                         || printf 'refresh_vimrc: warning: git fetch failed\n' >&2
                 fi
             else
-                "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
+                _init_files_net_fetch 'fetching vim settings' "$init_tool_git" -C "$repo_dir" fetch --quiet origin main 2>/dev/null \
                     || printf 'refresh_vimrc: warning: git fetch failed\n' >&2
             fi
         fi
@@ -14814,15 +14852,19 @@ _init_files_read_recorded_gh_account()
 # Usage: _init_files_record_gh_account LABEL [GIT-RESULT-FILE]
 _init_files_record_gh_account()
 {
-    local label="${1:-}" path dir account
+    local label="${1:-}" path dir account="" result=""
 
     [[ -n "$label" ]] || return 0
-    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then the
-    # active account did not reach this remote, so it is not recorded as the one that did.
-    # A result file that was supplied must say "auth": empty or unreadable (the write failed, or the call was
-    # not through gh's token) is not evidence that the active account reached the remote. No file: as before.
-    if [[ -n "${2:-}" ]] && [[ ! -r "$2" || "$(cat "$2" 2> /dev/null)" != auth ]]; then return 0; fi
-    account="$(_init_files_gh_active_account 2>/dev/null || true)"
+    # The call that just succeeded may have been anonymous (gh's token was rejected; result file $2): then no gh
+    # account reached this remote. "auth <login>" names the account whose token the request used and is what gets
+    # recorded; a bare "auth", empty or unreadable file is not evidence of which account worked, so nothing is
+    # recorded. No result file: the active account, as before.
+    if [[ -n "${2:-}" ]]; then
+        result="$(cat "$2" 2> /dev/null || true)"
+        case "$result" in "auth "?*) account="${result#auth }" ;; *) return 0 ;; esac
+    else
+        account="$(_init_files_gh_active_account 2>/dev/null || true)"
+    fi
     [[ -n "$account" ]] || return 0
     path="$(_init_files_gh_account_stamp_path "$label")" || return 0
     dir=$(dirname -- "$path")
@@ -14896,7 +14938,7 @@ _init_files_is_github_https_host()
 
 
 # Reports how a _init_files_git_https call authenticated, for the caller that asked
-# (INIT_FILES_GIT_RESULT_FILE=<file>): "auth" with gh's token, "anon" after the anonymous retry. Per call, so it
+# (INIT_FILES_GIT_RESULT_FILE=<file>): "auth <login>" with gh's token (login = the account it came from), "anon" after the anonymous retry. Per call, so it
 # survives command substitutions and cannot be changed by a concurrent refresh.
 _init_files_git_result()
 {
@@ -14995,6 +15037,163 @@ _init_files_warn_gh_token_unusable()
     return 0
 }
 
+# --- network deadlines ----------------------------------------------------------------------------------------
+# The automatic and refresh paths (the daily update check, refresh_init_files / _config / _vimrc / _iterm_settings)
+# talk to GitHub; on a dead or stuck network (hotel Wi-Fi) git would leave the shell hanging. This runs a command
+# under a time limit, shows an elapsed / limit bar on a terminal while it waits (after a 2s grace, so quick
+# operations never flicker), and on expiry says so and returns 124. A recent timeout is remembered
+# (INIT_FILES_NET_OUTAGE_MEMORY seconds, default 60, per host) so the following operations, and new shells, skip
+# the wait instead of each timing out in turn. Your own interactive git commands are not wrapped. macOS ships no
+# `timeout`, hence the polling watchdog. INIT_FILES_NET_PROGRESS=0 hides the bar.
+function _init_files_net_outage_file()
+{
+    # The canonical per-host key (ComputerName on macOS, the model on Termux), not the raw hostname: a shared
+    # home must not let one host's outage suppress operations on a healthy peer.
+    printf '%s/init-files/net-outage.%s' "${XDG_STATE_HOME:-$HOME/.local/state}" "${init_files_host:-${HOSTNAME%%.*}}"
+}
+
+# True when a network operation timed out within the last INIT_FILES_NET_OUTAGE_MEMORY seconds.
+function _init_files_net_outage_recent()
+{
+    local file ts now
+    file="$(_init_files_net_outage_file)"
+    [[ -r "$file" ]] || return 1
+    read -r ts < "$file" 2> /dev/null || return 1
+    [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+    now="$(date +%s)"
+    (( now >= ts && now - ts < ${INIT_FILES_NET_OUTAGE_MEMORY:-60} ))
+}
+
+# Signals the whole process group of the command started by _init_files_net_deadline (it runs as its own group
+# leader), so nested helpers (git -> git-remote-https -> ssh) go down with it and none is left holding a pipe
+# open; falls back to the direct children when the group is not there.
+function _init_files_net_signal()
+{
+    local sig="$1" pid="$2"
+    kill "-${sig}" -- "-${pid}" 2> /dev/null && return 0
+    pkill "-${sig}" -P "$pid" 2> /dev/null || true
+    kill "-${sig}" "$pid" 2> /dev/null || true
+    return 0
+}
+
+# Usage: INIT_FILES_NET_LABEL='what it does' _init_files_net_deadline SECONDS COMMAND [ARGS...]
+# stdout / stderr / the exit status of COMMAND pass through; 124 means it timed out (or was skipped).
+function _init_files_net_deadline()
+{
+    local secs="$1" label="${INIT_FILES_NET_LABEL:-network}" file hint progress=""
+    shift
+    # A limit that is not a whole number of seconds (08, 0.5, "") would make the elapsed-time comparison fail on
+    # every poll and the command never reach its deadline: normalize digits, otherwise warn and use 60.
+    if [[ "$secs" =~ ^[0-9]+$ ]] && ((10#$secs > 0)); then
+        secs=$((10#$secs))
+    else
+        printf 'WARNING: network time limit "%s" is not a whole number of seconds; using 60\n' "$secs" >&2
+        secs=60
+    fi
+    file="$(_init_files_net_outage_file)"
+    hint='check the connection'
+    if [[ "$OSTYPE" == darwin* ]] && type network_restart > /dev/null 2>&1; then
+        hint='if the Wi-Fi is stuck, try: network_restart'
+    fi
+    # Where a human can see messages even when the caller redirected stderr (2>/dev/null, $(...)): stderr
+    # when it is a terminal, else /dev/tty in an interactive shell. The progress bar is a separate switch.
+    local tty_target=""
+    if [[ -t 2 ]]; then
+        tty_target=err
+    elif [[ $- == *i* ]] && { : > /dev/tty; } 2> /dev/null; then
+        tty_target="tty"
+    fi
+    if _init_files_net_outage_recent; then
+        if [[ "$tty_target" == tty ]]; then
+            printf '%s: skipped, a network outage was detected moments ago (%s)\n' "$label" "$hint" > /dev/tty
+        else
+            printf '%s: skipped, a network outage was detected moments ago (%s)\n' "$label" "$hint" >&2
+        fi
+        return 124
+    fi
+    if [[ -n "$tty_target" && "${INIT_FILES_NET_PROGRESS:-1}" != 0 && "${TERM:-dumb}" != dumb ]]; then
+        progress="$tty_target"
+    fi
+    (
+        local pid start el timed_out=0 rc=0 filled i bar full='█' empty='░'
+        case "$tty_target" in
+            err) exec 9>&2 ;;
+            tty) exec 9> /dev/tty ;;
+            *) exec 9> /dev/null ;;
+        esac
+        case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+            *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) ;;
+            *) full='#'; empty='-' ;;
+        esac
+        # Job control gives the command its own process group (pid == pgid), so it can be signalled as a whole.
+        # stdin is /dev/null, as for any background command without job control (these never read the terminal).
+        # The command keeps the caller's stderr (fd 8); this subshell's own stderr is silenced so job-control
+        # notices ("[1]+ Done ...") never reach the caller.
+        exec 8>&2 2> /dev/null
+        set -m
+        "$@" < /dev/null 2>&8 &
+        pid=$!
+        # Ctrl-C / TERM reach this watcher, not the command (own group): pass them on to the whole group, escalate
+        # to KILL after 1s like a timeout, and reap it so nothing outlives the watcher or holds the caller's pipe.
+        trap '_init_files_net_signal TERM "$pid"; sleep 1; _init_files_net_signal KILL "$pid"; wait "$pid" 2> /dev/null; [[ -z "$progress" ]] || printf "\r\033[K" >&9; exit 130' INT TERM
+        start=$SECONDS
+        while kill -0 "$pid" 2> /dev/null; do
+            el=$((SECONDS - start))
+            if ((el >= secs)); then
+                timed_out=1
+                _init_files_net_signal TERM "$pid"
+                sleep 1
+                _init_files_net_signal KILL "$pid"
+                break
+            fi
+            if [[ -n "$progress" ]] && ((el >= 2)); then
+                filled=$((el * 20 / secs))
+                bar=''
+                i=0
+                while ((i < 20)); do
+                    if ((i < filled)); then bar="${bar}${full}"; else bar="${bar}${empty}"; fi
+                    i=$((i + 1))
+                done
+                printf '\r\033[K  %s  %s  %ss / %ss' "$label" "$bar" "$el" "$secs" >&9
+            fi
+            sleep 0.2 2> /dev/null || sleep 1
+        done
+        wait "$pid" 2> /dev/null || rc=$?
+        [[ -z "$progress" ]] || printf '\r\033[K' >&9
+        if ((timed_out)); then
+            if mkdir -p "${file%/*}" 2> /dev/null; then date +%s > "$file" 2> /dev/null || true; fi
+            if [[ -n "$tty_target" ]]; then
+                printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&9
+            else
+                printf '%s: no answer after %ss: network outage? (%s)\n' "$label" "$secs" "$hint" >&8
+            fi
+            exit 124
+        fi
+        if ((rc == 0)); then rm -f "$file" 2> /dev/null || true; fi
+        exit "$rc"
+    )
+}
+
+# Per-class limits (override with the INIT_FILES_NET_TIMEOUT_* variables): a reachability check, a fetch, a clone.
+function _init_files_net_check()
+{
+    local label="$1"
+    shift
+    INIT_FILES_NET_LABEL="$label" _init_files_net_deadline "${INIT_FILES_NET_TIMEOUT_CHECK:-20}" "$@"
+}
+function _init_files_net_fetch()
+{
+    local label="$1"
+    shift
+    INIT_FILES_NET_LABEL="$label" _init_files_net_deadline "${INIT_FILES_NET_TIMEOUT_FETCH:-60}" "$@"
+}
+function _init_files_net_clone()
+{
+    local label="$1"
+    shift
+    INIT_FILES_NET_LABEL="$label" _init_files_net_deadline "${INIT_FILES_NET_TIMEOUT_CLONE:-120}" "$@"
+}
+
 # HTTPS git via gh token header — never prompt for Username.
 # A rejected token (401/403: gh keeps printing a stored token after `gh auth status` marked it invalid) must
 # not block a public remote: the same command is retried once with no credentials. If that works the
@@ -15003,12 +15202,25 @@ _init_files_warn_gh_token_unusable()
 _init_files_git_https()
 {
     local git_bin="$1"
-    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0
+    local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0 gh_login=""
     _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
-        token=$("$gh_bin" auth token 2>/dev/null || true)
+        # Name the account first (stored credentials only, from local config) and take that account's token, so the login reported with the result is the one
+        # whose token this request used even if gh's active account changes meanwhile (one extra gh call).
+        # An exported GH_TOKEN / GITHUB_TOKEN takes precedence in gh itself; `--user` would bypass it.
+        # `gh config get user` reads the local config only (no API call that a stalled network could hold up).
+        # Only for a github.com target: elsewhere (GH_HOST / Enterprise) the unqualified lookup stays.
+        if [[ $gh_target -eq 1 && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_HOST:-}${GH_ENTERPRISE_TOKEN:-}" ]]; then
+            gh_login="$("$gh_bin" config get -h github.com user 2> /dev/null || true)"
+            [[ "$gh_login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || gh_login=""
+        fi
+        if [[ -n "$gh_login" ]]; then
+            token=$("$gh_bin" auth token --hostname github.com --user "$gh_login" 2>/dev/null || true)
+        else
+            token=$("$gh_bin" auth token 2>/dev/null || true)
+        fi
         if [[ -n "$token" ]]; then
             basic=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
             err_file="$(mktemp 2>/dev/null || true)"
@@ -15029,7 +15241,7 @@ _init_files_git_https()
                 cat "$err_file" >&2
                 rm -f "$err_file"
                 if [[ $gh_target -eq 1 ]]; then rm -f "$(_init_files_gh_state_path gh-anon-fallback)"; fi
-                _init_files_git_result auth
+                _init_files_git_result "auth${gh_login:+ $gh_login}"
                 return 0
             fi
             # Reads only: a push or any write must not be retried anonymously, and a diagnostic probe
@@ -15130,7 +15342,10 @@ _init_files_ensure_github_https_creds()
     [[ -n "$git_bin" && -x "$git_bin" ]] || return 0
     gh_bin="$(command -v gh 2>/dev/null || true)"
     [[ -n "$gh_bin" && -x "$gh_bin" ]] || return 0
-    "$gh_bin" auth status >/dev/null 2>&1 || return 0
+    # A local config read, not `gh auth status`: that one calls the API (it can stall on a dead network) and can
+    # rotate refreshable credentials, which a kill timer must not interrupt. Skipped during a known outage.
+    if type _init_files_net_outage_recent > /dev/null 2>&1 && _init_files_net_outage_recent; then return 0; fi
+    [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" || -n "$("$gh_bin" config get -h github.com user 2>/dev/null || true)" ]] || return 0
 
     helper=$("$git_bin" config --global --get credential.https://github.com.helper 2>/dev/null || true)
     if [[ "$helper" == "$gh_helper" ]]; then
@@ -15200,13 +15415,6 @@ if [[ -n "$init_tool_aria2c" ]]; then
     alias aria="$init_tool_aria2c --continue=true --max-tries=0 --retry-wait=5 --timeout=60 --split=16 --max-connection-per-server=16 --min-split-size=10M --file-allocation=none --enable-dht=true --seed-time=0"
 fi
 [[ -n "$init_tool_bc" ]] && alias bc="$init_tool_bc -l"
-# Legacy hyphenated launcher names, kept only so checkpoints and muscle memory from before the
-# underscore rename (.cursor/rules/shell-naming.mdc) still work; tests/shell-naming.test allowlists
-# exactly these. Do not add to this list. Remove once no saved checkpoint can name them.
-alias az-brk-tech='az_brk_tech'
-alias claude-bhe='claude_bhe'
-alias claude-brk-commons='claude_brk_commons'
-alias claude-brk-tech='claude_brk_tech'
 alias brpmoff='printf "\e[?2004l"'
 [[ -n "$init_tool_clear" ]] && alias cls="$init_tool_clear"
 [[ -n "$init_tool_colordiff" ]] && alias diff="$init_tool_colordiff"

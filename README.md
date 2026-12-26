@@ -407,6 +407,23 @@ The `copilot` bash function is a thin wrapper around `gh copilot` (the installed
 
 `gh auth status`'s "invalid" verdict conflates a genuinely revoked/expired token with one that is merely rate-limited (both print the same "Failed to log in ... invalid keyring token" text). Picking a flagged account first probes its real token directly against `/rate_limit` (free — this endpoint never itself costs API quota): if the token actually works, it's used as-is with a note that gh's warning was a false alarm; if it's rate-limited, you're told so (with the reset time) and the active account is used instead — no reauth offered, since nothing is broken; only a genuine `401` gets the `gh auth refresh -h github.com -u <account>` offer. Non-interactive shells, and hosts with 0–1 known accounts, skip the prompt and use the active account as-is.
 
+### Network deadlines (a dead network never hangs the shell)
+
+The automatic and refresh paths talk to GitHub: the daily update check, `refresh_init_files`, `refresh_init_config`, `refresh_vimrc`, `refresh_iterm_settings`. On a dead or stuck network (hotel Wi-Fi) a plain `git fetch` would sit there, so each of those git operations runs under a time limit (`_init_files_net_deadline`; macOS ships no `timeout`, so it is a small polling watchdog):
+
+| Operation | Limit | Override |
+| --- | --- | --- |
+| reachability check (`ls-remote`, the daily check and the failure diagnosis) | 20 s | `INIT_FILES_NET_TIMEOUT_CHECK` |
+| fetch (`refresh_*`) | 60 s | `INIT_FILES_NET_TIMEOUT_FETCH` |
+| clone (first install) | 120 s | `INIT_FILES_NET_TIMEOUT_CLONE` |
+
+- **Progress bar.** After a 2 s grace (quick operations never flicker) a one-line bar shows what is being waited for and for how long, `  fetching init-files  ████░░░░░░░░░░░░░░░░  9s / 60s`, and clears itself when the operation ends. It draws only on a terminal (stderr, or `/dev/tty` in an interactive shell); `INIT_FILES_NET_PROGRESS=0` hides it.
+- **Outage message.** On expiry it says `<operation>: no answer after Ns: network outage?` and, on macOS, points at `network_restart`. The operation's exit status is 124.
+- **Outage memory.** A timeout is remembered for 60 s (`INIT_FILES_NET_OUTAGE_MEMORY`, per host, `~/.local/state/init-files/net-outage.<host>`): the next operations, and any new terminal tab, are skipped at once instead of each waiting out its own limit, and the credential-recovery offers that would only hit the network again are not made. A success clears it.
+- **Not covered, on purpose.** The git commands you type yourself are not wrapped (a large clone can legitimately take minutes). `curl` calls already carry `--max-time`; `apt` / `dnf` probes already use `timeout 5`.
+
+Tests: `tests/net-deadline.test`.
+
 ### Overrides (optional)
 
 | Variable | Default / role |

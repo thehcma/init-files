@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# _init_files_net_deadline (bashrc): a time limit for the network operations of the automatic / refresh paths, with an
+# elapsed / limit bar on a terminal, an outage message on expiry, and a short memory of the outage so the next
+# operations (and new shells) do not wait again. Only these functions are extracted from bashrc; nothing is sourced
+# whole, no network is touched: the "commands" are sleeps and echoes.
+# shellcheck disable=SC2016  # the bash -c programs are single-quoted on purpose
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# The deadline functions, extracted (the repo's tests never source the whole bashrc).
+src="${work}/funcs"
+for fn in _init_files_net_outage_file _init_files_net_outage_recent _init_files_net_signal _init_files_net_deadline \
+    _init_files_net_check _init_files_net_fetch _init_files_net_clone; do
+  sed -n "/^function ${fn}()/,/^}/p" "${root}/bashrc" >> "$src"
+done
+
+# Runs a snippet in a fresh bash with the functions loaded and state under $work (no real ~/.local/state).
+sh_run() {
+  HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=testhost INIT_FILES_NET_PROGRESS=0 \
+    bash --norc --noprofile -c 'source "$1"; shift; eval "$1"' _ "$src" "$1"
+}
+
+# --- pass-through -------------------------------------------------------------------------------------------
+out="$(sh_run '_init_files_net_deadline 5 echo hello; echo "rc=$?"' 2>&1)"
+assert_eq "a quick command passes output and status through" "$out" $'hello\nrc=0'
+out="$(sh_run '_init_files_net_deadline 5 sh -c "echo oops >&2; exit 7"; echo "rc=$?"' 2>&1)"
+assert_eq "a failing command keeps its status and stderr" "$out" $'oops\nrc=7'
+out="$(sh_run 'x="$(_init_files_net_deadline 5 echo captured)"; echo "got=$x"' 2>&1)"
+assert_eq "output can be captured with \$(...)" "$out" 'got=captured'
+out="$(sh_run 'f() { echo "from-a-function $1"; }; _init_files_net_deadline 5 f arg' 2>&1)"
+assert_eq "a shell function can be the command" "$out" 'from-a-function arg'
+
+
+# No job-control notice ("[1]+ Done ...") leaks into the caller's stderr, even in an interactive shell.
+out="$(sh_run 'set -m; _init_files_net_deadline 5 echo hi' 2>&1)"
+assert_eq "no job-control notice reaches the caller" "$out" 'hi'
+# Cancelling the watcher (TERM) also stops a worker that ignores TERM, and returns promptly.
+cancel_out="$(sh_run '_init_files_net_deadline 30 sh -c "trap \"\" TERM; echo \$\$ > '"${work}"'/wpid; while :; do sleep 0.2; done" & w=$!; sleep 1; pkill -TERM -P $w; echo "pkill=$?"; t0=$SECONDS; wait $w; echo "wait=$? took=$((SECONDS - t0))"' 2>&1 || true)"
+wpid="$(cat "${work}/wpid" 2> /dev/null || true)"
+took="$(sed -n 's/.*took=\([0-9]*\).*/\1/p' <<< "$cancel_out")"
+assert_contains "the cancel signal was delivered to the watcher" "$cancel_out" 'pkill=0'
+assert_contains "the watcher reports cancellation (130)" "$cancel_out" 'wait=130'
+if [[ -n "$took" ]] && ((took < 10)); then pass_case "cancellation returns well before the 30s deadline"; else fail_case "cancellation returns well before the 30s deadline (took=${took:-?})"; fi
+sleep 0.5
+if [[ -n "$wpid" ]] && ! kill -0 "$wpid" 2> /dev/null; then pass_case "cancelling the watcher also kills a TERM-ignoring worker"; else [[ -z "$wpid" ]] || kill -9 "$wpid" 2> /dev/null; fail_case "cancelling the watcher also kills a TERM-ignoring worker"; fi
+# A limit that is not whole seconds is reported and replaced, not silently never reached.
+out="$(sh_run '_init_files_net_deadline 0.5 echo ok; _init_files_net_deadline 08 echo ok8' 2>&1)"
+assert_contains "a fractional limit is reported" "$out" 'not a whole number of seconds'
+assert_contains "and the command still runs" "$out" 'ok'
+assert_contains "a zero-padded limit is accepted" "$out" 'ok8'
+assert_eq "a zero-padded limit raises no warning" "$(grep -c WARNING <<< "$out")" 1
+
+# --- timeout, message, outage memory ------------------------------------------------------------------------
+start=$SECONDS
+out="$(sh_run 'INIT_FILES_NET_LABEL="checking things" _init_files_net_deadline 1 sleep 30; echo "rc=$?"' 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a hung command returns 124" "$out" 'rc=124'
+assert_contains "the message names the operation and the outage" "$out" 'checking things: no answer after 1s: network outage?'
+if ((took <= 6)); then pass_case "the hung command was cut off in ${took}s (limit 1s)"; else fail_case "the hung command ran ${took}s (limit 1s)"; fi
+if [[ -s "${work}/state/init-files/net-outage.testhost" ]]; then pass_case "the outage is remembered"; else fail_case "the outage is remembered"; fi
+
+start=$SECONDS
+out="$(sh_run 'INIT_FILES_NET_LABEL="again" _init_files_net_deadline 30 sleep 30; echo "rc=$?"' 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a second operation is skipped, not waited for" "$out" 'skipped, a network outage was detected moments ago'
+assert_contains "the skip returns 124" "$out" 'rc=124'
+if ((took <= 3)); then pass_case "the skip was immediate (${took}s)"; else fail_case "the skip took ${took}s"; fi
+
+out="$(sh_run 'INIT_FILES_NET_OUTAGE_MEMORY=0 _init_files_net_deadline 5 echo back; echo "rc=$?"' 2>&1)"
+assert_eq "with no memory the operation runs again" "$out" $'back\nrc=0'
+if [[ -e "${work}/state/init-files/net-outage.testhost" ]]; then fail_case "a success clears the outage memory"; else pass_case "a success clears the outage memory"; fi
+
+# Wrappers use their class limits and labels.
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_FETCH=1 _init_files_net_fetch "fetching x" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_fetch uses its limit and label" "$out" 'fetching x: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_CHECK=1 _init_files_net_check "checking y" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_check uses its limit and label" "$out" 'checking y: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+out="$(sh_run 'INIT_FILES_NET_TIMEOUT_CLONE=1 _init_files_net_clone "cloning z" sleep 30; echo "rc=$?"' 2>&1)"
+assert_contains "_init_files_net_clone uses its limit and label" "$out" 'cloning z: no answer after 1s'
+rm -f "${work}/state/init-files/net-outage.testhost"
+
+# --- progress bar on a terminal -----------------------------------------------------------------------------
+if command -v python3 > /dev/null 2>&1; then
+  pty_out="$(python3 - "$src" "$work" <<'PY'
+import os, pty, sys
+src, work = sys.argv[1:3]
+env = dict(os.environ, HOME=work + "/home", XDG_STATE_HOME=work + "/state", init_files_host="testhost", TERM="xterm", LC_ALL="en_US.UTF-8")
+env.pop("INIT_FILES_NET_PROGRESS", None)
+chunks = []
+def read(fd):
+    d = os.read(fd, 4096); chunks.append(d); return d
+prog = 'source "$1"; INIT_FILES_NET_LABEL="waiting for GitHub" _init_files_net_deadline 6 sleep 4; echo "rc=$?"'
+os.environ.update(env)
+pty.spawn(["bash", "--norc", "--noprofile", "-c", prog, "_", src], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+)"
+  assert_contains "the bar shows the label on a terminal" "$pty_out" 'waiting for GitHub'
+  assert_contains "the bar shows elapsed / limit" "$pty_out" 's / 6s'
+  assert_contains "the bar clears itself and the command finishes" "$pty_out" 'rc=0'
+  rm -f "${work}/state/init-files/net-outage.testhost"
+  # No bar when not on a terminal (stderr captured above had none: INIT_FILES_NET_PROGRESS=0 and no tty).
+  out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=testhost bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 6 sleep 3; echo done' _ "$src" 2>&1)"
+  assert_eq "no bar when stderr is not a terminal" "$out" 'done'
+fi
+
+
+# --- the outage marker is keyed by the canonical host key, not the raw hostname --------------------------------
+rm -f "${work}/state/init-files/"net-outage.*
+sh_run 'INIT_FILES_NET_LABEL=x _init_files_net_deadline 1 sleep 30' > /dev/null 2>&1 || true
+if [[ -s "${work}/state/init-files/net-outage.testhost" ]]; then pass_case "the marker uses init_files_host"; else fail_case "the marker uses init_files_host"; fi
+out="$(HOME="${work}/home" XDG_STATE_HOME="${work}/state" init_files_host=otherhost HOSTNAME=testhost INIT_FILES_NET_PROGRESS=0 \
+  bash --norc --noprofile -c 'source "$1"; _init_files_net_deadline 5 echo ran' _ "$src" 2>&1)"
+assert_eq "another host's outage does not suppress this host" "$out" 'ran'
+rm -f "${work}/state/init-files/"net-outage.*
+
+# --- the outage message survives a caller that discards stderr -------------------------------------------------
+if command -v python3 > /dev/null 2>&1; then
+  pty_out="$(python3 - "$src" "$work" <<'PY'
+import os, pty, sys
+src, work = sys.argv[1:3]
+os.environ.update(HOME=work + "/home", XDG_STATE_HOME=work + "/state", init_files_host="testhost", TERM="dumb", INIT_FILES_NET_PROGRESS="0")
+chunks = []
+def read(fd):
+    d = os.read(fd, 4096); chunks.append(d); return d
+# An interactive shell on a terminal; the caller throws stderr away, as the daily check does.
+prog = 'source "$1"; INIT_FILES_NET_LABEL="daily check" _init_files_net_deadline 1 sleep 30 2> /dev/null; echo "rc=$?"'
+pty.spawn(["bash", "--norc", "--noprofile", "-i", "-c", prog, "_", src], read)
+sys.stdout.write(b"".join(chunks).decode(errors="replace"))
+PY
+)"
+  assert_contains "the outage message reaches the terminal despite 2>/dev/null, TERM=dumb and no bar" "$pty_out" 'daily check: no answer after 1s: network outage?'
+  rm -f "${work}/state/init-files/"net-outage.*
+fi
+
+# --- structure: recovery stays out of the background, and is skipped during an outage -------------------------
+if grep -qE '_init_files_net_fetch .*_init_iterm2_git_run' "${root}/bashrc"; then fail_case "_init_iterm2_git_run is not wrapped whole (its recovery reads the terminal)"; else pass_case "_init_iterm2_git_run is not wrapped whole (its recovery reads the terminal)"; fi
+iterm_fn="$(sed -n '/^function _init_iterm2_git_run()/,/^}/p' "${root}/bashrc")"
+assert_contains "the iTerm helper bounds its own git calls" "$iterm_fn" "_init_files_net_fetch 'fetching iTerm settings' _init_files_git_https"
+assert_contains "the iTerm helper skips credential recovery during an outage" "$iterm_fn" '! _init_files_net_outage_recent'
+assert_contains "refresh_init_files skips the gh credential repair during an outage" "$(<"${root}/bashrc")" '! _init_files_net_outage_recent && type _init_files_ensure_github_https_creds'
+
+# --- the whole process tree goes down, not just the direct child ---------------------------------------------------
+rm -f "${work}/state/init-files/"net-outage.*
+rm -f "${work}/gc.pid"
+start=$SECONDS
+out="$(sh_run "x=\"\$(INIT_FILES_NET_LABEL=tree _init_files_net_deadline 1 sh -c 'sleep 31 & echo \$! > ${work}/gc.pid; wait')\"; echo \"rc=\$?\"" 2>&1)"
+took=$((SECONDS - start))
+assert_contains "a nested command times out" "$out" 'rc=124'
+if ((took <= 8)); then pass_case "\$(...) is not held open by a grandchild (${took}s)"; else fail_case "\$(...) was held open for ${took}s by a grandchild"; fi
+gc="$(cat "${work}/gc.pid" 2> /dev/null || true)"
+if [[ -n "$gc" ]] && ! kill -0 "$gc" 2> /dev/null; then pass_case "the grandchild is gone"; else fail_case "the grandchild (${gc:-?}) survived the timeout"; [[ -z "$gc" ]] || kill "$gc" 2> /dev/null || true; fi
+rm -f "${work}/state/init-files/"net-outage.*
+
+# --- clone failures do not blame credentials during an outage ----------------------------------------------------
+bashrc_text="$(<"${root}/bashrc")"
+assert_contains "an HTTPS clone failure in an outage does not say 'fix credentials'" "$bashrc_text" 'Network outage: retry refresh_init_files when the connection is back.'
+assert_contains "an SSH clone failure in an outage does not print the SSH auth help" "$bashrc_text" '(network outage); retry when the connection is back.'
+
+test_summary
