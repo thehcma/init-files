@@ -1338,7 +1338,7 @@ function _init_files_color_ok()
 {
     [[ -z "${NO_COLOR:-}" ]] || return 1
     [[ "${CLICOLOR_FORCE:-0}" != 0 ]] && return 0
-    [[ "${TERM:-dumb}" != dumb ]] || return 1
+    [[ "${TERM:-}" != dumb ]] || return 1
     [[ -t "${1:-1}" ]]
 }
 

@@ -46,8 +46,8 @@ assert_contains 'an app sub-heading is bold magenta' "$(colp log_app iTerm2)" $'
 assert_contains 'OK is green' "$(colp log 'OK       x')" $'\033[1;32mOK      \033[0m'
 assert_contains 'DONE is green' "$(colp log 'Linked   x')" $'\033[1;32mDONE    \033[0m'
 assert_contains 'NOTE is cyan' "$(colp log 'NOTE     x')" $'\033[1;36mNOTE    \033[0m'
-assert_contains 'WARN is yellow' "$(colp log 'WARN     x')" $'\033[1;33mWARN    \033[0m'
-assert_contains 'MISSING is red' "$(colp log '  MISSING  x')" $'\033[1;31mMISSING \033[0m'
+assert_contains 'WARN is yellow' "$(colp log 'WARN     x' 2>&1)" $'\033[1;33mWARN    \033[0m'
+assert_contains 'MISSING is red' "$(colp log '  MISSING  x' 2>&1)" $'\033[1;31mMISSING \033[0m'
 if command -v python3 > /dev/null 2>&1; then
     pty_out="$(python3 - "${root}/bashrc" <<'PY'
 import os, pty, sys
@@ -81,7 +81,7 @@ assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$(bforce CLICOLOR_FORCE
 assert_not_contains 'no color in a pipe without the override' "$(bforce TERM=xterm)" $'\033['
 # "Replacing" is progress, not a change: NOTE, never DONE.
 assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> b')" '  NOTE     replacing symlink ~/.bashrc (a) -> b'
-assert_eq 'ERROR becomes FAIL' "$(prov log 'ERROR    clone failed')" '  FAIL     clone failed'
+assert_eq 'ERROR becomes FAIL' "$(prov log 'ERROR    clone failed' 2>&1)" '  FAIL     clone failed'
 assert_eq 'Cloning is a NOTE, verb kept' "$(prov log 'Cloning  a -> b')" '  NOTE     cloning a -> b'
 assert_eq 'Using is a NOTE' "$(prov log 'Using    remembered URL: x')" '  NOTE     using remembered URL: x'
 assert_eq 'Found is a NOTE' "$(prov log 'Found    ~/x - re-checking')" '  NOTE     found ~/x - re-checking'
@@ -96,5 +96,12 @@ assert_not_contains 'the forced-color helpers run without "command not found"' "
 flat="$(grep -nE 'echo "refresh_init_(files|config): ' "${root}/bashrc" | grep -v 'ERROR:' || true)"
 assert_eq 'no flat refresh_init_files:/refresh_init_config: echo remains' "$flat" ''
 assert_eq 'no flat refresh_init_config printf remains' "$(grep -c "printf 'refresh_init_config: " "${root}/bashrc" || true)" '0'
+
+assert_eq 'WARNING is normalized to WARN' "$(prov log 'WARNING  careful' 2>&1)" '  WARN     careful'
+assert_eq 'WARN goes to stderr, not stdout' "$(prov log 'WARN     x' 2>/dev/null)" ''
+assert_eq 'FAIL goes to stderr, not stdout' "$(prov log 'FAIL     x' 2>/dev/null)" ''
+assert_eq 'OK stays on stdout' "$(prov log 'OK       x' 2>/dev/null)" '  OK       x'
+# Both color helpers agree when TERM is unset on a terminal-less run: no color (no tty), and CLICOLOR_FORCE colors both.
+assert_contains 'bashrc helper and lib/error agree: forced color with TERM unset' "$(env -u TERM CLICOLOR_FORCE=1 bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p" "$1")"; . "$2/lib/error"; _init_files_color_ok 1 && init_files_use_color 1 && echo both' _ "${root}/bashrc" "$root")" 'both'
 
 test_summary

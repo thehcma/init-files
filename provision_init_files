@@ -285,6 +285,7 @@ log()
     local msg="$*" lead rest word code
     local paint=0
     # Decided here, in the caller's shell: inside $(...) fd 1 is a pipe and would never look like a terminal.
+    local fd=1
     init_files_use_color 1 && paint=1
     # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is colored on a terminal and
     # normalized to upper case: green OK, yellow WARN / SKIP / optional-missing, red FAIL / MISSING / BROKEN / REJECT.
@@ -302,14 +303,23 @@ log()
             Linked | Installed | Updated | Set | Added | Removed | Retired | Created | Prepended | Migrated | 'Backed up' | Rewrote | Copied | Cleared | Merged | Wrote | Replaced)
                 # A step that changed something: DONE, with the verb kept in the text ("Linked ~/.bashrc -> ...").
                 code='1;32'; rest="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]') ${rest}"; word=DONE ;;
-            WARN | WARNING | SKIP | missing) code='1;33'; word="$(printf '%s' "$word" | tr '[:lower:]' '[:upper:]')" ;;
+            WARNING) code='1;33'; word=WARN ;;
+            WARN | SKIP | missing) code='1;33'; word="$(printf '%s' "$word" | tr '[:lower:]' '[:upper:]')" ;;
             *) code='1;31' ;;
         esac
         word="$(printf '%-8s' "$word")"
+        # WARN and FAIL go to stderr, like ui_status; the color is decided for the stream the line goes to.
+        case "$word" in WARN* | FAIL* | MISSING* | BROKEN* | REJECT* | VERIFY*) fd=2 ;; esac
+        paint=0
+        init_files_use_color "$fd" && paint=1
         if ((paint)); then word=$'\033['"${code}m${word}"$'\033[0m'; fi
         msg="${lead}${word} ${rest}"
     fi
-    init_files_log "$msg"
+    if ((fd == 2)); then
+        [[ $quiet -eq 1 ]] || printf '%s\n' "$msg" >&2
+    else
+        init_files_log "$msg"
+    fi
 }
 
 # A bold section heading at column 0; the status lines that follow are indented under it. A blank line separates
