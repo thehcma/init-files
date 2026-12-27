@@ -99,6 +99,18 @@ if command -v python3 > /dev/null 2>&1; then
         _iterm2_check_and_offer_fonts p >/dev/null; echo steps=[\$(cat \$INIT_FILES_NEXT_STEPS_FILE)]")"
     assert_contains 'a font still missing after the install is warned about' "$out" 'missing font: FamX (SpecX)'
     assert_contains 'and its install instruction is queued once' "$out" 'Install the font (Meslo.zip'
+    # Meslo installed, another required font missing: Meslo is not offered (it cannot fix the missing one).
+    cat > "$chk" <<'SH'
+#!/usr/bin/env bash
+printf 'ok\tMesloX\tSpecM\tmeslo-nerd\nmissing\tOtherY\tSpecY\tsystem\n'; exit 1
+SH
+    : > "${helper_dir}/asked"
+    out="$(pty_fonts env CNT="$cnt" TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ${fonts_fn}
+        _iterm2_prompt_yn() { echo ASKED > '${helper_dir}/asked'; return 1; }
+        python3_bin='${chk}'; prefs_py=x; repo_iterm2='${helper_dir}'; INIT_FILES_NEXT_STEPS_FILE='${work}/it2steps'; : > \$INIT_FILES_NEXT_STEPS_FILE
+        _iterm2_check_and_offer_fonts p >/dev/null")"
+    assert_eq 'an installed Meslo does not trigger the Meslo offer for another missing font' "$(cat "${helper_dir}/asked")" ''
+    assert_contains 'the other missing font is still warned about' "$out" 'missing font: OtherY (SpecY)'
 fi
 
 # The three installers print only this style (no bare "Merged ..." / "Backed up ..." / "Default grid" lines).

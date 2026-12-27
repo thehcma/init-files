@@ -158,7 +158,7 @@ _iterm2_check_and_offer_fonts()
 
     helper="$repo_iterm2/install_meslo_nerd_font"
     if [[ "$font_status" -ne 0 && -x "$helper" ]] \
-        && grep -q $'\tmeslo-nerd$' <<< "$font_report" && [[ -t 0 && -t 2 ]]; then
+        && grep -q $'^missing\t.*\tmeslo-nerd$' <<< "$font_report" && [[ -t 0 && -t 2 ]]; then
         offered=1
         if _iterm2_prompt_yn \
             "Install Meslo LGS Nerd Font into ~/Library/Fonts (no sudo)? [Y/n]"
