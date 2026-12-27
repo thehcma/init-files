@@ -1318,6 +1318,51 @@ function _init_remove_path()
     return 1
 }
 
+# "10:34 PM EST, Dec 26 (03:34 UTC Dec 27)": local time first, UTC in parentheses; the year is added when it is not
+# the current one. Usage: _init_files_format_epoch EPOCH. Prints nothing (rc 1) for a non-numeric EPOCH.
+function _init_files_format_epoch()
+{
+    local epoch="$1" local_fmt utc_fmt year now_year
+    [[ "$epoch" =~ ^[0-9]+$ ]] || return 1
+    year="$(date -d "@$epoch" '+%Y' 2> /dev/null || date -r "$epoch" '+%Y' 2> /dev/null)" || return 1
+    now_year="$(date '+%Y')"
+    local_fmt="$(date -d "@$epoch" '+%-I:%M %p %Z, %b %-d' 2> /dev/null || date -r "$epoch" '+%-I:%M %p %Z, %b %-d' 2> /dev/null)" || return 1
+    utc_fmt="$(TZ=UTC date -d "@$epoch" '+%H:%M UTC %b %-d' 2> /dev/null || TZ=UTC date -r "$epoch" '+%H:%M UTC %b %-d' 2> /dev/null)" || return 1
+    if [[ "$year" != "$now_year" ]]; then local_fmt="${local_fmt}, ${year}"; fi
+    printf '%s (%s)' "$local_fmt" "$utc_fmt"
+}
+
+# Status line in the same style as provision_init_files: two spaces, a padded colored word, the text. KIND: OK
+# (already as wanted), DONE (changed something), NOTE, SKIP, WARN, FAIL (WARN / FAIL go to stderr). The color is
+# decided here, in the calling shell, never inside $(...). Usage: _init_files_status KIND TEXT
+function _init_files_status()
+{
+    local kind="$1" code fd=1
+    shift
+    case "$kind" in
+        OK | DONE) code='1;32' ;;
+        NOTE) code='1;36' ;;
+        WARN) code='1;33'; fd=2 ;;
+        SKIP) code='1;33' ;;
+        *) code='1;31'; fd=2 ;;
+    esac
+    if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb && -t "$fd" ]]; then
+        printf '  \033[%sm%-8s\033[0m %s\n' "$code" "$kind" "$*" >&"$fd"
+    else
+        printf '  %-8s %s\n' "$kind" "$*" >&"$fd"
+    fi
+}
+
+# A bold section heading at column 0 (its status lines are indented under it). Usage: _init_files_heading TEXT
+function _init_files_heading()
+{
+    if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb && -t 1 ]]; then
+        printf '\033[1;34m%s\033[0m\n' "$*"
+    else
+        printf '%s\n' "$*"
+    fi
+}
+
 function _init_relative_age()
 {
     local epoch="$1" now delta
@@ -10626,41 +10671,31 @@ function refresh_init_files()
         previous_head_short=$("$init_tool_git" -C "$init_files_dir" rev-parse --short "$previous_head" 2>/dev/null || printf '%.7s' "$previous_head")
     fi
     if [[ $quiet -eq 0 ]]; then
-        local tone reset commit_subject commit_date commit_epoch commit_age
-        tone=
-        reset=
-        if [[ -t 1 ]]; then
-            reset=$'\033[0m'
-        fi
+        local commit_subject commit_epoch commit_age commit_when
         commit_subject=
-        commit_date=
         commit_epoch=
         commit_age=
+        commit_when=
         if [[ -n "$new_head" ]]; then
             {
                 IFS= read -r commit_subject
-                IFS= read -r commit_date
                 IFS= read -r commit_epoch
-            } < <("$init_tool_git" -C "$init_files_dir" log -1 --format=$'%s\n%ci\n%ct' "$new_head" 2>/dev/null)
+            } < <("$init_tool_git" -C "$init_files_dir" log -1 --format=$'%s\n%ct' "$new_head" 2>/dev/null)
             commit_age=$(_init_relative_age "$commit_epoch")
+            commit_when=$(_init_files_format_epoch "$commit_epoch" || true)
         fi
+        _init_files_heading "init-files"
         if [[ -n "$previous_head" && -n "$new_head" && "$previous_head" != "$new_head" ]]; then
-            [[ -t 1 ]] && tone=$'\033[33m'  # yellow: pulled an update
-            printf '%srefresh_init_files: updated init-files %s → %s%s\n' \
-                "$tone" "$previous_head_short" "$new_head_short" "$reset"
+            _init_files_status DONE "updated ${previous_head_short} → ${new_head_short}"
         elif [[ -n "$new_head_short" ]]; then
-            [[ -t 1 ]] && tone=$'\033[32m'  # green: already current
-            printf '%srefresh_init_files: init-files at %s (already current)%s\n' "$tone" "$new_head_short" "$reset"
+            _init_files_status OK "at ${new_head_short} (already current)"
         fi
+        # Details sit under the status text (2 spaces + 8-wide word + 1 space).
         if [[ -n "$commit_subject" ]]; then
-            printf '  %s\n' "$commit_subject"
+            printf '           %s\n' "$commit_subject"
         fi
-        if [[ -n "$commit_date" ]]; then
-            if [[ -n "$commit_age" ]]; then
-                printf '  %s (%s)\n' "$commit_date" "$commit_age"
-            else
-                printf '  %s\n' "$commit_date"
-            fi
+        if [[ -n "$commit_when" ]]; then
+            printf '           %s%s\n' "$commit_when" "${commit_age:+ · ${commit_age}}"
         fi
     fi
 
@@ -10688,15 +10723,14 @@ function refresh_init_files()
     fi
 
     if [[ $skip_provision -eq 1 ]]; then
-        [[ $quiet -eq 1 ]] || printf 'refresh_init_files: provision skipped (already provisioned at %s; use -f to force)\n' \
-            "${new_head_short:-$new_head}"
+        [[ $quiet -eq 1 ]] || _init_files_status OK "provision skipped (already provisioned at ${new_head_short:-$new_head}; use -f to force)"
         if [[ $needs_reload -eq 1 && $- == *i* && -z "${_init_files_in_refresh_reload:-}" ]]; then
             _init_files_in_refresh_reload=1
             INIT_FILES_BASHRC_FORCE=1
             # The deployed bashrc path is runtime-generated.
             # shellcheck disable=SC1091
             if . "${HOME}/.bashrc"; then
-                [[ $quiet -eq 1 ]] || echo "refresh_init_files: reloaded ~/.bashrc in this shell"
+                [[ $quiet -eq 1 ]] || _init_files_status DONE "reloaded ~/.bashrc in this shell"
             fi
             unset _init_files_in_refresh_reload
         fi
@@ -10736,16 +10770,10 @@ function refresh_init_files()
     if [[ $skip_iterm -eq 1 ]]; then
         provision_args+=(--no-iterm)
     fi
-    [[ $quiet -eq 1 ]] || echo "refresh_init_files: running ${provision_cmd##*/} ${provision_args[*]}"
-    if [[ $quiet -eq 0 && $no_dev -eq 1 && $dev_mode_explicit -eq 0 ]]; then
-        echo "refresh_init_files: using remembered --no-dev mode for this host"
-    fi
-    if [[ $quiet -eq 0 && $github_https -eq 1 && $github_transport_explicit -eq 0 ]]; then
-        if [[ -f "$github_https_flag" ]]; then
-            echo "refresh_init_files: using remembered GitHub HTTPS for this host"
-        else
-            echo "refresh_init_files: gh authenticated — preferring GitHub HTTPS for this host"
-        fi
+    # provision_init_files itself reports the remembered mode and GitHub transport, so they are not repeated here.
+    if [[ $quiet -eq 0 ]]; then
+        printf '\n'
+        _init_files_heading "Provisioning (${provision_cmd##*/} ${provision_args[*]})"
     fi
     if ! "$provision_cmd" "${provision_args[@]}"; then
         [[ $quiet -eq 1 ]] || echo "refresh_init_files: provision failed" >&2
@@ -10758,7 +10786,8 @@ function refresh_init_files()
         && type _init_is_darwin > /dev/null 2>&1 && _init_is_darwin
     then
         if type refresh_iterm_settings > /dev/null 2>&1; then
-            echo "refresh_init_files: refreshing iTerm2 settings"
+            printf '\n'
+            _init_files_heading "Refreshing iTerm2 settings"
             # Refresh uses default options here.
             # shellcheck disable=SC2119
             if ! refresh_iterm_settings; then
@@ -10782,7 +10811,7 @@ function refresh_init_files()
         # The deployed bashrc path is runtime-generated.
         # shellcheck disable=SC1091
         if . "${HOME}/.bashrc"; then
-            [[ $quiet -eq 1 ]] || echo "refresh_init_files: reloaded ~/.bashrc in this shell"
+            [[ $quiet -eq 1 ]] || _init_files_status DONE "reloaded ~/.bashrc in this shell"
         fi
         unset _init_files_in_refresh_reload
     fi
@@ -11013,13 +11042,13 @@ EOF
 
     if [[ $force -eq 0 ]] \
         && ! "$git_bin" -C "$repo_dir" diff --quiet -- "iterm2/com.googlecode.iterm2.plist" 2>/dev/null; then
-        printf 'refresh_iterm_settings: uncommitted local export of iterm2 prefs\n' >&2
-        printf '  upload with upload_iterm_settings, or discard, or pass -f\n' >&2
+        _init_files_status FAIL "uncommitted local export of the iTerm2 prefs"
+        printf '           upload with upload_iterm_settings, or discard, or pass -f\n' >&2
         return 1
     fi
 
     if ! _init_iterm2_git_run "$git_bin" "$repo_dir" fetch --quiet origin main; then
-        printf 'refresh_iterm_settings: git fetch failed\n' >&2
+        _init_files_status FAIL "git fetch failed"
         if type _init_files_print_github_ssh_auth_help > /dev/null 2>&1; then
             _init_files_print_github_ssh_auth_help refresh_iterm_settings
         fi
@@ -11035,7 +11064,7 @@ EOF
     if ! "$git_bin" -C "$repo_dir" show "origin/main:iterm2/com.googlecode.iterm2.plist" \
         > "$remote_tmp" 2>/dev/null; then
         rm -f "$remote_tmp" "$live_tmp"
-        printf 'refresh_iterm_settings: iterm2 prefs not on origin/main yet\n' >&2
+        _init_files_status FAIL "iterm2 prefs not on origin/main yet"
         return 1
     fi
 
@@ -11049,7 +11078,7 @@ EOF
         # Prefs already match — still offer Meslo Nerd Font if missing.
         "$dir/install" --ensure-fonts "$remote_tmp" || true
         rm -f "$remote_tmp"
-        printf 'refresh_iterm_settings: live curated prefs already match origin/main\n'
+        _init_files_status OK "live curated prefs already match origin/main"
         return 0
     fi
 
@@ -13349,9 +13378,7 @@ function tool_version_check_schedule_lines()
 
     checked_fmt=
     if [[ "$checked_at" =~ ^[0-9]+$ ]]; then
-        checked_fmt=$(date -d "@$checked_at" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
-            || date -r "$checked_at" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
-            || printf '%s' "$checked_at")
+        checked_fmt=$(_init_files_format_epoch "$checked_at" || printf '%s' "$checked_at")
     fi
 
     if [[ -n "$checked_fmt" ]]; then
@@ -13367,9 +13394,7 @@ function tool_version_check_schedule_lines()
 
     if [[ "$checked_at" =~ ^[0-9]+$ ]]; then
         next_at=$((checked_at + tool_version_max_age_seconds))
-        next_fmt=$(date -d "@$next_at" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
-            || date -r "$next_at" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null \
-            || printf '%s' "$next_at")
+        next_fmt=$(_init_files_format_epoch "$next_at" || printf '%s' "$next_at")
         printf '  next check: %s\n' "$next_fmt"
     else
         printf '  next check: soon\n'

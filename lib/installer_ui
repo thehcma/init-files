@@ -5,12 +5,14 @@
 # Sourced only. Requires lib/error (init_files_paint) to be sourced first.
 
 # Usage: ui_status KIND TEXT   (KIND: OK | NOTE | WARN | SKIP | FAIL)
-# Prints "  KIND     text". WARN and FAIL go to stderr (so redirecting stdout never hides a problem), the rest to
-# stdout. The color is decided here, in the calling shell, for the stream the line goes to, never inside $(...)
+# Prints "<indent>KIND     text". The indent is INIT_FILES_UI_INDENT spaces (default 2: a fact under a section heading);
+# provision_init_files sets 4 so the installer's lines are children of the app's own heading. WARN and FAIL go to
+# stderr (so redirecting stdout never hides a problem), the rest to stdout. The color is decided here, in the calling shell, for the stream the line goes to, never inside $(...)
 # (where stdout is a pipe), so it shows on a terminal and is off for NO_COLOR / TERM=dumb / a pipe.
 ui_status()
 {
-    local kind="$1" code padded fd=1
+    local kind="$1" code padded fd=1 pad
+    pad="$(printf '%*s' "${INIT_FILES_UI_INDENT:-2}" '')"
     shift
     case "$kind" in
         OK) code='1;32' ;;
@@ -21,7 +23,7 @@ ui_status()
     esac
     padded="$(printf '%-8s' "$kind")"
     {
-        printf '  '
+        printf '%s' "$pad"
         init_files_paint "$fd" "$code" "$padded"
         printf ' %s\n' "$*"
     } >&"$fd"

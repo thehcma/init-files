@@ -288,10 +288,15 @@ log()
     init_files_use_color 1 && paint=1
     # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is colored on a terminal and
     # normalized to upper case: green OK, yellow WARN / SKIP / optional-missing, red FAIL / MISSING / BROKEN / REJECT.
-    if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|WARN|WARNING|SKIP|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing)([[:space:]]+)(.*)$ ]]; then
-        lead="${BASH_REMATCH[1]}"; word="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[4]}"
+    if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|NOTE|Note:?|WARN|WARNING|SKIP|Skip|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing|Linked|Installed|Updated|Set|Added|Removed|Retired|Created|Prepended|Migrated|Backed\ up|Replacing|Rewrote|Copied|Cleared|Merged|Wrote|Replaced)([[:space:]]+)(.*)$ ]]; then
+        lead="  "; word="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[4]}"
         case "$word" in
             OK | ok) code='1;32'; word=OK ;;
+            NOTE | Note | 'Note:') code='1;36'; word=NOTE ;;
+            Skip) code='1;33'; word=SKIP ;;
+            Linked | Installed | Updated | Set | Added | Removed | Retired | Created | Prepended | Migrated | 'Backed up' | Replacing | Rewrote | Copied | Cleared | Merged | Wrote | Replaced)
+                # A step that changed something: DONE, with the verb kept in the text ("Linked ~/.bashrc -> ...").
+                code='1;32'; rest="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]') ${rest}"; word=DONE ;;
             WARN | WARNING | SKIP | missing) code='1;33'; word="$(printf '%s' "$word" | tr '[:lower:]' '[:upper:]')" ;;
             *) code='1;31' ;;
         esac
@@ -300,6 +305,26 @@ log()
         msg="${lead}${word} ${rest}"
     fi
     init_files_log "$msg"
+}
+
+# A bold section heading at column 0; the status lines that follow are indented under it. A blank line separates
+# it from the previous section. Usage: log_section "Tools"
+# A sub-heading for one app inside a section: bold at the status indent, so the lines the installer prints under it
+# (indented one level further) read as its children. Usage: log_app "iTerm2"
+log_app()
+{
+    [[ $quiet -eq 1 ]] && return 0
+    printf '  '
+    init_files_paint 1 '1;35' "$*"
+    printf '\n'
+}
+
+log_section()
+{
+    [[ $quiet -eq 1 ]] && return 0
+    printf '\n'
+    init_files_paint 1 '1;34' "$*"
+    printf '\n'
 }
 
 # Instructions for the operator are collected while the run goes on and printed once, at the end, so they are not
@@ -317,7 +342,7 @@ print_next_steps()
     [[ $quiet -eq 1 ]] && return 0
     ((${#next_steps[@]} > 0)) || return 0
     printf '\n'
-    init_files_paint 1 1 'Next steps'
+    init_files_paint 1 '1;34' 'Next steps'
     printf '\n'
 
     for line in "${next_steps[@]}"; do printf '  %s\n' "$line"; done
@@ -325,6 +350,7 @@ print_next_steps()
 # On every exit (a failing step or init_files_die included), so a queued instruction is never lost; once.
 trap print_next_steps EXIT
 
+log_section "Settings"
 # Migrate Bonjour-scoped prefs onto ComputerName, then resolve tools/flag paths.
 _init_files_migrate_bonjour_scoped_files
 
@@ -387,7 +413,7 @@ if [[ $github_transport_explicit -eq 0 ]]; then
         gh_bin="$(command -v gh 2>/dev/null || true)"
         if [[ -n "$gh_bin" && -x "$gh_bin" ]] && "$gh_bin" auth status >/dev/null 2>&1; then
             github_https=1
-            log "GitHub: gh authenticated — preferring HTTPS on ${init_files_host}"
+            log "NOTE     gh is authenticated: preferring GitHub HTTPS on ${init_files_host}"
         fi
     fi
 fi
@@ -399,11 +425,11 @@ persist_no_dev_preference()
         printf '1\n' > "$init_files_no_dev_flag" || true
         # Do not remove another host's scoped flag; only clear unscoped/legacy.
         rm -f "$init_files_no_dev_flag_unscoped" "$init_files_no_dev_flag_legacy" 2>/dev/null || true
-        log "Mode: --no-dev (remembered for host ${init_files_host} in ${init_files_no_dev_flag/#$HOME/~})"
+        log "NOTE     mode: --no-dev (remembered for host ${init_files_host} in ${init_files_no_dev_flag/#$HOME/~})"
     else
         if [[ -f "$init_files_no_dev_flag" || -f "$init_files_no_dev_flag_unscoped" || -f "$init_files_no_dev_flag_legacy" ]]; then
             rm -f "$init_files_no_dev_flag" "$init_files_no_dev_flag_unscoped" "$init_files_no_dev_flag_legacy" || true
-            log "Mode: full provision (cleared --no-dev preference for host ${init_files_host})"
+            log "NOTE     mode: full provision (cleared --no-dev preference for host ${init_files_host})"
         fi
     fi
 }
@@ -414,19 +440,19 @@ persist_github_transport_preference()
     if [[ $github_https -eq 1 ]]; then
         printf '1\n' > "$init_files_github_https_flag" || true
         rm -f "$init_files_github_ssh_flag" 2>/dev/null || true
-        log "GitHub: HTTPS (remembered for host ${init_files_host} in ${init_files_github_https_flag/#$HOME/~})"
+        log "NOTE     transport: GitHub HTTPS (remembered for host ${init_files_host} in ${init_files_github_https_flag/#$HOME/~})"
     elif [[ $github_transport_explicit -eq 1 ]]; then
         # Explicit --github-ssh: remember opt-out so gh auth does not flip back.
         rm -f "$init_files_github_https_flag" 2>/dev/null || true
         printf '1\n' > "$init_files_github_ssh_flag" || true
-        log "GitHub: SSH (remembered for host ${init_files_host} in ${init_files_github_ssh_flag/#$HOME/~})"
+        log "NOTE     transport: GitHub SSH (remembered for host ${init_files_host} in ${init_files_github_ssh_flag/#$HOME/~})"
     else
         # Default SSH with no gh auth — leave any ssh opt-out alone; clear https.
         if [[ -f "$init_files_github_https_flag" ]]; then
             rm -f "$init_files_github_https_flag" || true
-            log "GitHub: SSH (cleared github-https preference for host ${init_files_host})"
+            log "NOTE     transport: GitHub SSH (cleared github-https preference for host ${init_files_host})"
         else
-            log "GitHub: SSH (insteadOf https→ssh)"
+            log "NOTE     transport: GitHub SSH (insteadOf https→ssh)"
         fi
     fi
 }
@@ -1037,17 +1063,16 @@ if [[ -z "${init_files_tools_file:-${INIT_FILES_TOOLS_FILE:-}}" ]]; then
     fi
 fi
 
-log "Checking tools for init-files bashrc (host ${init_files_host})..."
+log_section "Tools (host ${init_files_host})"
 # Candidate hints below are OS-tier specific (modern brew vs older system vs
 # Linux packages). Verification always goes through lib/tool_path.
 if is_darwin; then
     if is_modern_macos; then
-        log "Platform: modern macOS (Homebrew paths enabled)"
+        log "NOTE     platform: modern macOS (Homebrew paths enabled)"
     else
-        log "Platform: older macOS (system paths only; Homebrew not recommended — unsupported formulae / slow builds)"
+        log "NOTE     platform: older macOS (system paths only; Homebrew not recommended — unsupported formulae / slow builds)"
     fi
 fi
-log
 
 if is_modern_macos; then
     hint_aria2="brew install aria2"
@@ -1660,8 +1685,6 @@ fi
 
     # bash-completion: required brew cask/formula on modern macOS; optional elsewhere.
     record_bash_completion
-
-    log
 }
 
 discover_tools
@@ -2112,7 +2135,7 @@ mkdir -p "$tools_dir"
         fi
     done
 } > "$tools_file"
-log "Wrote tool paths -> $tools_file"
+log "OK       wrote tool paths -> ${tools_file/#$HOME/~}"
 
 # Every tools refresh invalidates the cached check_tool_versions report/
 # pending-updates (installed tools/paths may have just changed) so the next
@@ -2825,6 +2848,7 @@ warn_if_github_key_missing()
 
 # GitHub transport (HTTPS credential helper / SSH insteadOf) before private
 # overlay clone so HTTPS clones use gh auth instead of username/password.
+log_section "GitHub"
 ensure_github_git_transport
 
 init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
@@ -2842,6 +2866,7 @@ fi
 ssh_auth_src="$(init_files_config_ssh_authorized_keys_path 2>/dev/null || true)"
 ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || true)"
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
+log_section "SSH"
 install_shared_authorized_keys
 install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
 # Optional: a failure here is reported (the function already warned) but must not stop the rest of provisioning (set -e).
@@ -2889,6 +2914,7 @@ link_bashrc_to_repo()
     log "Linked   ~/.bashrc -> $src"
 }
 
+log_section "Shell and editor files"
 link_bashrc_to_repo
 
 # ~/.vimrc symlink + vim-plug bootstrap + headless PlugInstall (warn-only on fail).
@@ -3176,6 +3202,7 @@ link_claude_files_to_repo()
     done
 }
 
+log_section "Agent CLIs"
 link_claude_files_to_repo
 
 # settings.json hooks call $HOME/.config/iterm2/cc-status unwrapped (iTerm2's
@@ -3445,7 +3472,7 @@ run_prefs_installer()
 {
     local steps rc=0 line
     steps="$(mktemp 2> /dev/null)" || { "$@"; return $?; }
-    INIT_FILES_NEXT_STEPS_FILE="$steps" "$@" || rc=$?
+    INIT_FILES_UI_INDENT=4 INIT_FILES_NEXT_STEPS_FILE="$steps" "$@" || rc=$?
     while IFS= read -r line; do
         [[ -n "$line" ]] && log_todo "$line"
     done < "$steps"
@@ -3467,13 +3494,12 @@ maybe_install_iterm_prefs()
         return 0
     }
 
-    log "iTerm2: merging curated prefs (font, colors, keys)"
+    log_app "iTerm2 (curated font, colors, keys)"
     if ! run_prefs_installer "$install_bin" "$plist"; then
         log "WARN     iterm2/install failed"
         log_todo "Fix the iTerm2 fonts, then re-run: refresh_iterm_settings"
         return 0
     fi
-    log "OK       iTerm2 prefs merged"
 }
 
 maybe_install_terminal_prefs()
@@ -3490,13 +3516,12 @@ maybe_install_terminal_prefs()
         return 0
     }
 
-    log "Terminal.app: merging curated profile font"
+    log_app "Terminal.app (curated profile font)"
     if ! run_prefs_installer "$install_bin" "$settings"; then
         log "WARN     terminal/install failed"
         log_todo "Fix the Terminal.app fonts, then re-run: ${install_bin}"
         return 0
     fi
-    log "OK       Terminal.app font merged"
 }
 
 maybe_link_shell_completions()
@@ -3543,7 +3568,7 @@ maybe_install_mos_prefs()
 
     # No-op (and silent past the first line) when Mos is not installed or the
     # curated overrides are already applied.
-    log "Mos: merging curated scroll overrides (terminal emulators)"
+    log_app "Mos (curated scroll overrides for terminal emulators)"
     if ! run_prefs_installer "$install_bin" "$settings"; then
         log "WARN     mos/install failed"
         log_todo "Re-run ${install_bin} to disable Mos smoothing for iTerm"
@@ -3614,9 +3639,11 @@ print_brew_bash_login_shell_tip()
         "  3. quit and reopen the terminal"
 }
 
+log_section "Terminal apps"
 maybe_install_iterm_prefs
 maybe_install_terminal_prefs
 maybe_install_mos_prefs
+log_section "Shell integration"
 maybe_link_shell_completions
 maybe_link_blumkin_config
 print_brew_bash_login_shell_tip

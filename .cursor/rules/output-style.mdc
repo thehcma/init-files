@@ -12,10 +12,12 @@ installers must read as one tool, not a mix of styles.
 
 | Rule | Detail |
 | --- | --- |
-| Status words | `OK` / `NOTE` / `WARN` / `SKIP` / `FAIL` (upper case, padded to one width), never `ok`, `Ok`, `warning:` or `WARNING:` mid-run. `provision_init_files` gets this from `log`; the prefs installers from [`lib/installer_ui`](../../lib/installer_ui) (`ui_status`). |
-| Color | Green `OK`, cyan `NOTE`, yellow `WARN` / `SKIP`, red `FAIL`. Only on a terminal; `NO_COLOR` off, `CLICOLOR_FORCE=1` on (`init_files_use_color` in [`lib/error`](../../lib/error)). Decide it in the calling shell, **never inside `$(...)`**, where stdout is a pipe. Color is decoration: the words are the same without it. |
+| Status words | `OK` / `DONE` (something changed) / `NOTE` / `WARN` / `SKIP` / `FAIL` (upper case, padded to one width), never `ok`, `Ok`, `warning:` or `WARNING:` mid-run. `provision_init_files` gets this from `log`; the prefs installers from [`lib/installer_ui`](../../lib/installer_ui) (`ui_status`). |
+| Color | Section headings bold blue, an app sub-heading bold magenta, "Next steps" bold blue. Status words: green `OK` / `DONE`, cyan `NOTE`, yellow `WARN` / `SKIP`, red `FAIL`. Only on a terminal; `NO_COLOR` off, `CLICOLOR_FORCE=1` on (`init_files_use_color` in [`lib/error`](../../lib/error)). Decide it in the calling shell, **never inside `$(...)`**, where stdout is a pipe. Color is decoration: the words are the same without it. |
 | Spelling | American English (`color`, `canceled`, `labeled`), matching `--color=always`, `NO_COLOR` and the rest of the repo. |
 | Instructions | A line telling the operator what to do (quit the app, run a command, copy a key) is not printed in the middle of the run: queue it (`log_todo` in `provision_init_files`, `ui_next` in an installer) and it is shown once, under "Next steps", at the end. A status line states the fact; the instruction is the next step. |
+| Layout | A section is a bold heading at column 0 (`log_section` in `provision_init_files`, `_init_files_heading` in bashrc) with a blank line before it; the facts under it are indented two spaces (`log`, `_init_files_status`); an app's own child lines (the prefs installers, `ui_status`) four. Details of a line (commit subject, time) align under its text. Never mix column-0 facts and indented facts inside one section. |
+| Times | Local time first, UTC in parentheses: `10:34 PM EST, Dec 26 (03:34 UTC Dec 27)` (`_init_files_format_epoch`; the year only when it is not the current one). Never a bare `+0000` or UTC-only timestamp in user-facing output. |
 | One fact per line | No two-line status messages whose second line is an instruction; no bare unlabeled lines (`Merged ...`, `Backed up ...`). |
 
-Enforced in part by `tests/installer-ui.test`. New scripts follow it; an exception needs a reason in the commit.
+Enforced in part by `tests/installer-ui.test` and `tests/output-layout.test`. New scripts follow it; an exception needs a reason in the commit.

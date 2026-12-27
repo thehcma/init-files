@@ -17,6 +17,8 @@ run() { TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/install
 
 out="$(run 'ui_status OK "merged things"')"
 assert_eq 'no color in a pipe' "$out" '  OK       merged things'
+out="$(INIT_FILES_UI_INDENT=4 run 'ui_status OK "child"')"
+assert_eq 'the caller can set a deeper indent' "$out" '    OK       child'
 out="$(CLICOLOR_FORCE=1 run 'ui_status WARN "missing font"')"
 assert_contains 'WARN is yellow when color is forced' "$out" $'\033[1;33mWARN    \033[0m missing font'
 out="$(CLICOLOR_FORCE=1 run 'ui_status OK x')"
