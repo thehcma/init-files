@@ -23,7 +23,7 @@ out="$(CLICOLOR_FORCE=1 run 'ui_status WARN "missing font"')"
 assert_contains 'WARN is yellow when color is forced' "$out" $'\033[1;33mWARN    \033[0m missing font'
 out="$(CLICOLOR_FORCE=1 run 'ui_status OK x')"
 assert_contains 'OK is green' "$out" $'\033[1;32mOK      \033[0m'
-out="$(CLICOLOR_FORCE=1 run 'ui_status DONE x' 2>/dev/null)"
+out="$(CLICOLOR_FORCE=1 TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ui_status DONE x" 2>/dev/null)"
 assert_contains 'DONE is green and on stdout' "$out" $'\033[1;32mDONE    \033[0m x'
 out="$(CLICOLOR_FORCE=1 run 'ui_status NOTE x')"
 assert_contains 'NOTE is cyan' "$out" $'\033[1;36mNOTE    \033[0m'
