@@ -69,10 +69,9 @@ _terminal_prompt_yn()
 _terminal_report_fonts()
 {
     local out st family spec rc=0
-    set +e
-    out="$("$python3_bin" "$prefs_py" check-fonts "$settings_json")"
-    rc=$?
-    set -e
+    # `|| rc=$?` keeps the caller's errexit setting as it was (a bare `set -e` here would turn on errexit in a caller
+    # that had switched it off, and `return 1` would then end the whole installer).
+    out="$("$python3_bin" "$prefs_py" check-fonts "$settings_json")" || rc=$?
     while IFS=$'\t' read -r st family spec; do
         [[ -n "$st" ]] || continue
         if [[ "$st" == ok ]]; then ui_status OK "font ${family} (${spec})"; else ui_status WARN "missing font ${family} (${spec})"; fi

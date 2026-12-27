@@ -33,6 +33,26 @@ out="$(INIT_FILES_NEXT_STEPS_FILE="$steps" run 'ui_next "do this"; ui_next "and 
 assert_eq 'with a collector, nothing is printed in place' "$out" ''
 assert_eq 'and the instructions are queued for the end' "$(cat "$steps")" $'do this\nand that'
 
+# terminal/install: a missing font is reported and returned without touching the caller's errexit setting.
+stubpy="${work}/py"; printf '#!/usr/bin/env bash\nprintf "missing\\tFamX\\tSpecX\\n"; exit 1\n' > "$stubpy"; chmod +x "$stubpy"
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; eval \"\$(sed -n '/^_terminal_report_fonts()/,/^}/p' '${root}/terminal/install')\"; python3_bin='${stubpy}'; prefs_py=x; settings_json=y; set +e; _terminal_report_fonts; echo \"rc=\$? errexit=\$-\"" 2>&1)"
+assert_contains 'a missing font is a WARN line' "$out" 'WARN     missing font FamX (SpecX)'
+assert_contains 'the status is returned, the installer goes on (rc=1)' "$out" 'rc=1'
+assert_not_contains 'and errexit was not switched on in a caller that had it off' "$out" 'errexit=*e*'
+# iterm2/install: the human-facing font lines go to stderr (the callers send stdout to /dev/null); the raw report stays on stdout.
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; eval \"\$(sed -n '/^_iterm2_print_font_hint()/,/^}/p;/^_iterm2_check_and_offer_fonts()/,/^}/p' '${root}/iterm2/install')\"; python3_bin='${stubpy}'; prefs_py=x; repo_iterm2='${work}'; _iterm2_check_and_offer_fonts p 2>&1 >/dev/null" 2>&1 || true)"
+assert_contains 'font warnings survive a stdout redirect to /dev/null' "$out" 'missing font: FamX (SpecX)'
+
+# iterm2/install: a failing badge helper is reported as a WARN with its output, not swallowed; a good one is one OK line.
+badgepy="${work}/badge"; printf '#!/usr/bin/env bash\necho "Traceback: boom" >&2; exit 1\n' > "$badgepy"; chmod +x "$badgepy"
+snippet="$(sed -n '/^    badge_rc=0$/,/^    fi$/p' "${root}/iterm2/install")"
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; python3_bin='${badgepy}'; repo_iterm2=x; curated_plist=y; ${snippet}" 2>&1 || true)"
+assert_contains 'a failing badge helper is a WARN' "$out" 'WARN     badge helper reported a problem (exit 1)'
+assert_contains 'with its own output' "$out" 'Traceback: boom'
+goodpy="${work}/badgeok"; printf '#!/usr/bin/env bash\necho "ensure_iterm_badge: advanced prefs set; profiles updated live=1 curated=1" >&2\necho "ensure_iterm_badge: fully quit iTerm" >&2\n' > "$goodpy"; chmod +x "$goodpy"
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; python3_bin='${goodpy}'; repo_iterm2=x; curated_plist=y; ${snippet}" 2>&1 || true)"
+assert_contains 'a good badge helper is one OK line' "$out" 'OK       badge: advanced prefs set; profiles updated live=1 curated=1'
+
 # The three installers print only this style (no bare "Merged ..." / "Backed up ..." / "Default grid" lines).
 for f in iterm2/install terminal/install mos/install; do
     if grep -nE "printf '(Backed up|Merged|Default grid|Fully quit|Open a new|Terminal is running|iTerm is running|App:)" "${root}/${f}" > /dev/null; then

@@ -155,12 +155,12 @@ _iterm2_check_and_offer_fonts()
     set -e
 
     if [[ "$font_status" -ne 0 ]]; then
-        ui_status WARN "required profile font(s) missing:"
+        ui_status WARN "required profile font(s) missing:" >&2
         while IFS=$'\t' read -r status family spec hint_key; do
             [[ "$status" == "missing" ]] || continue
             [[ -n "$family" ]] || continue
-            ui_status WARN "missing font: ${family} (${spec})"
-            _iterm2_print_font_hint "$hint_key" "$family"
+            ui_status WARN "missing font: ${family} (${spec})" >&2
+            _iterm2_print_font_hint "$hint_key" "$family" >&2
             [[ "$hint_key" == "meslo-nerd" ]] && need_meslo_nerd=1
         done <<< "$font_report"
     fi
@@ -177,11 +177,11 @@ _iterm2_check_and_offer_fonts()
                     font_status=$?
                     set -e
                 else
-                    ui_status WARN "install_meslo_nerd_font failed"
+                    ui_status WARN "install_meslo_nerd_font failed" >&2
                 fi
             fi
         else
-            ui_next "Install the missing font, then re-run iterm2/install: ${helper}"
+            ui_next "Install the missing font, then re-run iterm2/install: ${helper}" >&2
         fi
     fi
 
@@ -326,9 +326,16 @@ ui_status OK "merged curated prefs into ${domain}"
 # are not enough on current iTerm builds.
 if [[ -f "$repo_iterm2/ensure_iterm_badge.py" ]]; then
     # Its own two stderr lines are folded into one status line; the "quit iTerm" instruction is ours (below).
-    badge_out="$("$python3_bin" "$repo_iterm2/ensure_iterm_badge.py" --curated "$curated_plist" 2>&1 || true)"
+    badge_rc=0
+    badge_out="$("$python3_bin" "$repo_iterm2/ensure_iterm_badge.py" --curated "$curated_plist" 2>&1)" || badge_rc=$?
     badge_first="$(printf '%s\n' "$badge_out" | sed -n '1s/^ensure_iterm_badge: //p')"
-    [[ -n "$badge_first" ]] && ui_status OK "badge: ${badge_first}"
+    if [[ $badge_rc -eq 0 && -n "$badge_first" ]]; then
+        ui_status OK "badge: ${badge_first}"
+    elif [[ -n "$badge_out" || $badge_rc -ne 0 ]]; then
+        # Failure or unexpected output: show it, do not swallow it (the prefs are merged already, so not fatal).
+        ui_status WARN "badge helper reported a problem (exit ${badge_rc})"
+        printf '%s\n' "$badge_out" | sed 's/^/             /' >&2
+    fi
 fi
 
 if ps -ax -o command= 2>/dev/null \
