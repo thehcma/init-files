@@ -123,7 +123,11 @@ nr_probe()
     elif [[ "$code" == 200 && "$nr_probe_rc" -ne 0 ]]; then
         # The transfer died after the status line: no marker yet is not a portal answer.
         nr_state=none
-    elif [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
+    elif [[ "$code" =~ ^5[0-9][0-9]$ ]]; then
+        # A server error is not a captive-portal answer (a portal redirects or serves a login page): something
+        # upstream is broken, so the network is not known to be open or to need a portal login.
+        nr_state=none
+    elif [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]; then
         nr_state=portal
     else
         nr_state=none

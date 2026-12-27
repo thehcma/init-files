@@ -147,6 +147,16 @@ rc=0; out="$(run 2>&1)" || rc=$?
 assert_eq "an incomplete 200 is not a portal (exit 0 after the restart)" "$rc" "0"
 assert_contains "an incomplete 200 restarts" "$(cat "$log")" 'sudo killall configd'
 
+# An HTTP 5xx from the probe is a server error, not a captive portal: it is "no answer", so the restart proceeds
+# and the run does not stop with the portal message (exit 3).
+reset_log; queue '0|503|' "$OPEN"
+rc=0; out="$(run 2>&1)" || rc=$?
+assert_eq "a 5xx probe answer is not a portal (exit 0 after the restart)" "$rc" "0"
+assert_contains "a 5xx probe answer restarts" "$(cat "$log")" 'sudo killall configd'
+reset_log; queue '0|404|'
+rc=0; run > /dev/null 2>&1 || rc=$?
+assert_eq "a 4xx probe answer is still a portal (exit 3)" "$rc" "3"
+
 # Actionable failures go to stderr; a command's own stderr stays on stderr, indented.
 reset_log; queue '0|302|'
 run > "${work}/o" 2> "${work}/e" || true
