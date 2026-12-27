@@ -109,6 +109,14 @@ if command -v python3 > /dev/null 2>&1; then
         _iterm2_check_and_offer_fonts p >/dev/null; echo steps=[\$(cat \$INIT_FILES_NEXT_STEPS_FILE)]")"
     assert_contains 'a font still missing after the install is warned about' "$out" 'missing font: FamX (SpecX)'
     assert_contains 'and its install instruction is queued once' "$out" 'Install the font (Meslo.zip'
+    # No terminal (a non-interactive provision): one instruction for the one missing font, not two.
+    printf '#!/usr/bin/env bash\nprintf "missing\\tFamX\\tSpecX\\tmeslo-nerd\\n"; exit 1\n' > "$chk"
+    : > "${work}/it2steps"
+    TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ${fonts_fn}
+        python3_bin='${chk}'; prefs_py=x; repo_iterm2='${helper_dir}'; INIT_FILES_NEXT_STEPS_FILE='${work}/it2steps'
+        _iterm2_check_and_offer_fonts p </dev/null >/dev/null 2>&1" || true
+    assert_eq 'without a terminal one missing font queues exactly one instruction' "$(grep -c . "${work}/it2steps")" 1
+    assert_contains 'and it says how to re-run' "$(cat "${work}/it2steps")" 're-run iterm2/install'
     # Meslo installed, another required font missing: Meslo is not offered (it cannot fix the missing one).
     cat > "$chk" <<'SH'
 #!/usr/bin/env bash

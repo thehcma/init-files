@@ -99,7 +99,9 @@ _iterm2_print_font_hint()
         meslo-nerd)
             # User-local zip → ~/Library/Fonts (works without sudo; avoids brew
             # installing into another account's Fonts when brew is shared).
-            ui_next "Install the font (Meslo.zip into ~/Library/Fonts, no sudo): ${helper}"
+            # One instruction per missing font, and it already names the way to install it (also when there was
+            # no terminal to offer the install on).
+            ui_next "Install the font (Meslo.zip into ~/Library/Fonts, no sudo), then re-run iterm2/install: ${helper}"
             ;;
         meslo)
             if _iterm2_is_modern_macos && _iterm2_is_macos_admin; then
@@ -148,7 +150,7 @@ _iterm2_is_macos_admin()
 _iterm2_check_and_offer_fonts()
 {
     local plist="$1"
-    local font_report font_status need_meslo_nerd=0 offered=0
+    local font_report font_status
     local status family spec hint_key helper
 
     set +e
@@ -159,7 +161,6 @@ _iterm2_check_and_offer_fonts()
     helper="$repo_iterm2/install_meslo_nerd_font"
     if [[ "$font_status" -ne 0 && -x "$helper" ]] \
         && grep -q $'^missing\t.*\tmeslo-nerd$' <<< "$font_report" && [[ -t 0 && -t 2 ]]; then
-        offered=1
         if _iterm2_prompt_yn \
             "Install Meslo LGS Nerd Font into ~/Library/Fonts (no sudo)? [Y/n]"
         then
@@ -181,12 +182,7 @@ _iterm2_check_and_offer_fonts()
             [[ -n "$family" ]] || continue
             ui_status WARN "missing font: ${family} (${spec})"
             _iterm2_print_font_hint "$hint_key" "$family" >&2
-            [[ "$hint_key" == "meslo-nerd" ]] && need_meslo_nerd=1
         done <<< "$font_report"
-        # No terminal to ask on: the way to install the font is a next step.
-        if [[ $need_meslo_nerd -eq 1 && $offered -eq 0 && -x "$helper" ]]; then
-            ui_next "Install the missing font, then re-run iterm2/install: ${helper}" >&2
-        fi
     fi
 
     printf '%s' "$font_report"
