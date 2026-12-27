@@ -86,4 +86,9 @@ assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> 
 assert_not_contains 'the status helper runs without "command not found"' "$(st dumb _init_files_status OK x 2>&1)" 'not found'
 assert_not_contains 'the heading helper runs without "command not found"' "$(st dumb _init_files_heading H 2>&1)" 'not found'
 assert_not_contains 'the forced-color helpers run without "command not found"' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" 'not found'
+# No refresh message is left in the old flat "refresh_init_files: ..." style: they all go through the status helper.
+flat="$(grep -nE 'echo "refresh_init_(files|config): ' "${root}/bashrc" | grep -v 'ERROR:' || true)"
+assert_eq 'no flat refresh_init_files:/refresh_init_config: echo remains' "$flat" ''
+assert_eq 'no flat refresh_init_config printf remains' "$(grep -c "printf 'refresh_init_config: " "${root}/bashrc" || true)" '0'
+
 test_summary
