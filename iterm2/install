@@ -143,16 +143,36 @@ _iterm2_is_macos_admin()
 
 # Offer user-local Meslo zip install when meslo-nerd fonts are missing (TTY).
 # Prints updated check-fonts report on stdout; returns check-fonts exit status.
+# Warnings and hints are reported once, after the offer, and only for fonts still missing: an instruction is never
+# queued for a font that was just installed.
 _iterm2_check_and_offer_fonts()
 {
     local plist="$1"
-    local font_report font_status need_meslo_nerd=0
+    local font_report font_status need_meslo_nerd=0 offered=0
     local status family spec hint_key helper
 
     set +e
     font_report="$("$python3_bin" "$prefs_py" check-fonts "$plist")"
     font_status=$?
     set -e
+
+    helper="$repo_iterm2/install_meslo_nerd_font"
+    if [[ "$font_status" -ne 0 && -x "$helper" ]] \
+        && grep -q $'\tmeslo-nerd$' <<< "$font_report" && [[ -t 0 && -t 2 ]]; then
+        offered=1
+        if _iterm2_prompt_yn \
+            "Install Meslo LGS Nerd Font into ~/Library/Fonts (no sudo)? [Y/n]"
+        then
+            if "$helper" --yes; then
+                set +e
+                font_report="$("$python3_bin" "$prefs_py" check-fonts "$plist")"
+                font_status=$?
+                set -e
+            else
+                ui_status WARN "install_meslo_nerd_font failed" >&2
+            fi
+        fi
+    fi
 
     if [[ "$font_status" -ne 0 ]]; then
         ui_status WARN "required profile font(s) missing:" >&2
@@ -163,24 +183,8 @@ _iterm2_check_and_offer_fonts()
             _iterm2_print_font_hint "$hint_key" "$family" >&2
             [[ "$hint_key" == "meslo-nerd" ]] && need_meslo_nerd=1
         done <<< "$font_report"
-    fi
-
-    helper="$repo_iterm2/install_meslo_nerd_font"
-    if [[ $need_meslo_nerd -eq 1 && -x "$helper" ]]; then
-        if [[ -t 0 && -t 2 ]]; then
-            if _iterm2_prompt_yn \
-                "Install Meslo LGS Nerd Font into ~/Library/Fonts (no sudo)? [Y/n]"
-            then
-                if "$helper" --yes; then
-                    set +e
-                    font_report="$("$python3_bin" "$prefs_py" check-fonts "$plist")"
-                    font_status=$?
-                    set -e
-                else
-                    ui_status WARN "install_meslo_nerd_font failed" >&2
-                fi
-            fi
-        else
+        # No terminal to ask on: the way to install the font is a next step.
+        if [[ $need_meslo_nerd -eq 1 && $offered -eq 0 && -x "$helper" ]]; then
             ui_next "Install the missing font, then re-run iterm2/install: ${helper}" >&2
         fi
     fi

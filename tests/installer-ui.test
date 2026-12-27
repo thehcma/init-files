@@ -53,6 +53,54 @@ goodpy="${work}/badgeok"; printf '#!/usr/bin/env bash\necho "ensure_iterm_badge:
 out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; python3_bin='${goodpy}'; repo_iterm2=x; curated_plist=y; ${snippet}" 2>&1 || true)"
 assert_contains 'a good badge helper is one OK line' "$out" 'OK       badge: advanced prefs set; profiles updated live=1 curated=1'
 
+# iterm2/install: after an accepted font install that succeeds, nothing is queued or warned; still missing -> hint.
+chk="${work}/chk"; cnt="${work}/chk.count"; : > "$cnt"
+cat > "$chk" <<'SH'
+#!/usr/bin/env bash
+# first call: font missing; later calls: present (the install "worked") unless FONT_STAYS_MISSING is set
+n=$(( $(cat "$CNT") + 1 )); echo "$n" > "$CNT"
+if [[ "$n" -eq 1 || -n "${FONT_STAYS_MISSING:-}" ]]; then printf 'missing\tFamX\tSpecX\tmeslo-nerd\n'; exit 1; fi
+printf 'ok\tFamX\tSpecX\tmeslo-nerd\n'; exit 0
+SH
+chmod +x "$chk"
+helper_dir="${work}/it2"; mkdir -p "$helper_dir"; printf '#!/usr/bin/env bash\nexit 0\n' > "${helper_dir}/install_meslo_nerd_font"; chmod +x "${helper_dir}/install_meslo_nerd_font"
+fonts_fn="$(sed -n '/^_iterm2_print_font_hint()/,/^}/p;/^_iterm2_check_and_offer_fonts()/,/^}/p' "${root}/iterm2/install")"
+# The offer needs a terminal on stdin and stderr; run under a pty.
+pty_fonts() { python3 - "$@" <<'PY'
+import os, pty, sys
+cmd = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4000)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+print(out.decode(errors="replace").replace("\r", ""))
+PY
+}
+if command -v python3 > /dev/null 2>&1; then
+    : > "$cnt"
+    out="$(pty_fonts env CNT="$cnt" TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ${fonts_fn}
+        _iterm2_prompt_yn() { return 0; }
+        python3_bin='${chk}'; prefs_py=x; repo_iterm2='${helper_dir}'; INIT_FILES_NEXT_STEPS_FILE='${work}/it2steps'; : > \$INIT_FILES_NEXT_STEPS_FILE
+        _iterm2_check_and_offer_fonts p >/dev/null; echo steps=[\$(cat \$INIT_FILES_NEXT_STEPS_FILE)]")"
+    assert_contains 'an accepted, successful font install queues no instruction' "$out" 'steps=[]'
+    assert_not_contains 'and warns about no font' "$out" 'missing font'
+    : > "$cnt"
+    out="$(pty_fonts env CNT="$cnt" FONT_STAYS_MISSING=1 TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ${fonts_fn}
+        _iterm2_prompt_yn() { return 0; }
+        python3_bin='${chk}'; prefs_py=x; repo_iterm2='${helper_dir}'; INIT_FILES_NEXT_STEPS_FILE='${work}/it2steps'; : > \$INIT_FILES_NEXT_STEPS_FILE
+        _iterm2_check_and_offer_fonts p >/dev/null; echo steps=[\$(cat \$INIT_FILES_NEXT_STEPS_FILE)]")"
+    assert_contains 'a font still missing after the install is warned about' "$out" 'missing font: FamX (SpecX)'
+    assert_contains 'and its install instruction is queued once' "$out" 'Install the font (Meslo.zip'
+fi
+
 # The three installers print only this style (no bare "Merged ..." / "Backed up ..." / "Default grid" lines).
 for f in iterm2/install terminal/install mos/install; do
     if grep -nE "printf '(Backed up|Merged|Default grid|Fully quit|Open a new|Terminal is running|iTerm is running|App:)" "${root}/${f}" > /dev/null; then
