@@ -6,7 +6,7 @@
 # Scripts: init_files_die / init_files_warn / init_files_log.
 # Sourced bashrc and lib predicates: return (never call init_files_die).
 
-# True when file descriptor FD (1 or 2, default 2) should get ANSI colour. NO_COLOR set: never.
+# True when file descriptor FD (1 or 2, default 2) should get ANSI color. NO_COLOR set: never.
 # CLICOLOR_FORCE=1: always (tests, or a pager that renders it), even when TERM is dumb, as CI
 # runners set it. Otherwise: a terminal whose TERM is not dumb.
 init_files_use_color()

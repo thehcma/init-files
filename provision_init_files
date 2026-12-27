@@ -286,7 +286,7 @@ log()
     local paint=0
     # Decided here, in the caller's shell: inside $(...) fd 1 is a pipe and would never look like a terminal.
     init_files_use_color 1 && paint=1
-    # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is coloured on a terminal and
+    # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is colored on a terminal and
     # normalized to upper case: green OK, yellow WARN / SKIP / optional-missing, red FAIL / MISSING / BROKEN / REJECT.
     if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|WARN|WARNING|SKIP|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing)([[:space:]]+)(.*)$ ]]; then
         lead="${BASH_REMATCH[1]}"; word="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[4]}"
@@ -3439,6 +3439,20 @@ ensure_login_shell_sources_bashrc
 
 # --- macOS: curated iTerm2 prefs + Homebrew bash login-shell tip ---------------
 
+# Runs one of the curated-prefs installers with its operator instructions collected into the "Next steps" block
+# (INIT_FILES_NEXT_STEPS_FILE) instead of printed in the middle of the run. Its own status lines print as they come.
+run_prefs_installer()
+{
+    local steps rc=0 line
+    steps="$(mktemp 2> /dev/null)" || { "$@"; return $?; }
+    INIT_FILES_NEXT_STEPS_FILE="$steps" "$@" || rc=$?
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && log_todo "$line"
+    done < "$steps"
+    rm -f "$steps"
+    return "$rc"
+}
+
 maybe_install_iterm_prefs()
 {
     local install_bin plist
@@ -3453,12 +3467,13 @@ maybe_install_iterm_prefs()
         return 0
     }
 
-    log "Merging curated iTerm2 prefs (font/colors/keys)…"
-    if ! "$install_bin" "$plist"; then
-        log "WARN     iterm2/install failed (Cmd-Q / reopen iTerm after fixing fonts or re-run refresh_iterm_settings)"
+    log "iTerm2: merging curated prefs (font, colors, keys)"
+    if ! run_prefs_installer "$install_bin" "$plist"; then
+        log "WARN     iterm2/install failed"
+        log_todo "Fix the iTerm2 fonts, then re-run: refresh_iterm_settings"
         return 0
     fi
-    log "OK       iTerm2 prefs merged — quit and reopen iTerm2 (Cmd-Q) to see fonts/colors"
+    log "OK       iTerm2 prefs merged"
 }
 
 maybe_install_terminal_prefs()
@@ -3475,12 +3490,13 @@ maybe_install_terminal_prefs()
         return 0
     }
 
-    log "Merging curated Terminal.app profile font…"
-    if ! "$install_bin" "$settings"; then
-        log "WARN     terminal/install failed (re-run terminal/install after fixing fonts)"
+    log "Terminal.app: merging curated profile font"
+    if ! run_prefs_installer "$install_bin" "$settings"; then
+        log "WARN     terminal/install failed"
+        log_todo "Fix the Terminal.app fonts, then re-run: ${install_bin}"
         return 0
     fi
-    log "OK       Terminal.app font merged — quit and reopen Terminal to see Meslo Nerd Font"
+    log "OK       Terminal.app font merged"
 }
 
 maybe_link_shell_completions()
@@ -3527,12 +3543,12 @@ maybe_install_mos_prefs()
 
     # No-op (and silent past the first line) when Mos is not installed or the
     # curated overrides are already applied.
-    log "Merging curated Mos scroll overrides (terminal emulators)…"
-    if ! "$install_bin" "$settings"; then
-        log "WARN     mos/install failed (re-run mos/install to disable Mos smoothing for iTerm)"
+    log "Mos: merging curated scroll overrides (terminal emulators)"
+    if ! run_prefs_installer "$install_bin" "$settings"; then
+        log "WARN     mos/install failed"
+        log_todo "Re-run ${install_bin} to disable Mos smoothing for iTerm"
         return 0
     fi
-    log "OK       Mos scroll overrides merged"
 }
 
 # Resolve recorded init_tool_bash from TOOL_EXPORTS (absolute brew path when present).

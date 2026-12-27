@@ -39,7 +39,7 @@ Restart the macOS network stack when a (hotel) Wi-Fi gets stuck. Phases:
   --wait SECONDS   how long phase 6 waits for the network (default 20)
   -h, --help       this text
 
-Needs sudo for phases 2-5 (asked once, after the diagnosis). Colour only on a terminal (NO_COLOR=1
+Needs sudo for phases 2-5 (asked once, after the diagnosis). Color only on a terminal (NO_COLOR=1
 turns it off). Exit 0: the internet answers (or already did); 1: a failure; 3: a captive portal is in
 the way (sign in; --portal opens the page); 4: restarted, but no address or no answer in time.
 EOF
@@ -56,7 +56,7 @@ nr_state=none
 nr_probe_rc=0
 
 # --- output -----------------------------------------------------------------------------------------------
-# Colour is decided once, in nr_main, from the real descriptors: inside $(...) fd 1 is a pipe, so asking
+# Color is decided once, in nr_main, from the real descriptors: inside $(...) fd 1 is a pipe, so asking
 # init_files_use_color there would never see the terminal.
 nr_color_out=0
 nr_color_err=0

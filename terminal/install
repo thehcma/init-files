@@ -3,6 +3,10 @@
 set -euo pipefail
 
 repo_terminal="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "$repo_terminal/../lib/error"
+# shellcheck disable=SC1091
+. "$repo_terminal/../lib/installer_ui"
 prefs_py="$repo_terminal/_prefs.py"
 settings_json="$repo_terminal/settings.json"
 domain="com.apple.Terminal"
@@ -61,26 +65,36 @@ _terminal_prompt_yn()
     esac
 }
 
+# One status line per required font: the checker prints "ok|missing<TAB>family<TAB>spec"; returns 1 when any is missing.
+_terminal_report_fonts()
+{
+    local out st family spec rc=0
+    # `|| rc=$?` keeps the caller's errexit setting as it was (a bare `set -e` here would turn on errexit in a caller
+    # that had switched it off, and `return 1` would then end the whole installer).
+    out="$("$python3_bin" "$prefs_py" check-fonts "$settings_json")" || rc=$?
+    while IFS=$'\t' read -r st family spec; do
+        [[ -n "$st" ]] || continue
+        if [[ "$st" == ok ]]; then ui_status OK "font ${family} (${spec})"; else ui_status WARN "missing font ${family} (${spec})"; fi
+    done <<< "$out"
+    return "$rc"
+}
+
 _terminal_check_and_offer_fonts()
 {
     local font_status=0
     local helper="$repo_terminal/../iterm2/install_meslo_nerd_font"
 
-    set +e
-    "$python3_bin" "$prefs_py" check-fonts "$settings_json" >&2
+    _terminal_report_fonts
     font_status=$?
-    set -e
 
     if [[ "$font_status" -ne 0 && -x "$helper" ]] \
         && _terminal_prompt_yn \
             "Install Meslo LGS Nerd Font into ~/Library/Fonts (no sudo)? [Y/n]"; then
         if "$helper" -y; then
-            set +e
-            "$python3_bin" "$prefs_py" check-fonts "$settings_json" >&2
+            _terminal_report_fonts
             font_status=$?
-            set -e
         else
-            printf 'terminal/install: WARNING: install_meslo_nerd_font failed\n' >&2
+            ui_status WARN "install_meslo_nerd_font failed"
         fi
     fi
     return "$font_status"
@@ -108,7 +122,7 @@ if [[ $ensure_fonts_only -eq 1 ]]; then
     font_status=$?
     set -e
     if [[ "$font_status" -eq 0 ]]; then
-        printf 'terminal/install: required profile fonts present\n'
+        ui_status OK "required profile fonts present"
     fi
     exit 0
 fi
@@ -121,7 +135,7 @@ fi
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    printf 'Backed up existing prefs to %s\n' "$backup"
+    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 tmp_existing="$(mktemp -t terminal-existing.XXXXXX)"
@@ -143,12 +157,12 @@ set +e
 _terminal_check_and_offer_fonts
 set -e
 
-printf 'Merged curated Terminal profile settings into %s\n' "$domain"
+ui_status OK "merged curated Terminal profile settings into ${domain}"
 
 if ps -ax -o command= 2>/dev/null \
         | awk '$0 ~ /\/Terminal\.app\/Contents\/MacOS\/Terminal$/ { found=1; exit } END { exit !found }'
 then
-    printf 'Terminal is running — quit and reopen for font changes to apply.\n' >&2
+    ui_next "Quit Terminal and reopen it for the font changes to apply"
 else
-    printf 'Open a new Terminal window for font changes to apply.\n'
+    ui_next "Open a new Terminal window for the font changes to apply"
 fi

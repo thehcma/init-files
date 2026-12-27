@@ -509,7 +509,7 @@ EOF
     )" || true
 
     [[ -n "$picked" ]] || {
-        echo "${cmd}: cancelled" >&2
+        echo "${cmd}: canceled" >&2
         return 1
     }
 
@@ -4055,7 +4055,7 @@ function _init_ssh_fzf_pick_host()
     )" || true
 
     [[ -n "$picked" ]] || {
-        echo "${prompt_label}: cancelled" >&2
+        echo "${prompt_label}: canceled" >&2
         return 1
     }
     printf '%s\n' "$picked"
@@ -7305,7 +7305,7 @@ function init_files_doctor()
     local git_bin="${init_tool_git:-$(command -v git 2>/dev/null || true)}"
     local wrapper
 
-    # Status word coloured when stdout is a terminal (NO_COLOR / TERM=dumb off), padded so the text lines up.
+    # Status word colored when stdout is a terminal (NO_COLOR / TERM=dumb off), padded so the text lines up.
     _doc_status() # CODE WORD TEXT...
     {
         local code="$1" word="$2"
@@ -12793,7 +12793,7 @@ function resume_agent_session()
                 | cut -f1
         )"
         [[ -n "$picked" ]] || {
-            printf 'resume_agent_session: cancelled\n' >&2
+            printf 'resume_agent_session: canceled\n' >&2
             return 1
         }
         id="$picked"

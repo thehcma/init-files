@@ -184,13 +184,13 @@ rc=0; run --print > /dev/null 2>&1 || rc=$?
 assert_eq "fails closed off macOS" "$rc" "1"
 stub uname 'echo Darwin'
 
-# --- colour ---------------------------------------------------------------------------------------------------
+# --- color ---------------------------------------------------------------------------------------------------
 esc=$'\033['
 out="$(run --print)"
-if grep -qF "$esc" <<<"$out"; then fail_case "no colour when not on a terminal"; else pass_case "no colour when not on a terminal"; fi
+if grep -qF "$esc" <<<"$out"; then fail_case "no color when not on a terminal"; else pass_case "no color when not on a terminal"; fi
 out="$(CLICOLOR_FORCE=1 run --print)"
-assert_contains "CLICOLOR_FORCE=1 colours the phase header" "$out" "${esc}1;36m"
-# On a real terminal colour must appear WITHOUT CLICOLOR_FORCE (colour is decided before any $(...) pipe).
+assert_contains "CLICOLOR_FORCE=1 colors the phase header" "$out" "${esc}1;36m"
+# On a real terminal color must appear WITHOUT CLICOLOR_FORCE (color is decided before any $(...) pipe).
 pty_run() { # [ENV=VAL...] -> prints what the script wrote to a pseudo-terminal
   PATH="${stubs}:${PATH}" python3 - "$tool" "$@" <<'PY'
 import os, pty, sys
@@ -199,7 +199,7 @@ for e in envs:
     k, _, v = e.partition("=")
     os.environ[k] = v
 os.environ.pop("CLICOLOR_FORCE", None)
-# A real terminal type: CI runners export TERM=dumb, which (rightly) turns colour off.
+# A real terminal type: CI runners export TERM=dumb, which (rightly) turns color off.
 os.environ["TERM"] = "xterm"
 chunks = []
 def read(fd):
@@ -212,7 +212,7 @@ PY
 }
 if command -v python3 > /dev/null 2>&1; then
   out="$(pty_run)"
-  assert_contains "colour appears on a real terminal without CLICOLOR_FORCE" "$out" "${esc}1;36m"
+  assert_contains "color appears on a real terminal without CLICOLOR_FORCE" "$out" "${esc}1;36m"
   out="$(pty_run NO_COLOR=1)"
   if grep -qF "$esc" <<<"$out"; then fail_case "NO_COLOR wins on a real terminal"; else pass_case "NO_COLOR wins on a real terminal"; fi
 fi
