@@ -23,7 +23,7 @@ assert_not_contains 'this year is not repeated' "$(fmt America/New_York "$now")"
 assert_eq 'a non-number prints nothing and fails' "$(fmt America/New_York abc || echo FAILED)" 'FAILED'
 
 # --- status lines and headings -------------------------------------------------------------------------------
-st() { TERM="$1" bash --norc -c 'eval "$(sed -n "/^function _init_files_status()/,/^}/p;/^function _init_files_heading()/,/^}/p" "$1")"; shift; "$@"' _ "${root}/bashrc" "${@:2}"; }
+st() { TERM="$1" bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_status()/,/^}/p;/^function _init_files_heading()/,/^}/p" "$1")"; shift; "$@"' _ "${root}/bashrc" "${@:2}"; }
 assert_eq 'a status line is indented two spaces, word padded to 8' "$(st dumb _init_files_status OK 'at abc')" '  OK       at abc'
 assert_eq 'DONE is the same width' "$(st dumb _init_files_status DONE 'updated')" '  DONE     updated'
 assert_eq 'a heading is at column 0' "$(st dumb _init_files_heading 'init-files')" 'init-files'
@@ -81,4 +81,9 @@ assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$(bforce CLICOLOR_FORCE
 assert_not_contains 'no color in a pipe without the override' "$(bforce TERM=xterm)" $'\033['
 # "Replacing" is progress, not a change: NOTE, never DONE.
 assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> b')" '  NOTE     replacing symlink ~/.bashrc (a) -> b'
+
+# The extracted helpers must all exist: a missing one prints "command not found" and would quietly pick the plain branch.
+assert_not_contains 'the status helper runs without "command not found"' "$(st dumb _init_files_status OK x 2>&1)" 'not found'
+assert_not_contains 'the heading helper runs without "command not found"' "$(st dumb _init_files_heading H 2>&1)" 'not found'
+assert_not_contains 'the forced-color helpers run without "command not found"' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" 'not found'
 test_summary
