@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Layout of the provision / refresh output: section headings at column 0, status lines two spaces in under them, a
+# padded colored status word, and times shown local first with UTC in parentheses. Functions are extracted from
+# bashrc / provision_init_files (the repo's tests never source them whole).
+# shellcheck disable=SC2016  # the bash -c programs are single-quoted on purpose
+set -euo pipefail
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+root="$(cd "${script_dir}/.." && pwd)"
+unset NO_COLOR CLICOLOR_FORCE
+
+# --- time: local first, UTC in parentheses -----------------------------------------------------------------
+fmt() { TZ="$1" bash --norc -c 'eval "$(sed -n "/^function _init_files_format_epoch()/,/^}/p" "$1")"; _init_files_format_epoch "$2"' _ "${root}/bashrc" "$2"; }
+cur_year="$(date +%Y)"
+now="$(date +%s)"
+assert_contains 'winter: EST with the UTC time and date in parentheses' "$(fmt America/New_York 1798342451)" '10:34 PM EST, Dec 26'
+assert_contains 'the UTC part rolls to the next day' "$(fmt America/New_York 1798342451)" '(03:34 UTC Dec 27)'
+assert_contains 'summer: EDT' "$(fmt America/New_York 1782000000)" 'EDT'
+assert_contains 'an old year is spelled out' "$(fmt America/New_York 1000000000)" '2001'
+assert_not_contains 'this year is not repeated' "$(fmt America/New_York "$now")" ", ${cur_year}"
+assert_eq 'a non-number prints nothing and fails' "$(fmt America/New_York abc || echo FAILED)" 'FAILED'
+
+# --- status lines and headings -------------------------------------------------------------------------------
+st() { TERM="$1" bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_status()/,/^}/p;/^function _init_files_heading()/,/^}/p" "$1")"; shift; "$@"' _ "${root}/bashrc" "${@:2}"; }
+assert_eq 'a status line is indented two spaces, word padded to 8' "$(st dumb _init_files_status OK 'at abc')" '  OK       at abc'
+assert_eq 'DONE is the same width' "$(st dumb _init_files_status DONE 'updated')" '  DONE     updated'
+assert_eq 'a heading is at column 0' "$(st dumb _init_files_heading 'init-files')" 'init-files'
+assert_contains 'WARN goes to stderr' "$(st dumb _init_files_status WARN 'w' 2>&1 >/dev/null)" '  WARN     w'
+assert_eq 'WARN is not on stdout' "$(st dumb _init_files_status WARN 'w' 2>/dev/null)" ''
+# provision_init_files: log() always indents a status word under its heading and pads it; log_section is at column 0
+prov() { TERM=dumb bash --norc -c '. "$1/lib/error"; quiet=0; eval "$(sed -n "/^log()\$/,/^}\$/p;/^log_section()\$/,/^}\$/p" "$1/provision_init_files")"; shift; "$@"' _ "$root" "$@"; }
+assert_eq 'an unindented OK line is indented under its heading' "$(prov log 'OK       thing')" '  OK       thing'
+assert_eq 'an already indented one is not indented twice' "$(prov log '  OK       thing')" '  OK       thing'
+assert_eq 'a lower-case ok is normalized' "$(prov log 'ok thing')" '  OK       thing'
+assert_eq 'a verb becomes DONE and keeps its text' "$(prov log 'Linked   ~/.bashrc -> /x')" '  DONE     linked ~/.bashrc -> /x'
+assert_eq 'Note: becomes NOTE' "$(prov log 'Note: hello')" '  NOTE     hello'
+assert_eq 'a section is a blank line then the heading at column 0' "$(prov log_section 'Tools')" $'\nTools'
+assert_eq 'a plain line is left alone' "$(prov log 'just text')" 'just text'
+
+# --- colors on a terminal (forced): headings blue, app sub-headings magenta, status words by kind ---------------
+colp() { CLICOLOR_FORCE=1 TERM=xterm bash --norc -c '. "$1/lib/error"; quiet=0; eval "$(sed -n "/^log()\$/,/^}\$/p;/^log_section()\$/,/^}\$/p;/^log_app()\$/,/^}\$/p" "$1/provision_init_files")"; shift; "$@"' _ "$root" "$@"; }
+assert_contains 'a section heading is bold blue' "$(colp log_section Tools)" $'\033[1;34mTools\033[0m'
+assert_contains 'an app sub-heading is bold magenta' "$(colp log_app iTerm2)" $'\033[1;35miTerm2\033[0m'
+assert_contains 'OK is green' "$(colp log 'OK       x')" $'\033[1;32mOK      \033[0m'
+assert_contains 'DONE is green' "$(colp log 'Linked   x')" $'\033[1;32mDONE    \033[0m'
+assert_contains 'NOTE is cyan' "$(colp log 'NOTE     x')" $'\033[1;36mNOTE    \033[0m'
+assert_contains 'WARN is yellow' "$(colp log 'WARN     x' 2>&1)" $'\033[1;33mWARN    \033[0m'
+assert_contains 'MISSING is red' "$(colp log '  MISSING  x' 2>&1)" $'\033[1;31mMISSING \033[0m'
+if command -v python3 > /dev/null 2>&1; then
+    pty_out="$(python3 - "${root}/bashrc" <<'PY'
+import os, pty, sys
+bashrc = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm"
+    os.execvp("bash", ["bash", "--norc", "-c",
+        'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_heading()/,/^}/p;/^function _init_files_status()/,/^}/p" "%s")"; _init_files_heading Hi; _init_files_status OK fine' % bashrc])
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4000)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+print(out.decode(errors="replace").replace("\r", ""))
+PY
+)"
+    assert_contains 'a heading in bashrc is bold blue on a terminal' "$pty_out" $'\033[1;34mHi\033[0m'
+    assert_contains 'a status word in bashrc is green on a terminal' "$pty_out" $'\033[1;32mOK      \033[0m fine'
+fi
+
+# CLICOLOR_FORCE colors even in a pipe or with TERM=dumb; NO_COLOR still wins; plain otherwise (bashrc helpers).
+bforce() { env "$@" bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_status()/,/^}/p;/^function _init_files_heading()/,/^}/p" "$1")"; _init_files_status OK x; _init_files_heading H' _ "${root}/bashrc" 2>&1; }
+assert_contains 'CLICOLOR_FORCE colors a status line in a pipe, even with TERM=dumb' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" $'\033[1;32mOK      \033[0m x'
+assert_contains 'and the heading' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" $'\033[1;34mH\033[0m'
+assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$(bforce CLICOLOR_FORCE=1 NO_COLOR=1 TERM=xterm)" $'\033['
+assert_not_contains 'no color in a pipe without the override' "$(bforce TERM=xterm)" $'\033['
+# "Replacing" is progress, not a change: NOTE, never DONE.
+assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> b')" '  NOTE     replacing symlink ~/.bashrc (a) -> b'
+assert_eq 'ERROR becomes FAIL' "$(prov log 'ERROR    clone failed' 2>&1)" '  FAIL     clone failed'
+assert_eq 'Cloning is a NOTE, verb kept' "$(prov log 'Cloning  a -> b')" '  NOTE     cloning a -> b'
+assert_eq 'Using is a NOTE' "$(prov log 'Using    remembered URL: x')" '  NOTE     using remembered URL: x'
+assert_eq 'Found is a NOTE' "$(prov log 'Found    ~/x - re-checking')" '  NOTE     found ~/x - re-checking'
+assert_eq 'Running is a NOTE' "$(prov log 'Running  gh auth login')" '  NOTE     running gh auth login'
+assert_eq 'Re-checking is a NOTE' "$(prov log 'Re-checking tools after apt install...')" '  NOTE     re-checking tools after apt install...'
+
+# The extracted helpers must all exist: a missing one prints "command not found" and would quietly pick the plain branch.
+assert_not_contains 'the status helper runs without "command not found"' "$(st dumb _init_files_status OK x 2>&1)" 'not found'
+assert_not_contains 'the heading helper runs without "command not found"' "$(st dumb _init_files_heading H 2>&1)" 'not found'
+assert_not_contains 'the forced-color helpers run without "command not found"' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" 'not found'
+# No refresh message is left in the old flat "refresh_init_files: ..." style: they all go through the status helper.
+flat="$(grep -nE 'echo "refresh_init_(files|config): ' "${root}/bashrc" | grep -v 'ERROR:' || true)"
+assert_eq 'no flat refresh_init_files:/refresh_init_config: echo remains' "$flat" ''
+assert_eq 'no flat refresh_init_config printf remains' "$(grep -c "printf 'refresh_init_config: " "${root}/bashrc" || true)" '0'
+
+assert_eq 'WARNING is normalized to WARN' "$(prov log 'WARNING  careful' 2>&1)" '  WARN     careful'
+assert_eq 'WARN goes to stderr, not stdout' "$(prov log 'WARN     x' 2>/dev/null)" ''
+assert_eq 'FAIL goes to stderr, not stdout' "$(prov log 'FAIL     x' 2>/dev/null)" ''
+assert_eq 'OK stays on stdout' "$(prov log 'OK       x' 2>/dev/null)" '  OK       x'
+# Both color helpers agree when TERM is unset on a terminal-less run: no color (no tty), and CLICOLOR_FORCE colors both.
+assert_contains 'bashrc helper and lib/error agree: forced color with TERM unset' "$(env -u TERM CLICOLOR_FORCE=1 bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p" "$1")"; . "$2/lib/error"; _init_files_color_ok 1 && init_files_use_color 1 && echo both' _ "${root}/bashrc" "$root")" 'both'
+
+test_summary

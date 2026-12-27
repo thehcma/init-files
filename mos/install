@@ -96,7 +96,7 @@ fi
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
+    ui_status DONE "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 # Mos rewrites com.caldis.Mos from its in-memory state on quit and on internal
@@ -122,9 +122,9 @@ killall cfprefsd >/dev/null 2>&1 || true
 
 if [[ $mos_was_running -eq 1 ]]; then
     open -a Mos >/dev/null 2>&1 || true
-    ui_status OK "merged curated scroll overrides into ${domain} (Mos relaunched)"
+    ui_status DONE "merged curated scroll overrides into ${domain} (Mos relaunched)"
 else
-    ui_status OK "merged curated scroll overrides into ${domain}"
+    ui_status DONE "merged curated scroll overrides into ${domain}"
 fi
 
 "$python3_bin" "$prefs_py" paths "$settings_json" | while IFS= read -r p; do
