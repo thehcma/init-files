@@ -26,6 +26,16 @@ assert_contains 'NOTE is cyan' "$out" $'\033[1;36mNOTE    \033[0m'
 out="$(CLICOLOR_FORCE=1 NO_COLOR=1 run 'ui_status OK x')"
 assert_not_contains 'NO_COLOR wins' "$out" $'\033['
 
+# WARN and FAIL go to stderr, the rest to stdout: redirecting one stream never hides a problem.
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ui_status WARN w; ui_status FAIL f; ui_status OK o; ui_status NOTE n; ui_status SKIP s" 2>&1 >/dev/null)"
+assert_contains 'WARN is on stderr' "$out" 'WARN     w'
+assert_contains 'FAIL is on stderr' "$out" 'FAIL     f'
+assert_not_contains 'OK is not on stderr' "$out" 'OK '
+out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; ui_status WARN w; ui_status OK o; ui_status SKIP s" 2>/dev/null)"
+assert_not_contains 'WARN is not on stdout' "$out" 'WARN'
+assert_contains 'OK is on stdout' "$out" 'OK       o'
+assert_contains 'SKIP is on stdout' "$out" 'SKIP     s'
+
 out="$(run 'ui_next "do this"')"
 assert_contains 'standalone, an instruction is a NOTE line' "$out" 'NOTE     next: do this'
 steps="${work}/steps"; : > "$steps"

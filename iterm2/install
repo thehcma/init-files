@@ -169,17 +169,17 @@ _iterm2_check_and_offer_fonts()
                 font_status=$?
                 set -e
             else
-                ui_status WARN "install_meslo_nerd_font failed" >&2
+                ui_status WARN "install_meslo_nerd_font failed"
             fi
         fi
     fi
 
     if [[ "$font_status" -ne 0 ]]; then
-        ui_status WARN "required profile font(s) missing:" >&2
+        ui_status WARN "required profile font(s) missing:"
         while IFS=$'\t' read -r status family spec hint_key; do
             [[ "$status" == "missing" ]] || continue
             [[ -n "$family" ]] || continue
-            ui_status WARN "missing font: ${family} (${spec})" >&2
+            ui_status WARN "missing font: ${family} (${spec})"
             _iterm2_print_font_hint "$hint_key" "$family" >&2
             [[ "$hint_key" == "meslo-nerd" ]] && need_meslo_nerd=1
         done <<< "$font_report"

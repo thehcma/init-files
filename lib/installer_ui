@@ -5,22 +5,26 @@
 # Sourced only. Requires lib/error (init_files_paint) to be sourced first.
 
 # Usage: ui_status KIND TEXT   (KIND: OK | NOTE | WARN | SKIP | FAIL)
-# Prints "  KIND     text" on stdout. The colour is decided here, in the calling shell, never inside $(...)
+# Prints "  KIND     text". WARN and FAIL go to stderr (so redirecting stdout never hides a problem), the rest to
+# stdout. The color is decided here, in the calling shell, for the stream the line goes to, never inside $(...)
 # (where stdout is a pipe), so it shows on a terminal and is off for NO_COLOR / TERM=dumb / a pipe.
 ui_status()
 {
-    local kind="$1" code padded
+    local kind="$1" code padded fd=1
     shift
     case "$kind" in
         OK) code='1;32' ;;
         NOTE) code='1;36' ;;
-        WARN | SKIP) code='1;33' ;;
-        *) code='1;31' ;;
+        WARN) code='1;33'; fd=2 ;;
+        SKIP) code='1;33' ;;
+        *) code='1;31'; fd=2 ;;
     esac
     padded="$(printf '%-8s' "$kind")"
-    printf '  '
-    init_files_paint 1 "$code" "$padded"
-    printf ' %s\n' "$*"
+    {
+        printf '  '
+        init_files_paint "$fd" "$code" "$padded"
+        printf ' %s\n' "$*"
+    } >&"$fd"
 }
 
 # Usage: ui_next TEXT
