@@ -1,0 +1,35 @@
+# Output helpers for the curated-prefs installers (iterm2/install, terminal/install, mos/install), so they print
+# in the same style as provision_init_files: one status line per fact, a coloured status word, and instructions
+# for the operator handed to the caller to print once at the end.
+# shellcheck shell=bash
+# Sourced only. Requires lib/error (init_files_paint) to be sourced first.
+
+# Usage: ui_status KIND TEXT   (KIND: OK | NOTE | WARN | SKIP | FAIL)
+# Prints "  KIND     text" on stdout. The colour is decided here, in the calling shell, never inside $(...)
+# (where stdout is a pipe), so it shows on a terminal and is off for NO_COLOR / TERM=dumb / a pipe.
+ui_status()
+{
+    local kind="$1" code padded
+    shift
+    case "$kind" in
+        OK) code='1;32' ;;
+        NOTE) code='1;36' ;;
+        WARN | SKIP) code='1;33' ;;
+        *) code='1;31' ;;
+    esac
+    padded="$(printf '%-8s' "$kind")"
+    printf '  '
+    init_files_paint 1 "$code" "$padded"
+    printf ' %s\n' "$*"
+}
+
+# Usage: ui_next TEXT
+# An instruction for the operator. With INIT_FILES_NEXT_STEPS_FILE set (provision_init_files does) it is appended
+# there and shown once at the end of the run; run on its own, it is printed as a NEXT line.
+ui_next()
+{
+    if [[ -n "${INIT_FILES_NEXT_STEPS_FILE:-}" ]] && printf '%s\n' "$*" >> "$INIT_FILES_NEXT_STEPS_FILE" 2> /dev/null; then
+        return 0
+    fi
+    ui_status NOTE "next: $*"
+}

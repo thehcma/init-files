@@ -91,7 +91,7 @@ CHECKPOINT_NAME = re.compile(r"^\d{8}-\d{6}(?:-\d{6})?\.json$")
 
 def use_color(fd: int = 1) -> bool:
     """Same rule as lib/error's init_files_use_color: never with NO_COLOR, always with CLICOLOR_FORCE, else only on a
-    terminal whose TERM is not dumb. Colour is decoration only: every word is the same without it."""
+    terminal whose TERM is not dumb. Color is decoration only: every word is the same without it."""
     if os.environ.get("NO_COLOR"):
         return False
     if os.environ.get("CLICOLOR_FORCE", "0") not in ("", "0"):
@@ -731,7 +731,7 @@ def orphan_commands(checkpoint: dict[str, Any], commands: dict[str, str] | None 
 
 
 def render_layout(checkpoint: dict[str, Any], fd: int = 1) -> list[str]:
-    """The recorded iTerm layout as an indented tree, each pane labelled with the Claude session in it (id, launcher,
+    """The recorded iTerm layout as an indented tree, each pane labeled with the Claude session in it (id, launcher,
     name) or else the program it ran, so a dry run shows what restore would rebuild and which command goes where."""
     by_tty = pane_sessions(checkpoint)[0]
     lines: list[str] = []
@@ -773,7 +773,7 @@ def format_summary(checkpoint: dict[str, Any], fd: int = 1) -> str:
     for sess in checkpoint.get("claude_sessions", []):
         launcher = sess["launcher"]
         status = str(sess.get("status") or "?")
-        # Pad first, then colour: the escape codes would otherwise count towards the column width.
+        # Pad first, then color: the escape codes would otherwise count towards the column width.
         status_cell = paint(fd, STATUS_COLOR.get(status, "2"), f"{status:<5}")
         lines.append(
             f"  {paint(fd, '36', sess['session_id'][:8])}  {status_cell} {sess.get('tty') or '-':<8}"

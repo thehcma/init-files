@@ -1,0 +1,21 @@
+---
+description: One output style for every script — status words, spelling, color, and operator instructions collected at the end
+alwaysApply: true
+---
+
+# Output style
+
+What a user sees from `provision_init_files`, `refresh_*`, `init_files_doctor`, `network_restart` and the curated-prefs
+installers must read as one tool, not a mix of styles.
+
+## Rules
+
+| Rule | Detail |
+| --- | --- |
+| Status words | `OK` / `NOTE` / `WARN` / `SKIP` / `FAIL` (upper case, padded to one width), never `ok`, `Ok`, `warning:` or `WARNING:` mid-run. `provision_init_files` gets this from `log`; the prefs installers from [`lib/installer_ui`](../../lib/installer_ui) (`ui_status`). |
+| Color | Green `OK`, cyan `NOTE`, yellow `WARN` / `SKIP`, red `FAIL`. Only on a terminal; `NO_COLOR` off, `CLICOLOR_FORCE=1` on (`init_files_use_color` in [`lib/error`](../../lib/error)). Decide it in the calling shell, **never inside `$(...)`**, where stdout is a pipe. Color is decoration: the words are the same without it. |
+| Spelling | American English (`color`, `canceled`, `labeled`), matching `--color=always`, `NO_COLOR` and the rest of the repo. |
+| Instructions | A line telling the operator what to do (quit the app, run a command, copy a key) is not printed in the middle of the run: queue it (`log_todo` in `provision_init_files`, `ui_next` in an installer) and it is shown once, under "Next steps", at the end. A status line states the fact; the instruction is the next step. |
+| One fact per line | No two-line status messages whose second line is an instruction; no bare unlabeled lines (`Merged ...`, `Backed up ...`). |
+
+Enforced in part by `tests/installer-ui.test`. New scripts follow it; an exception needs a reason in the commit.

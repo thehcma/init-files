@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# lib/installer_ui: one status line per fact with a colored status word (decided in the calling shell, so it shows on a
+# terminal and not in a pipe), and operator instructions handed to the collector file when there is one.
+# shellcheck disable=SC2016  # the bash -c programs are single-quoted on purpose
+set -euo pipefail
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+root="$(cd "${script_dir}/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Inherited color settings must not decide what these tests see; they are set per case.
+unset NO_COLOR CLICOLOR_FORCE
+run() { TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; $1" 2>&1; }
+
+out="$(run 'ui_status OK "merged things"')"
+assert_eq 'no color in a pipe' "$out" '  OK       merged things'
+out="$(CLICOLOR_FORCE=1 run 'ui_status WARN "missing font"')"
+assert_contains 'WARN is yellow when color is forced' "$out" $'\033[1;33mWARN    \033[0m missing font'
+out="$(CLICOLOR_FORCE=1 run 'ui_status OK x')"
+assert_contains 'OK is green' "$out" $'\033[1;32mOK      \033[0m'
+out="$(CLICOLOR_FORCE=1 run 'ui_status NOTE x')"
+assert_contains 'NOTE is cyan' "$out" $'\033[1;36mNOTE    \033[0m'
+out="$(CLICOLOR_FORCE=1 NO_COLOR=1 run 'ui_status OK x')"
+assert_not_contains 'NO_COLOR wins' "$out" $'\033['
+
+out="$(run 'ui_next "do this"')"
+assert_contains 'standalone, an instruction is a NOTE line' "$out" 'NOTE     next: do this'
+steps="${work}/steps"; : > "$steps"
+out="$(INIT_FILES_NEXT_STEPS_FILE="$steps" run 'ui_next "do this"; ui_next "and that"')"
+assert_eq 'with a collector, nothing is printed in place' "$out" ''
+assert_eq 'and the instructions are queued for the end' "$(cat "$steps")" $'do this\nand that'
+
+# The three installers print only this style (no bare "Merged ..." / "Backed up ..." / "Default grid" lines).
+for f in iterm2/install terminal/install mos/install; do
+    if grep -nE "printf '(Backed up|Merged|Default grid|Fully quit|Open a new|Terminal is running|iTerm is running|App:)" "${root}/${f}" > /dev/null; then
+        fail_case "${f} prints through ui_status / ui_next only"
+    else
+        pass_case "${f} prints through ui_status / ui_next only"
+    fi
+done
+test_summary

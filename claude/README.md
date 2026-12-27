@@ -105,11 +105,11 @@ The checkpoint directory is named after the same per-host key the rest of init-f
 - Sessions are found in this shell's `CLAUDE_CONFIG_DIR` (else `~/.claude`) and in any directory listed in `INIT_FILES_CLAUDE_EXTRA_CONFIG_DIRS` (colon-separated): Claude Code gives no way to ask a running process which one it uses. A session's own `CLAUDE_CONFIG_DIR` is kept in its resume command.
 - The iTerm client's virtual environment is per host (`~/.local/opt/init-files/claude-checkpoint-venv-<host>`), because a shared home directory would otherwise hold one Mac's interpreter path for all of them. A venv from before this change at the old path is not used; run `claude_checkpoint setup` once.
 
-### Tab completion and colour
+### Tab completion and color
 
 Tab completion is registered with the other init-files completers: the subcommands, each subcommand's options (one that is already on the line is not offered again), and for `show`, `restore` and `commands` this host's checkpoint files, newest first, with `latest.json`. `--output` and `--responses` complete paths, and `--keep` and `--message` offer nothing.
 
-The summary, the layout tree and `prune` use the same colours as `browser_profile`: bold headings, cyan session ids and host, green `idle` and yellow `busy`, dim for detail, yellow for a warning. Colour is decoration only, so every word is the same without it. It follows `NO_COLOR` (never), `CLICOLOR_FORCE` (always) and otherwise a terminal whose `TERM` is not `dumb`, decided per stream, so piped output and `--json` stay plain.
+The summary, the layout tree and `prune` use the same colors as `browser_profile`: bold headings, cyan session ids and host, green `idle` and yellow `busy`, dim for detail, yellow for a warning. Color is decoration only, so every word is the same without it. It follows `NO_COLOR` (never), `CLICOLOR_FORCE` (always) and otherwise a terminal whose `TERM` is not `dumb`, decided per stream, so piped output and `--json` stay plain.
 
 ### Limits
 

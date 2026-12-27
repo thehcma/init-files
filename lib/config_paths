@@ -851,7 +851,7 @@ EOF
             if prompt_yn "Run gh auth login now? [Y/n]"; then
                 log "Running  gh auth login…"
                 if ! "$gh_bin" auth login; then
-                    log "ERROR    gh auth login failed or was cancelled"
+                    log "ERROR    gh auth login failed or was canceled"
                     return 1
                 fi
             else

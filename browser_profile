@@ -77,20 +77,20 @@ EOF
 }
 
 # --- output ---------------------------------------------------------------------------------------
-# One line per step, labelled fields indented under it, commands on their own indented line. Colour
+# One line per step, labeled fields indented under it, commands on their own indented line. Color
 # (lib/error: a terminal, not NO_COLOR) is only decoration: every word is the same without it.
 # bp_fd picks the stream (1 = stdout, 2 = stderr); the guidance functions set it to 2.
 
 bp_fd=1
 
-# Colour is decided once per stream, here, not per call: inside $(...) stdout is a pipe, so a
-# per-call "is it a terminal" check would never colour anything written to stdout.
+# Color is decided once per stream, here, not per call: inside $(...) stdout is a pipe, so a
+# per-call "is it a terminal" check would never color anything written to stdout.
 bp_color_1=0
 bp_color_2=0
 if init_files_use_color 1; then bp_color_1=1; fi
 if init_files_use_color 2; then bp_color_2=1; fi
 
-# bp_paint FD CODE TEXT: TEXT in the SGR CODE when stream FD (1 or 2) takes colour.
+# bp_paint FD CODE TEXT: TEXT in the SGR CODE when stream FD (1 or 2) takes color.
 bp_paint()
 {
     local on="$bp_color_2"
@@ -1299,7 +1299,7 @@ bp_recover_pending()
 
 # --- actions ---------------------------------------------------------------------------------------
 
-# Bolds the first line (the table header) when stdout takes colour; otherwise passes input through.
+# Bolds the first line (the table header) when stdout takes color; otherwise passes input through.
 bp_bold_header()
 {
     if [[ "$bp_color_1" -eq 1 ]]; then

@@ -3,6 +3,10 @@
 set -euo pipefail
 
 repo_mos="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "$repo_mos/../lib/error"
+# shellcheck disable=SC1091
+. "$repo_mos/../lib/installer_ui"
 prefs_py="$repo_mos/_prefs.py"
 settings_json="$repo_mos/settings.json"
 domain="com.caldis.Mos"
@@ -66,8 +70,7 @@ fi
 # Mos present? (app bundle or an existing prefs domain)
 if [[ ! -d /Applications/Mos.app ]] \
     && ! defaults read "$domain" >/dev/null 2>&1; then
-    printf 'mos/install: Mos not installed (no /Applications/Mos.app, no %s prefs) — skipping\n' \
-        "$domain"
+    ui_status SKIP "Mos is not installed (no /Applications/Mos.app, no ${domain} prefs)"
     exit 0
 fi
 
@@ -84,7 +87,7 @@ if ! defaults export "$domain" "$tmp_existing" 2>/dev/null; then
 fi
 
 if "$python3_bin" "$prefs_py" equal "$tmp_existing" "$settings_json"; then
-    printf 'mos/install: curated scroll overrides already applied\n'
+    ui_status OK "curated scroll overrides already applied"
     exit 0
 fi
 
@@ -93,7 +96,7 @@ fi
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    printf 'Backed up existing prefs to %s\n' "$backup"
+    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 # Mos rewrites com.caldis.Mos from its in-memory state on quit and on internal
@@ -119,9 +122,9 @@ killall cfprefsd >/dev/null 2>&1 || true
 
 if [[ $mos_was_running -eq 1 ]]; then
     open -a Mos >/dev/null 2>&1 || true
-    printf 'mos/install: merged curated scroll overrides into %s (Mos relaunched)\n' "$domain"
+    ui_status OK "merged curated scroll overrides into ${domain} (Mos relaunched)"
 else
-    printf 'mos/install: merged curated scroll overrides into %s\n' "$domain"
+    ui_status OK "merged curated scroll overrides into ${domain}"
 fi
 
 "$python3_bin" "$prefs_py" paths "$settings_json" | while IFS= read -r p; do

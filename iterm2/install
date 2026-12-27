@@ -3,6 +3,10 @@
 set -euo pipefail
 
 repo_iterm2="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "$repo_iterm2/../lib/error"
+# shellcheck disable=SC1091
+. "$repo_iterm2/../lib/installer_ui"
 prefs_py="$repo_iterm2/_prefs.py"
 curated_plist="$repo_iterm2/com.googlecode.iterm2.plist"
 meta_json="$repo_iterm2/meta.json"
@@ -95,22 +99,20 @@ _iterm2_print_font_hint()
         meslo-nerd)
             # User-local zip → ~/Library/Fonts (works without sudo; avoids brew
             # installing into another account's Fonts when brew is shared).
-            printf '    install: %s\n' "$helper"
-            printf '             (downloads Meslo.zip into ~/Library/Fonts; no sudo)\n'
+            ui_next "Install the font (Meslo.zip into ~/Library/Fonts, no sudo): ${helper}"
             ;;
         meslo)
             if _iterm2_is_modern_macos && _iterm2_is_macos_admin; then
-                printf '    install: brew install --cask font-meslo-lg\n'
+                ui_next "Install the font: brew install --cask font-meslo-lg"
             else
-                printf '    install: install Meslo LG manually into ~/Library/Fonts\n'
+                ui_next "Install Meslo LG manually into ~/Library/Fonts"
             fi
             ;;
         system)
-            printf '    note: expected Apple system font %s — check Font Book\n' "$family"
+            ui_next "Expected the Apple system font ${family}: check Font Book"
             ;;
         *)
-            printf '    install: install font %s into ~/Library/Fonts (or change the iTerm profile)\n' \
-                "$family"
+            ui_next "Install font ${family} into ~/Library/Fonts (or change the iTerm profile)"
             ;;
     esac
 }
@@ -118,10 +120,9 @@ _iterm2_print_font_hint()
 _iterm2_print_iterm_hint()
 {
     if _iterm2_is_modern_macos; then
-        printf '    install: brew install --cask iterm2\n'
+        ui_next "Install iTerm2: brew install --cask iterm2"
     else
-        printf '    install: download iTerm2 from https://iterm2.com/downloads.html\n'
-        printf '             (do not use Homebrew on this macOS tier)\n'
+        ui_next "Install iTerm2 from https://iterm2.com/downloads.html (not Homebrew on this macOS tier)"
     fi
 }
 
@@ -154,12 +155,12 @@ _iterm2_check_and_offer_fonts()
     set -e
 
     if [[ "$font_status" -ne 0 ]]; then
-        printf 'iterm2/install: warning: required profile font(s) missing:\n' >&2
+        ui_status WARN "required profile font(s) missing:"
         while IFS=$'\t' read -r status family spec hint_key; do
             [[ "$status" == "missing" ]] || continue
             [[ -n "$family" ]] || continue
-            printf '  missing: %s (%s)\n' "$family" "$spec" >&2
-            _iterm2_print_font_hint "$hint_key" "$family" >&2
+            ui_status WARN "missing font: ${family} (${spec})"
+            _iterm2_print_font_hint "$hint_key" "$family"
             [[ "$hint_key" == "meslo-nerd" ]] && need_meslo_nerd=1
         done <<< "$font_report"
     fi
@@ -176,12 +177,11 @@ _iterm2_check_and_offer_fonts()
                     font_status=$?
                     set -e
                 else
-                    printf 'iterm2/install: WARNING: install_meslo_nerd_font failed\n' >&2
+                    ui_status WARN "install_meslo_nerd_font failed"
                 fi
             fi
         else
-            printf 'iterm2/install: run %s   # then re-run iterm2/install\n' \
-                "$helper" >&2
+            ui_next "Install the missing font, then re-run iterm2/install: ${helper}"
         fi
     fi
 
@@ -231,21 +231,11 @@ _iterm2_soft_version_note()
         return 0
     fi
 
-    printf 'iterm2/install: note: curated prefs exported from iTerm %s' "$exported" >&2
-    [[ -n "$host_line" ]] && printf ' (@ %s)' "$host_line" >&2
-    printf '; this host has %s' "${local_v:-unknown}" >&2
+    local from="iTerm ${exported}${host_line:+ (@ ${host_line})}"
     case "$relation" in
-        older)
-            printf ' (older)\n' >&2
-            printf '  some keys may be ignored until you upgrade iTerm\n' >&2
-            ;;
-        newer)
-            printf ' (newer)\n' >&2
-            printf '  usually fine; re-export from this host if something looks off\n' >&2
-            ;;
-        *)
-            printf '\n' >&2
-            ;;
+        older) ui_status NOTE "curated prefs come from ${from}; this host has ${local_v:-unknown} (older): some keys may be ignored until you upgrade iTerm" ;;
+        newer) ui_status NOTE "curated prefs come from ${from}; this host has ${local_v:-unknown} (newer): usually fine; re-export from this host if something looks off" ;;
+        *) ui_status NOTE "curated prefs come from ${from}; this host has ${local_v:-unknown}" ;;
     esac
 }
 
@@ -273,7 +263,7 @@ if [[ $ensure_fonts_only -eq 1 ]]; then
     font_status=$?
     set -e
     if [[ "$font_status" -eq 0 ]]; then
-        printf 'iterm2/install: required profile fonts present\n'
+        ui_status OK "required profile fonts present"
     fi
     exit 0
 fi
@@ -291,8 +281,8 @@ for candidate in /Applications/iTerm.app /Applications/iTerm2.app; do
     fi
 done
 if [[ -z "$iterm_app" ]]; then
-    printf 'iterm2/install: warning: iTerm.app not found under /Applications\n' >&2
-    _iterm2_print_iterm_hint >&2
+    ui_status WARN "iTerm.app not found under /Applications"
+    _iterm2_print_iterm_hint
 fi
 
 _iterm2_soft_version_note
@@ -300,7 +290,7 @@ _iterm2_soft_version_note
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    printf 'Backed up existing prefs to %s\n' "$backup"
+    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 tmp_existing="$(mktemp -t iterm2-existing.XXXXXX)"
@@ -321,7 +311,7 @@ defaults import "$domain" "$tmp_merged"
 
 geom="$("$python3_bin" "$prefs_py" geometry "$curated_plist" 2>/dev/null || true)"
 if [[ -n "$geom" ]]; then
-    printf 'Default grid: %s\n' "$geom"
+    ui_status OK "default window grid: ${geom//$'\t'/  }"
 fi
 
 # Font availability: check, offer user-local Meslo zip when meslo-nerd missing.
@@ -330,21 +320,21 @@ set +e
 _iterm2_check_and_offer_fonts "$curated_plist" >/dev/null
 set -e
 
-printf 'Merged curated prefs into %s\n' "$domain"
+ui_status OK "merged curated prefs into ${domain}"
 
 # Global advanced badge size (defaults are 50%×20% — giant). Profile keys alone
 # are not enough on current iTerm builds.
 if [[ -f "$repo_iterm2/ensure_iterm_badge.py" ]]; then
-    "$python3_bin" "$repo_iterm2/ensure_iterm_badge.py" --curated "$curated_plist" || true
+    # Its own two stderr lines are folded into one status line; the "quit iTerm" instruction is ours (below).
+    badge_out="$("$python3_bin" "$repo_iterm2/ensure_iterm_badge.py" --curated "$curated_plist" 2>&1 || true)"
+    badge_first="$(printf '%s\n' "$badge_out" | sed -n '1s/^ensure_iterm_badge: //p')"
+    [[ -n "$badge_first" ]] && ui_status OK "badge: ${badge_first}"
 fi
 
 if ps -ax -o command= 2>/dev/null \
         | awk '$0 ~ /\/iTerm\.app\/Contents\/MacOS\/iTerm2$/ { found=1; exit } END { exit !found }'
 then
-    printf 'iTerm is running — profile grid/font stay stale until a full quit.\n' >&2
-    printf '  Quit with Cmd-Q (not just close windows), then reopen.\n' >&2
-    printf '  New tabs keep the current window size; open a new window after relaunch.\n' >&2
+    ui_next "Quit iTerm2 with Cmd-Q (not just close its windows) and reopen it: the profile grid and font stay stale until then, and new tabs keep the current window size (open a new window after relaunch)"
 else
-    printf 'Fully quit iTerm (Cmd-Q) and reopen for changes to apply.\n'
+    ui_next "Quit iTerm2 (Cmd-Q) and reopen it to see the fonts, colors and geometry"
 fi
-[[ -n "$iterm_app" ]] && printf 'App: %s\n' "$iterm_app"
