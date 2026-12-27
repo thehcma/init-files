@@ -288,13 +288,17 @@ log()
     init_files_use_color 1 && paint=1
     # A leading status word ("OK       foo", "  MISSING  foo", "WARN ...") is colored on a terminal and
     # normalized to upper case: green OK, yellow WARN / SKIP / optional-missing, red FAIL / MISSING / BROKEN / REJECT.
-    if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|NOTE|Note:?|WARN|WARNING|SKIP|Skip|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing|Linked|Installed|Updated|Set|Added|Removed|Retired|Created|Prepended|Migrated|Backed\ up|Replacing|Rewrote|Copied|Cleared|Merged|Wrote|Replaced)([[:space:]]+)(.*)$ ]]; then
+    if [[ "$msg" =~ ^([[:space:]]*)(OK|ok|NOTE|Note:?|WARN|WARNING|SKIP|Skip|FAIL|VERIFY\ FAIL|MISSING|BROKEN|REJECT|missing|Linked|Installed|Updated|Set|Added|Removed|Retired|Created|Prepended|Migrated|Backed\ up|Replacing|Rewrote|Copied|Cleared|Merged|Wrote|Replaced|ERROR|Using|Cloning|Found|Running|Re-checking)([[:space:]]+)(.*)$ ]]; then
         lead="  "; word="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[4]}"
         case "$word" in
             OK | ok) code='1;32'; word=OK ;;
             NOTE | Note | 'Note:') code='1;36'; word=NOTE ;;
             Skip) code='1;33'; word=SKIP ;;
             Replacing) code='1;36'; word=NOTE; rest="replacing ${rest}" ;; # in progress, not yet changed
+            ERROR) code='1;31'; word=FAIL ;;
+            Using | Cloning | Found | Running | Re-checking)
+                # Progress, not a change: NOTE, with the verb kept in the text.
+                code='1;36'; rest="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]') ${rest}"; word=NOTE ;;
             Linked | Installed | Updated | Set | Added | Removed | Retired | Created | Prepended | Migrated | 'Backed up' | Rewrote | Copied | Cleared | Merged | Wrote | Replaced)
                 # A step that changed something: DONE, with the verb kept in the text ("Linked ~/.bashrc -> ...").
                 code='1;32'; rest="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]') ${rest}"; word=DONE ;;

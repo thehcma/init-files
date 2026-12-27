@@ -23,6 +23,8 @@ out="$(CLICOLOR_FORCE=1 run 'ui_status WARN "missing font"')"
 assert_contains 'WARN is yellow when color is forced' "$out" $'\033[1;33mWARN    \033[0m missing font'
 out="$(CLICOLOR_FORCE=1 run 'ui_status OK x')"
 assert_contains 'OK is green' "$out" $'\033[1;32mOK      \033[0m'
+out="$(CLICOLOR_FORCE=1 run 'ui_status DONE x' 2>/dev/null)"
+assert_contains 'DONE is green and on stdout' "$out" $'\033[1;32mDONE    \033[0m x'
 out="$(CLICOLOR_FORCE=1 run 'ui_status NOTE x')"
 assert_contains 'NOTE is cyan' "$out" $'\033[1;36mNOTE    \033[0m'
 out="$(CLICOLOR_FORCE=1 NO_COLOR=1 run 'ui_status OK x')"
@@ -63,7 +65,7 @@ assert_contains 'a failing badge helper is a WARN' "$out" 'WARN     badge helper
 assert_contains 'with its own output' "$out" 'Traceback: boom'
 goodpy="${work}/badgeok"; printf '#!/usr/bin/env bash\necho "ensure_iterm_badge: advanced prefs set; profiles updated live=1 curated=1" >&2\necho "ensure_iterm_badge: fully quit iTerm" >&2\n' > "$goodpy"; chmod +x "$goodpy"
 out="$(TERM=xterm bash --norc -c ". '${root}/lib/error'; . '${root}/lib/installer_ui'; python3_bin='${goodpy}'; repo_iterm2=x; curated_plist=y; ${snippet}" 2>&1 || true)"
-assert_contains 'a good badge helper is one OK line' "$out" 'OK       badge: advanced prefs set; profiles updated live=1 curated=1'
+assert_contains 'a good badge helper is one DONE line' "$out" 'DONE     badge: advanced prefs set; profiles updated live=1 curated=1'
 
 # iterm2/install: after an accepted font install that succeeds, nothing is queued or warned; still missing -> hint.
 chk="${work}/chk"; cnt="${work}/chk.count"; : > "$cnt"

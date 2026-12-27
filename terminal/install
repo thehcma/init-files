@@ -135,7 +135,7 @@ fi
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
+    ui_status DONE "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 tmp_existing="$(mktemp -t terminal-existing.XXXXXX)"
@@ -157,7 +157,7 @@ set +e
 _terminal_check_and_offer_fonts
 set -e
 
-ui_status OK "merged curated Terminal profile settings into ${domain}"
+ui_status DONE "merged curated Terminal profile settings into ${domain}"
 
 if ps -ax -o command= 2>/dev/null \
         | awk '$0 ~ /\/Terminal\.app\/Contents\/MacOS\/Terminal$/ { found=1; exit } END { exit !found }'

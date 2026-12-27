@@ -81,6 +81,12 @@ assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$(bforce CLICOLOR_FORCE
 assert_not_contains 'no color in a pipe without the override' "$(bforce TERM=xterm)" $'\033['
 # "Replacing" is progress, not a change: NOTE, never DONE.
 assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> b')" '  NOTE     replacing symlink ~/.bashrc (a) -> b'
+assert_eq 'ERROR becomes FAIL' "$(prov log 'ERROR    clone failed')" '  FAIL     clone failed'
+assert_eq 'Cloning is a NOTE, verb kept' "$(prov log 'Cloning  a -> b')" '  NOTE     cloning a -> b'
+assert_eq 'Using is a NOTE' "$(prov log 'Using    remembered URL: x')" '  NOTE     using remembered URL: x'
+assert_eq 'Found is a NOTE' "$(prov log 'Found    ~/x - re-checking')" '  NOTE     found ~/x - re-checking'
+assert_eq 'Running is a NOTE' "$(prov log 'Running  gh auth login')" '  NOTE     running gh auth login'
+assert_eq 'Re-checking is a NOTE' "$(prov log 'Re-checking tools after apt install...')" '  NOTE     re-checking tools after apt install...'
 
 # The extracted helpers must all exist: a missing one prints "command not found" and would quietly pick the plain branch.
 assert_not_contains 'the status helper runs without "command not found"' "$(st dumb _init_files_status OK x 2>&1)" 'not found'

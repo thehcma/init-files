@@ -4,7 +4,7 @@
 # shellcheck shell=bash
 # Sourced only. Requires lib/error (init_files_paint) to be sourced first.
 
-# Usage: ui_status KIND TEXT   (KIND: OK | NOTE | WARN | SKIP | FAIL)
+# Usage: ui_status KIND TEXT   (KIND: OK | DONE | NOTE | WARN | SKIP | FAIL)
 # Prints "<indent>KIND     text". The indent is INIT_FILES_UI_INDENT spaces (default 2: a fact under a section heading);
 # provision_init_files sets 4 so the installer's lines are children of the app's own heading. WARN and FAIL go to
 # stderr (so redirecting stdout never hides a problem), the rest to stdout. The color is decided here, in the calling shell, for the stream the line goes to, never inside $(...)
@@ -15,7 +15,7 @@ ui_status()
     pad="$(printf '%*s' "${INIT_FILES_UI_INDENT:-2}" '')"
     shift
     case "$kind" in
-        OK) code='1;32' ;;
+        OK | DONE) code='1;32' ;;
         NOTE) code='1;36' ;;
         WARN) code='1;33'; fd=2 ;;
         SKIP) code='1;33' ;;

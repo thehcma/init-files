@@ -290,7 +290,7 @@ _iterm2_soft_version_note
 if [[ $no_backup -eq 0 && -f "$prefs_file" ]]; then
     backup="${prefs_file}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$prefs_file" "$backup"
-    ui_status OK "backed up existing prefs: ${backup/#$HOME/~}"
+    ui_status DONE "backed up existing prefs: ${backup/#$HOME/~}"
 fi
 
 tmp_existing="$(mktemp -t iterm2-existing.XXXXXX)"
@@ -311,7 +311,7 @@ defaults import "$domain" "$tmp_merged"
 
 geom="$("$python3_bin" "$prefs_py" geometry "$curated_plist" 2>/dev/null || true)"
 if [[ -n "$geom" ]]; then
-    ui_status OK "default window grid: ${geom//$'\t'/  }"
+    ui_status DONE "default window grid: ${geom//$'\t'/  }"
 fi
 
 # Font availability: check, offer user-local Meslo zip when meslo-nerd missing.
@@ -320,7 +320,7 @@ set +e
 _iterm2_check_and_offer_fonts "$curated_plist" >/dev/null
 set -e
 
-ui_status OK "merged curated prefs into ${domain}"
+ui_status DONE "merged curated prefs into ${domain}"
 
 # Global advanced badge size (defaults are 50%×20% — giant). Profile keys alone
 # are not enough on current iTerm builds.
@@ -330,7 +330,7 @@ if [[ -f "$repo_iterm2/ensure_iterm_badge.py" ]]; then
     badge_out="$("$python3_bin" "$repo_iterm2/ensure_iterm_badge.py" --curated "$curated_plist" 2>&1)" || badge_rc=$?
     badge_first="$(printf '%s\n' "$badge_out" | sed -n '1s/^ensure_iterm_badge: //p')"
     if [[ $badge_rc -eq 0 && -n "$badge_first" ]]; then
-        ui_status OK "badge: ${badge_first}"
+        ui_status DONE "badge: ${badge_first}"
     elif [[ -n "$badge_out" || $badge_rc -ne 0 ]]; then
         # Failure or unexpected output: show it, do not swallow it (the prefs are merged already, so not fatal).
         ui_status WARN "badge helper reported a problem (exit ${badge_rc})"
