@@ -56,7 +56,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm"
     os.execvp("bash", ["bash", "--norc", "-c",
-        'eval "$(sed -n "/^function _init_files_heading()/,/^}/p;/^function _init_files_status()/,/^}/p" "%s")"; _init_files_heading Hi; _init_files_status OK fine' % bashrc])
+        'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_heading()/,/^}/p;/^function _init_files_status()/,/^}/p" "%s")"; _init_files_heading Hi; _init_files_status OK fine' % bashrc])
 out = b""
 while True:
     try:
@@ -72,4 +72,13 @@ PY
     assert_contains 'a heading in bashrc is bold blue on a terminal' "$pty_out" $'\033[1;34mHi\033[0m'
     assert_contains 'a status word in bashrc is green on a terminal' "$pty_out" $'\033[1;32mOK      \033[0m fine'
 fi
+
+# CLICOLOR_FORCE colors even in a pipe or with TERM=dumb; NO_COLOR still wins; plain otherwise (bashrc helpers).
+bforce() { env "$@" bash --norc -c 'eval "$(sed -n "/^function _init_files_color_ok()/,/^}/p;/^function _init_files_status()/,/^}/p;/^function _init_files_heading()/,/^}/p" "$1")"; _init_files_status OK x; _init_files_heading H' _ "${root}/bashrc" 2>&1; }
+assert_contains 'CLICOLOR_FORCE colors a status line in a pipe, even with TERM=dumb' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" $'\033[1;32mOK      \033[0m x'
+assert_contains 'and the heading' "$(bforce CLICOLOR_FORCE=1 TERM=dumb)" $'\033[1;34mH\033[0m'
+assert_not_contains 'NO_COLOR wins over CLICOLOR_FORCE' "$(bforce CLICOLOR_FORCE=1 NO_COLOR=1 TERM=xterm)" $'\033['
+assert_not_contains 'no color in a pipe without the override' "$(bforce TERM=xterm)" $'\033['
+# "Replacing" is progress, not a change: NOTE, never DONE.
+assert_eq 'Replacing is a NOTE' "$(prov log 'Replacing symlink ~/.bashrc (a) -> b')" '  NOTE     replacing symlink ~/.bashrc (a) -> b'
 test_summary

@@ -1332,6 +1332,16 @@ function _init_files_format_epoch()
     printf '%s (%s)' "$local_fmt" "$utc_fmt"
 }
 
+# Same rule as init_files_use_color in lib/error (not sourced from bashrc): NO_COLOR off wins, CLICOLOR_FORCE
+# (not 0) on, otherwise a terminal whose TERM is not dumb. Usage: _init_files_color_ok FD
+function _init_files_color_ok()
+{
+    [[ -z "${NO_COLOR:-}" ]] || return 1
+    [[ "${CLICOLOR_FORCE:-0}" != 0 ]] && return 0
+    [[ "${TERM:-dumb}" != dumb ]] || return 1
+    [[ -t "${1:-1}" ]]
+}
+
 # Status line in the same style as provision_init_files: two spaces, a padded colored word, the text. KIND: OK
 # (already as wanted), DONE (changed something), NOTE, SKIP, WARN, FAIL (WARN / FAIL go to stderr). The color is
 # decided here, in the calling shell, never inside $(...). Usage: _init_files_status KIND TEXT
@@ -1346,7 +1356,7 @@ function _init_files_status()
         SKIP) code='1;33' ;;
         *) code='1;31'; fd=2 ;;
     esac
-    if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb && -t "$fd" ]]; then
+    if _init_files_color_ok "$fd"; then
         printf '  \033[%sm%-8s\033[0m %s\n' "$code" "$kind" "$*" >&"$fd"
     else
         printf '  %-8s %s\n' "$kind" "$*" >&"$fd"
@@ -1356,7 +1366,7 @@ function _init_files_status()
 # A bold section heading at column 0 (its status lines are indented under it). Usage: _init_files_heading TEXT
 function _init_files_heading()
 {
-    if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb && -t 1 ]]; then
+    if _init_files_color_ok 1; then
         printf '\033[1;34m%s\033[0m\n' "$*"
     else
         printf '%s\n' "$*"

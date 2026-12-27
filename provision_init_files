@@ -294,7 +294,8 @@ log()
             OK | ok) code='1;32'; word=OK ;;
             NOTE | Note | 'Note:') code='1;36'; word=NOTE ;;
             Skip) code='1;33'; word=SKIP ;;
-            Linked | Installed | Updated | Set | Added | Removed | Retired | Created | Prepended | Migrated | 'Backed up' | Replacing | Rewrote | Copied | Cleared | Merged | Wrote | Replaced)
+            Replacing) code='1;36'; word=NOTE; rest="replacing ${rest}" ;; # in progress, not yet changed
+            Linked | Installed | Updated | Set | Added | Removed | Retired | Created | Prepended | Migrated | 'Backed up' | Rewrote | Copied | Cleared | Merged | Wrote | Replaced)
                 # A step that changed something: DONE, with the verb kept in the text ("Linked ~/.bashrc -> ...").
                 code='1;32'; rest="$(printf '%s' "$word" | tr '[:upper:]' '[:lower:]') ${rest}"; word=DONE ;;
             WARN | WARNING | SKIP | missing) code='1;33'; word="$(printf '%s' "$word" | tr '[:lower:]' '[:upper:]')" ;;
