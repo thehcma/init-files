@@ -198,6 +198,20 @@ def not_sent_message(sent: int, total: int, running: list[str], no_prompt: list[
     return message
 
 
+async def drop_extra_panes(app: Any, tab: Any, built: set[str]) -> Any:
+    """Reload iTerm's hierarchy and close the panes in `tab` that this build did not create. Returns the reloaded tab."""
+    await app.async_refresh()
+    tab = app.get_tab_by_id(tab.tab_id) or tab
+    extras = [session for session in tab.all_sessions if session.session_id not in built]
+    if extras:
+        print(f"iterm_layout: iTerm added {len(extras)} pane(s) to a restored tab that the checkpoint does not have; closing them", file=sys.stderr)
+        for session in extras:
+            await session.async_close(force=True)
+        await app.async_refresh()
+        tab = app.get_tab_by_id(tab.tab_id) or tab
+    return tab
+
+
 async def build_layout(
     connection: Any,
     layout: dict[str, Any],
@@ -265,12 +279,14 @@ async def build_layout(
                     session.preferred_size = iterm2.Size(pane["cols"], pane["rows"])
             # The size update below sends the tab's cached pane tree back to iTerm, which rearranges the panes to
             # match it. That cache is filled by notifications, so right after the splits it can still be missing
-            # panes and would reshape the tab (an extra pane beside the stack). Reload the hierarchy first, and only
-            # send sizes when the tree matches what was built.
-            await app.async_refresh()
-            tab = app.get_tab_by_id(tab.tab_id) or tab
+            # panes. Reload the hierarchy first, close any pane iTerm added that this build did not create (a
+            # restored tab holds exactly the recorded panes), and send sizes only when the tree matches what was
+            # built. The same cleanup runs again after the update, so the tab ends with the recorded shape.
+            built = {session.session_id for session in sessions.values()}
+            tab = await drop_extra_panes(app, tab, built)
             if tree_shape(tab.root) == plan_shape(tab_spec["root"]):
                 await tab.async_update_layout()
+                tab = await drop_extra_panes(app, tab, built)
             else:
                 print("iterm_layout: the pane tree of a restored tab differs from the checkpoint; sizes not applied", file=sys.stderr)
     if orphans:
