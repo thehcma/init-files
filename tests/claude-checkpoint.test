@@ -1109,4 +1109,30 @@ assert_not_contains 'mixed: the running one is not told to be typed' "$out" 'typ
 assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
 assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'
 
+printf '\n=== a checkpoint written with the old hyphenated launcher names ===\n'
+legacy="${tmp}/legacy.json"
+cat > "$legacy" <<'JSON'
+{"version": 1, "claude_sessions": [
+ {"session_id": "s1", "tty": "ttys1", "launcher": {"command": "claude-brk-commons", "args": []},
+  "restart": {"cwd": "/w", "shell_command": "cd /w && claude-brk-commons --resume s1"}},
+ {"session_id": "s2", "tty": "ttys2", "launcher": {"command": "claude-brk-tech", "args": []},
+  "restart": {"cwd": "/o", "shell_command": "cd /o && BRK_TECH_OPS_DIR=/o claude-brk-tech --resume s2"}},
+ {"session_id": "s3", "tty": "ttys3", "launcher": {"command": "claude", "args": []},
+  "restart": {"cwd": "/p", "shell_command": "cd /p && claude --resume s3"}}]}
+JSON
+got="$(python3 -I - "$legacy" <<PY
+import sys
+sys.path.insert(0, "${root}/claude")
+import checkpoint as cp
+from pathlib import Path
+d = cp.load_checkpoint(Path(sys.argv[1]))
+for sess in d["claude_sessions"]:
+    print(sess["launcher"]["command"], "|", sess["restart"]["shell_command"])
+PY
+)"
+assert_eq 'a hyphenated launcher is loaded as the underscore function' "$(sed -n 1p <<< "$got")" 'claude_brk_commons | cd /w && claude_brk_commons --resume s1'
+assert_eq 'also behind an environment prefix' "$(sed -n 2p <<< "$got")" 'claude_brk_tech | cd /o && BRK_TECH_OPS_DIR=/o claude_brk_tech --resume s2'
+assert_eq 'a plain claude launcher is left alone' "$(sed -n 3p <<< "$got")" 'claude | cd /p && claude --resume s3'
+assert_not_contains 'the restore commands never type a hyphenated name' "$("$cc" commands "$legacy" 2>&1)" 'claude-brk'
+
 test_summary

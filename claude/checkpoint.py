@@ -663,11 +663,34 @@ def default_checkpoint_path(host: str, stamp: str) -> Path:
     return checkpoint_dir() / host / f"{stamp}.json"
 
 
+# Launchers were once hyphenated functions (claude-brk-commons); the shell now defines only the underscore names, so a
+# checkpoint written before the rename would type a command the shell does not know ("command not found").
+LEGACY_LAUNCHERS = {
+    "claude-bhe": "claude_bhe",
+    "claude-brk-commons": "claude_brk_commons",
+    "claude-brk-tech": "claude_brk_tech",
+}
+LEGACY_LAUNCHER_WORD = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, LEGACY_LAUNCHERS)) + r")(?![\w-])")
+
+
+def migrate_launchers(data: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite legacy hyphenated launcher names in a loaded checkpoint to the current underscore names, in the launcher
+    field and in the restart command (where the word follows `&&` or the environment prefix)."""
+    for sess in data.get("claude_sessions", []):
+        launcher = sess.get("launcher")
+        if isinstance(launcher, dict) and launcher.get("command") in LEGACY_LAUNCHERS:
+            launcher["command"] = LEGACY_LAUNCHERS[launcher["command"]]
+        restart = sess.get("restart")
+        if isinstance(restart, dict) and isinstance(restart.get("shell_command"), str):
+            restart["shell_command"] = LEGACY_LAUNCHER_WORD.sub(lambda m: LEGACY_LAUNCHERS[m.group(1)], restart["shell_command"])
+    return data
+
+
 def load_checkpoint(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text())
     if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
         raise SystemExit(f"claude_checkpoint: {path} is not a version {SCHEMA_VERSION} checkpoint")
-    return data
+    return migrate_launchers(data)
 
 
 def resolve_checkpoint(arg: str | None) -> Path:
