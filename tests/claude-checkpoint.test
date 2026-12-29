@@ -1182,14 +1182,15 @@ assert_eq 'a tree that matches the checkpoint is accepted' "$(sed -n 1p <<< "$go
 assert_eq 'a stack with an extra pane beside it is rejected' "$(sed -n 2p <<< "$got")" 'False'
 assert_eq 'a tree missing a pane is rejected' "$(sed -n 3p <<< "$got")" 'False'
 
-printf '\n=== iterm_layout: panes iTerm adds to a restored tab are closed ===\n'
+printf '\n=== iterm_layout: idle shells iTerm adds to a restored tab are closed, anything else is kept ===\n'
 got="$(python3 -I - <<PY
 import asyncio, sys
 sys.path.insert(0, "${root}/claude")
 import iterm_layout as il
 class Sess:
-    def __init__(self, sid): self.session_id, self.closed = sid, False
-    async def async_close(self, force=False): self.closed = True
+    def __init__(self, sid, job="bash"): self.session_id, self.job, self.closed, self.forced = sid, job, False, None
+    async def async_get_variable(self, name): return self.job
+    async def async_close(self, force=False): self.closed, self.forced = True, force
 class Tab:
     tab_id = "t"
     def __init__(self, sessions): self.all_sessions = sessions
@@ -1198,11 +1199,11 @@ class App:
     async def async_refresh(self): pass
     def get_tab_by_id(self, tab_id): return self.tab
 mine = [Sess("a"), Sess("b"), Sess("c")]
-extra = [Sess("x"), Sess("y")]
-asyncio.run(il.drop_extra_panes(App(Tab(mine + extra)), Tab(mine + extra), {"a", "b", "c"}))
-print([s.closed for s in mine], [s.closed for s in extra])
+idle, busy = Sess("x", "-bash"), Sess("y", "vim")
+asyncio.run(il.drop_extra_panes(App(Tab(mine + [idle, busy])), Tab(mine + [idle, busy]), {"a", "b", "c"}))
+print([s.closed for s in mine], idle.closed, idle.forced, busy.closed)
 PY
 )"
-assert_eq 'the recorded panes stay, the extra ones are closed' "$got" '[False, False, False] [True, True]'
+assert_eq 'recorded panes stay, an idle extra shell is closed without force, a busy extra pane is kept' "$got" '[False, False, False] True False False'
 
 test_summary

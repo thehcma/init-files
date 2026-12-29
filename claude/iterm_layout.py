@@ -198,15 +198,27 @@ def not_sent_message(sent: int, total: int, running: list[str], no_prompt: list[
     return message
 
 
+IDLE_SHELLS = frozenset({"bash", "-bash", "zsh", "-zsh", "sh", "-sh", "fish", "-fish"})
+
+
 async def drop_extra_panes(app: Any, tab: Any, built: set[str]) -> Any:
-    """Reload iTerm's hierarchy and close the panes in `tab` that this build did not create. Returns the reloaded tab."""
+    """Reload iTerm's hierarchy and close the panes in `tab` that this build did not create, but only an idle shell and
+    without force (iTerm still asks if something is running in it). Anything else, a pane someone is using or a job
+    that is running, is kept and reported: the sizes are then not applied, because the tree no longer matches.
+    Returns the reloaded tab."""
     await app.async_refresh()
     tab = app.get_tab_by_id(tab.tab_id) or tab
     extras = [session for session in tab.all_sessions if session.session_id not in built]
-    if extras:
-        print(f"iterm_layout: iTerm added {len(extras)} pane(s) to a restored tab that the checkpoint does not have; closing them", file=sys.stderr)
-        for session in extras:
-            await session.async_close(force=True)
+    closed = 0
+    for session in extras:
+        job = await session.async_get_variable("jobName")
+        if job in IDLE_SHELLS:
+            await session.async_close(force=False)
+            closed += 1
+        else:
+            print(f"iterm_layout: a pane the checkpoint does not have is running {job or 'something'}; left open", file=sys.stderr)
+    if closed:
+        print(f"iterm_layout: iTerm added {closed} idle shell pane(s) to a restored tab that the checkpoint does not have; closed them", file=sys.stderr)
         await app.async_refresh()
         tab = app.get_tab_by_id(tab.tab_id) or tab
     return tab
