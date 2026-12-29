@@ -1135,4 +1135,24 @@ assert_eq 'also behind an environment prefix' "$(sed -n 2p <<< "$got")" 'claude_
 assert_eq 'a plain claude launcher is left alone' "$(sed -n 3p <<< "$got")" 'claude | cd /p && claude --resume s3'
 assert_not_contains 'the restore commands never type a hyphenated name' "$("$cc" commands "$legacy" 2>&1)" 'claude-brk'
 
+printf '\n=== iterm_layout: the live tree is compared with the checkpoint tree before sizes are sent ===\n'
+got="$(python3 -I - <<PY
+import sys
+sys.path.insert(0, "${root}/claude")
+import iterm_layout as il
+class Sess: pass
+class Split:
+    def __init__(self, vertical, children): self.vertical, self.children = vertical, children
+pane = {"type": "pane"}
+spec = {"type": "split", "vertical": False, "children": [pane, pane, pane]}
+print(il.plan_shape(spec) == il.tree_shape(Split(False, [Sess(), Sess(), Sess()])))
+# the stale-cache result seen in practice: a stack of three with one more pane beside it
+print(il.plan_shape(spec) == il.tree_shape(Split(True, [Split(False, [Sess(), Sess(), Sess()]), Sess()])))
+print(il.plan_shape(spec) == il.tree_shape(Split(False, [Sess(), Sess()])))
+PY
+)"
+assert_eq 'a tree that matches the checkpoint is accepted' "$(sed -n 1p <<< "$got")" 'True'
+assert_eq 'a stack with an extra pane beside it is rejected' "$(sed -n 2p <<< "$got")" 'False'
+assert_eq 'a tree missing a pane is rejected' "$(sed -n 3p <<< "$got")" 'False'
+
 test_summary
