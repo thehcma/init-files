@@ -670,19 +670,31 @@ LEGACY_LAUNCHERS = {
     "claude-brk-commons": "claude_brk_commons",
     "claude-brk-tech": "claude_brk_tech",
 }
-LEGACY_LAUNCHER_WORD = re.compile(r"(?<![\w-])(" + "|".join(map(re.escape, LEGACY_LAUNCHERS)) + r")(?![\w-])")
+# The restart command is `cd <cwd> && [NAME=value ...] <launcher> <args>`: only the launcher word is rewritten, never a
+# directory, an argument or an environment value that happens to contain the old name.
+SHELL_WORD = r"(?:'[^']*'|\"[^\"]*\"|[^\s'\"])+"
+LEGACY_LAUNCHER_WORD = re.compile(
+    r"^((?:[A-Za-z_][A-Za-z0-9_]*=" + SHELL_WORD + r"\s+)*)(" + "|".join(map(re.escape, LEGACY_LAUNCHERS)) + r")(?=\s|$)"
+)
 
 
 def migrate_launchers(data: dict[str, Any]) -> dict[str, Any]:
     """Rewrite legacy hyphenated launcher names in a loaded checkpoint to the current underscore names, in the launcher
-    field and in the restart command (where the word follows `&&` or the environment prefix)."""
+    field and in the launcher word of the restart command."""
     for sess in data.get("claude_sessions", []):
         launcher = sess.get("launcher")
-        if isinstance(launcher, dict) and launcher.get("command") in LEGACY_LAUNCHERS:
-            launcher["command"] = LEGACY_LAUNCHERS[launcher["command"]]
+        if not isinstance(launcher, dict) or launcher.get("command") not in LEGACY_LAUNCHERS:
+            continue
+        launcher["command"] = LEGACY_LAUNCHERS[launcher["command"]]
         restart = sess.get("restart")
-        if isinstance(restart, dict) and isinstance(restart.get("shell_command"), str):
-            restart["shell_command"] = LEGACY_LAUNCHER_WORD.sub(lambda m: LEGACY_LAUNCHERS[m.group(1)], restart["shell_command"])
+        if not isinstance(restart, dict) or not isinstance(restart.get("shell_command"), str):
+            continue
+        command, cwd = restart["shell_command"], restart.get("cwd")
+        head = f"cd {shlex.quote(cwd)} && " if isinstance(cwd, str) else ""
+        if head and command.startswith(head):
+            restart["shell_command"] = head + LEGACY_LAUNCHER_WORD.sub(
+                lambda m: m.group(1) + LEGACY_LAUNCHERS[m.group(2)], command[len(head):], count=1
+            )
     return data
 
 
