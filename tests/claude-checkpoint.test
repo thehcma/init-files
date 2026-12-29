@@ -1109,4 +1109,101 @@ assert_not_contains 'mixed: the running one is not told to be typed' "$out" 'typ
 assert_contains 'the session wrapper offers a checkpoint' "$(cat "${root}/bashrc")" '_init_files_claude_checkpoint_offer'
 assert_contains 'restore offers the latest checkpoint' "$(cat "$cc")" 'Restore this checkpoint? [Y/n]'
 
+printf '\n=== a checkpoint written with the old hyphenated launcher names ===\n'
+legacy="${tmp}/legacy.json"
+cat > "$legacy" <<'JSON'
+{"version": 1, "claude_sessions": [
+ {"session_id": "s1", "tty": "ttys1", "launcher": {"command": "claude-brk-commons", "args": []},
+  "restart": {"cwd": "/w", "shell_command": "cd /w && claude-brk-commons --resume s1"}},
+ {"session_id": "s2", "tty": "ttys2", "launcher": {"command": "claude-brk-tech", "args": []},
+  "restart": {"cwd": "/o", "shell_command": "cd /o && BRK_TECH_OPS_DIR=/o claude-brk-tech --resume s2"}},
+ {"session_id": "s3", "tty": "ttys3", "launcher": {"command": "claude", "args": []},
+  "restart": {"cwd": "/p", "shell_command": "cd /p && claude --resume s3"}}]}
+JSON
+got="$(python3 -I - "$legacy" <<PY
+import sys
+sys.path.insert(0, "${root}/claude")
+import checkpoint as cp
+from pathlib import Path
+d = cp.load_checkpoint(Path(sys.argv[1]))
+for sess in d["claude_sessions"]:
+    print(sess["launcher"]["command"], "|", sess["restart"]["shell_command"])
+PY
+)"
+assert_eq 'a hyphenated launcher is loaded as the underscore function' "$(sed -n 1p <<< "$got")" 'claude_brk_commons | cd /w && claude_brk_commons --resume s1'
+assert_eq 'also behind an environment prefix' "$(sed -n 2p <<< "$got")" 'claude_brk_tech | cd /o && BRK_TECH_OPS_DIR=/o claude_brk_tech --resume s2'
+assert_eq 'a plain claude launcher is left alone' "$(sed -n 3p <<< "$got")" 'claude | cd /p && claude --resume s3'
+rc=0
+cmds="$("$cc" commands "$legacy" 2>&1)" || rc=$?
+assert_eq 'the commands listing succeeds' "$rc" '0'
+assert_contains 'and names the underscore launcher' "$cmds" 'claude_brk_commons --resume s1'
+assert_not_contains 'and never a hyphenated one' "$cmds" 'claude-brk'
+# Only the launcher word changes: a directory, an --add-dir path and an environment value keep the old name.
+tricky="${tmp}/tricky.json"
+cat > "$tricky" <<'JSON'
+{"version": 1, "claude_sessions": [
+ {"session_id": "t1", "tty": "ttys1", "launcher": {"command": "claude-bhe", "args": []},
+  "restart": {"cwd": "/work/claude-bhe", "shell_command": "cd /work/claude-bhe && CLAUDE_CONFIG_DIR=/c/claude-bhe claude-bhe --add-dir /x/claude-bhe --resume t1"}},
+ {"session_id": "t2", "tty": "ttys2", "launcher": {"command": "claude", "args": []},
+  "restart": {"cwd": "/work/claude-bhe", "shell_command": "cd /work/claude-bhe && claude --resume t2"}},
+ {"session_id": "t3", "tty": "ttys3", "launcher": {"command": "claude-brk-tech", "args": []},
+  "restart": {"cwd": "/a b", "shell_command": "cd '/a b' && X='it'\"'\"'s' claude-brk-tech --resume t3"}}]}
+JSON
+got="$(python3 -I - "$tricky" <<PY
+import sys
+sys.path.insert(0, "${root}/claude")
+import checkpoint as cp
+from pathlib import Path
+for sess in cp.load_checkpoint(Path(sys.argv[1]))["claude_sessions"]:
+    print(sess["restart"]["shell_command"])
+PY
+)"
+assert_eq 'a directory, env value and --add-dir path keep the old name' "$(sed -n 1p <<< "$got")" 'cd /work/claude-bhe && CLAUDE_CONFIG_DIR=/c/claude-bhe claude_bhe --add-dir /x/claude-bhe --resume t1'
+assert_eq 'a plain claude session in such a directory is untouched' "$(sed -n 2p <<< "$got")" 'cd /work/claude-bhe && claude --resume t2'
+assert_eq 'a quoted cwd and a quoted env value are handled' "$(sed -n 3p <<< "$got")" "cd '/a b' && X='it'\"'\"'s' claude_brk_tech --resume t3"
+
+printf '\n=== iterm_layout: the live tree is compared with the checkpoint tree before sizes are sent ===\n'
+got="$(python3 -I - <<PY
+import sys
+sys.path.insert(0, "${root}/claude")
+import iterm_layout as il
+class Sess: pass
+class Split:
+    def __init__(self, vertical, children): self.vertical, self.children = vertical, children
+pane = {"type": "pane"}
+spec = {"type": "split", "vertical": False, "children": [pane, pane, pane]}
+print(il.plan_shape(spec) == il.tree_shape(Split(False, [Sess(), Sess(), Sess()])))
+# the stale-cache result seen in practice: a stack of three with one more pane beside it
+print(il.plan_shape(spec) == il.tree_shape(Split(True, [Split(False, [Sess(), Sess(), Sess()]), Sess()])))
+print(il.plan_shape(spec) == il.tree_shape(Split(False, [Sess(), Sess()])))
+PY
+)"
+assert_eq 'a tree that matches the checkpoint is accepted' "$(sed -n 1p <<< "$got")" 'True'
+assert_eq 'a stack with an extra pane beside it is rejected' "$(sed -n 2p <<< "$got")" 'False'
+assert_eq 'a tree missing a pane is rejected' "$(sed -n 3p <<< "$got")" 'False'
+
+printf '\n=== iterm_layout: idle shells iTerm adds to a restored tab are closed, anything else is kept ===\n'
+got="$(python3 -I - <<PY
+import asyncio, sys
+sys.path.insert(0, "${root}/claude")
+import iterm_layout as il
+class Sess:
+    def __init__(self, sid, job="bash"): self.session_id, self.job, self.closed, self.forced = sid, job, False, None
+    async def async_get_variable(self, name): return self.job
+    async def async_close(self, force=False): self.closed, self.forced = True, force
+class Tab:
+    tab_id = "t"
+    def __init__(self, sessions): self.all_sessions = sessions
+class App:
+    def __init__(self, tab): self.tab = tab
+    async def async_refresh(self): pass
+    def get_tab_by_id(self, tab_id): return self.tab
+mine = [Sess("a"), Sess("b"), Sess("c")]
+idle, busy = Sess("x", "-bash"), Sess("y", "vim")
+asyncio.run(il.drop_extra_panes(App(Tab(mine + [idle, busy])), Tab(mine + [idle, busy]), {"a", "b", "c"}))
+print([s.closed for s in mine], idle.closed, idle.forced, busy.closed)
+PY
+)"
+assert_eq 'recorded panes stay, an idle extra shell is closed without force, a busy extra pane is kept' "$got" '[False, False, False] True False False'
+
 test_summary

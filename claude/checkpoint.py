@@ -663,11 +663,46 @@ def default_checkpoint_path(host: str, stamp: str) -> Path:
     return checkpoint_dir() / host / f"{stamp}.json"
 
 
+# Launchers were once hyphenated functions (claude-brk-commons); the shell now defines only the underscore names, so a
+# checkpoint written before the rename would type a command the shell does not know ("command not found").
+LEGACY_LAUNCHERS = {
+    "claude-bhe": "claude_bhe",
+    "claude-brk-commons": "claude_brk_commons",
+    "claude-brk-tech": "claude_brk_tech",
+}
+# The restart command is `cd <cwd> && [NAME=value ...] <launcher> <args>`: only the launcher word is rewritten, never a
+# directory, an argument or an environment value that happens to contain the old name.
+SHELL_WORD = r"(?:'[^']*'|\"[^\"]*\"|[^\s'\"])+"
+LEGACY_LAUNCHER_WORD = re.compile(
+    r"^((?:[A-Za-z_][A-Za-z0-9_]*=" + SHELL_WORD + r"\s+)*)(" + "|".join(map(re.escape, LEGACY_LAUNCHERS)) + r")(?=\s|$)"
+)
+
+
+def migrate_launchers(data: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite legacy hyphenated launcher names in a loaded checkpoint to the current underscore names, in the launcher
+    field and in the launcher word of the restart command."""
+    for sess in data.get("claude_sessions", []):
+        launcher = sess.get("launcher")
+        if not isinstance(launcher, dict) or launcher.get("command") not in LEGACY_LAUNCHERS:
+            continue
+        launcher["command"] = LEGACY_LAUNCHERS[launcher["command"]]
+        restart = sess.get("restart")
+        if not isinstance(restart, dict) or not isinstance(restart.get("shell_command"), str):
+            continue
+        command, cwd = restart["shell_command"], restart.get("cwd")
+        head = f"cd {shlex.quote(cwd)} && " if isinstance(cwd, str) else ""
+        if head and command.startswith(head):
+            restart["shell_command"] = head + LEGACY_LAUNCHER_WORD.sub(
+                lambda m: m.group(1) + LEGACY_LAUNCHERS[m.group(2)], command[len(head):], count=1
+            )
+    return data
+
+
 def load_checkpoint(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text())
     if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
         raise SystemExit(f"claude_checkpoint: {path} is not a version {SCHEMA_VERSION} checkpoint")
-    return data
+    return migrate_launchers(data)
 
 
 def resolve_checkpoint(arg: str | None) -> Path:

@@ -56,6 +56,20 @@ def plan_build(node: dict[str, Any], path: tuple[int, ...] = ()) -> list[dict[st
     return ops
 
 
+def plan_shape(node: dict[str, Any]) -> Any:
+    """The checkpoint tree reduced to its shape: a pane is None, a split is (vertical, [children])."""
+    if node["type"] == PANE:
+        return None
+    return (bool(node["vertical"]), [plan_shape(child) for child in node["children"]])
+
+
+def tree_shape(node: Any) -> Any:
+    """The same reduction of a live iTerm Splitter tree (its children are Splitters or Sessions)."""
+    if not hasattr(node, "children"):
+        return None
+    return (bool(node.vertical), [tree_shape(child) for child in node.children])
+
+
 def leaf_paths(node: dict[str, Any], path: tuple[int, ...] = ()) -> list[tuple[tuple[int, ...], dict[str, Any]]]:
     if node["type"] == PANE:
         return [(path, node)]
@@ -184,6 +198,32 @@ def not_sent_message(sent: int, total: int, running: list[str], no_prompt: list[
     return message
 
 
+IDLE_SHELLS = frozenset({"bash", "-bash", "zsh", "-zsh", "sh", "-sh", "fish", "-fish"})
+
+
+async def drop_extra_panes(app: Any, tab: Any, built: set[str]) -> Any:
+    """Reload iTerm's hierarchy and close the panes in `tab` that this build did not create, but only an idle shell and
+    without force (iTerm still asks if something is running in it). Anything else, a pane someone is using or a job
+    that is running, is kept and reported: the sizes are then not applied, because the tree no longer matches.
+    Returns the reloaded tab."""
+    await app.async_refresh()
+    tab = app.get_tab_by_id(tab.tab_id) or tab
+    extras = [session for session in tab.all_sessions if session.session_id not in built]
+    closed = 0
+    for session in extras:
+        job = await session.async_get_variable("jobName")
+        if job in IDLE_SHELLS:
+            await session.async_close(force=False)
+            closed += 1
+        else:
+            print(f"iterm_layout: a pane the checkpoint does not have is running {job or 'something'}; left open", file=sys.stderr)
+    if closed:
+        print(f"iterm_layout: iTerm added {closed} idle shell pane(s) to a restored tab that the checkpoint does not have; closed them", file=sys.stderr)
+        await app.async_refresh()
+        tab = app.get_tab_by_id(tab.tab_id) or tab
+    return tab
+
+
 async def build_layout(
     connection: Any,
     layout: dict[str, Any],
@@ -198,7 +238,7 @@ async def build_layout(
 
     # The API objects need the app model loaded first (it wires up the session delegate); without it a new window's
     # session cannot be split.
-    await iterm2.async_get_app(connection)
+    app = await iterm2.async_get_app(connection)
     created = 0
     # Commands are sent only after every window, tab and split exists, so a failed split cannot leave some sessions
     # already resumed (and a retry refused because they are live). suppress_broadcast keeps iTerm's "send input to all
@@ -249,7 +289,18 @@ async def build_layout(
                 if pane.get("cols") and pane.get("rows"):
                     # Splitting halves a pane; the recorded sizes put each divider back where it was.
                     session.preferred_size = iterm2.Size(pane["cols"], pane["rows"])
-            await tab.async_update_layout()
+            # The size update below sends the tab's cached pane tree back to iTerm, which rearranges the panes to
+            # match it. That cache is filled by notifications, so right after the splits it can still be missing
+            # panes. Reload the hierarchy first, close any pane iTerm added that this build did not create (a
+            # restored tab holds exactly the recorded panes), and send sizes only when the tree matches what was
+            # built. The same cleanup runs again after the update, so the tab ends with the recorded shape.
+            built = {session.session_id for session in sessions.values()}
+            tab = await drop_extra_panes(app, tab, built)
+            if tree_shape(tab.root) == plan_shape(tab_spec["root"]):
+                await tab.async_update_layout()
+                tab = await drop_extra_panes(app, tab, built)
+            else:
+                print("iterm_layout: the pane tree of a restored tab differs from the checkpoint; sizes not applied", file=sys.stderr)
     if orphans:
         # Sessions that were not in any iTerm window get a window of their own, one tab each.
         window = await iterm2.Window.async_create(connection)
