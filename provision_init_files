@@ -11,6 +11,8 @@ quiet=0
 no_dev=0
 dev_mode_explicit=0
 github_https=0
+public_only=0
+public_only_explicit=0
 github_transport_explicit=0
 skip_iterm=0
 init_files_state_dir="${init_files_state_dir:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files}"
@@ -253,6 +255,9 @@ Usage: provision_init_files [-f|--force] [-q|--quiet] [--no-dev|--dev]
   --no-iterm    on macOS, skip merging curated terminal prefs — iTerm2,
                 Terminal.app font, and Mos scroll overrides (default: merge
                 when not -q).
+  --public-only install from the public repository only: no GitHub login, no SSH
+                key steps, no private config overlay. Remembered per host; a later
+                --github-https / --github-ssh run adds them in place.
   --iterm       merge curated terminal prefs on macOS (default when not -q;
                 kept for compatibility).
 EOF
@@ -264,8 +269,9 @@ while [[ $# -gt 0 ]]; do
         -q|--quiet) quiet=1; shift ;;
         --no-dev) no_dev=1; dev_mode_explicit=1; shift ;;
         --dev) no_dev=0; dev_mode_explicit=1; shift ;;
-        --github-https) github_https=1; github_transport_explicit=1; shift ;;
-        --github-ssh) github_https=0; github_transport_explicit=1; shift ;;
+        --github-https) github_https=1; github_transport_explicit=1; public_only=0; public_only_explicit=1; shift ;;
+        --github-ssh) github_https=0; github_transport_explicit=1; public_only=0; public_only_explicit=1; shift ;;
+        --public-only) public_only=1; public_only_explicit=1; shift ;;
         --no-iterm) skip_iterm=1; shift ;;
         --iterm) skip_iterm=0; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -392,6 +398,8 @@ init_files_no_dev_flag_legacy="${init_files_state_dir}/no-dev"
 # last host to run install/apply wins for that rewrite; flags stay per-host.
 init_files_github_https_flag="${init_files_github_https_flag:-$tools_dir/github-https.${init_files_host}}"
 init_files_github_ssh_flag="${init_files_github_ssh_flag:-$tools_dir/github-ssh.${init_files_host}}"
+# Public-only install (no GitHub login, no private overlay); remembered per host.
+init_files_public_only_flag="${init_files_public_only_flag:-$tools_dir/public-only.${init_files_host}}"
 
 # Honor a previously saved --no-dev preference when neither --dev nor --no-dev
 # was passed. Prefer hostname-scoped flag (NFS-safe); migrate legacy unscoped
@@ -415,6 +423,16 @@ if [[ $dev_mode_explicit -eq 0 ]]; then
     if [[ -f "$init_files_no_dev_flag" ]]; then
         no_dev=1
     fi
+fi
+
+# Plain runs keep a remembered public-only install; --github-* clears it (upgrade in place).
+if [[ $public_only_explicit -eq 0 && -f "$init_files_public_only_flag" ]]; then
+    public_only=1
+fi
+if [[ $public_only -eq 1 ]]; then
+    mkdir -p "$tools_dir" && printf '1\n' > "$init_files_public_only_flag" || true
+elif [[ $public_only_explicit -eq 1 ]]; then
+    rm -f "$init_files_public_only_flag" 2>/dev/null || true
 fi
 
 # Transport when neither --github-https nor --github-ssh was passed:
@@ -2844,6 +2862,7 @@ warn_if_github_key_missing()
 {
     local id
 
+    [[ $public_only -eq 0 ]] || return 0
     if [[ $github_https -eq 1 ]]; then
         log "OK       GitHub HTTPS mode (SSH key optional for git on ${init_files_host})"
         return 0
@@ -2864,9 +2883,13 @@ warn_if_github_key_missing()
 # GitHub transport (HTTPS credential helper / SSH insteadOf) before private
 # overlay clone so HTTPS clones use gh auth instead of username/password.
 log_section "GitHub"
-ensure_github_git_transport
-
-init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
+if [[ $public_only -eq 1 ]]; then
+    log "SKIP     GitHub login, SSH keys and private config overlay (public-only install)"
+    log "NOTE     add them later: provision_init_files --github-https (or --github-ssh)"
+else
+    ensure_github_git_transport
+    init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
+fi
 # Hint when overlay clone is behind cached origin/main (full pull is daily -q).
 if [[ $quiet -eq 0 ]] && declare -F init_files_private_config_behind_cached > /dev/null 2>&1 \
     && init_files_private_config_behind_cached; then

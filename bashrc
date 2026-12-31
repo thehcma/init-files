@@ -7374,6 +7374,7 @@ function init_files_doctor()
     _doc_ok() { _doc_status '1;32' OK "$@"; }
     _doc_warn() { _doc_status '1;33' WARN "$@"; warn=$((warn + 1)); }
     _doc_fail() { _doc_status '1;31' FAIL "$@"; fail=$((fail + 1)); }
+    _doc_info() { _doc_status '1;36' NOTE "$@"; }
 
     printf '=== init_files_doctor (%s) user=%s ===\n' "${init_files_host:-?}" "${USER:-?}"
 
@@ -7403,7 +7404,10 @@ function init_files_doctor()
     fi
 
     # 3) private config overlay (shared SSH)
-    if declare -F init_files_private_config_complete > /dev/null 2>&1; then
+    if [[ -f "${init_files_public_only_flag:-${init_files_config_dir:-$HOME/.config/init-files}/public-only.${init_files_host}}" ]] \
+        && ! { declare -F init_files_private_config_complete > /dev/null 2>&1 && init_files_private_config_complete; }; then
+        _doc_info "public-only install: no private config overlay or GitHub login (add: provision_init_files --github-https)"
+    elif declare -F init_files_private_config_complete > /dev/null 2>&1; then
         if init_files_private_config_complete; then
             _doc_ok "private config overlay ready ($(init_files_private_config_dir))"
             if declare -F init_files_private_config_url_drifted > /dev/null 2>&1 \
@@ -14558,6 +14562,7 @@ init_files_no_dev_flag_legacy="${init_files_state_dir}/no-dev"
 # Remembered GitHub transport (NFS-safe for the flag; ~/.gitconfig is shared).
 init_files_github_https_flag="${init_files_github_https_flag:-$init_files_config_dir/github-https.${init_files_host}}"
 init_files_github_ssh_flag="${init_files_github_ssh_flag:-$init_files_config_dir/github-ssh.${init_files_host}}"
+init_files_public_only_flag="${init_files_public_only_flag:-$init_files_config_dir/public-only.${init_files_host}}"
 # Optional Starship (fancy) prompt preference for this host.
 init_files_fancy_prompt_flag="${init_files_fancy_prompt_flag:-$init_files_config_dir/fancy-prompt.${init_files_host}}"
 
@@ -15798,7 +15803,9 @@ if [[ $- == *i* ]]; then
         rewrite_stale_pipx_wrappers quiet 2>/dev/null || true
     fi
     # Emergency bypass: INIT_FILES_SKIP_TOOL_CHECK=1 source ~/.bashrc
-    if [[ -z "${INIT_FILES_SKIP_TOOL_CHECK:-}" ]] && ! _init_is_rocky_8_1; then
+    # The reload that refresh_init_files does after a pull re-enters this file in the same shell;
+    # the report already printed on the way in, so skip it there (it would print twice).
+    if [[ -z "${INIT_FILES_SKIP_TOOL_CHECK:-}" && -z "${_init_files_in_refresh_reload:-}" ]] && ! _init_is_rocky_8_1; then
         # Load bash-completion before the report so status shows the version
         # (BASH_COMPLETION_VERSINFO) instead of a bare "present".
         _init_load_bash_completion || true
@@ -15858,7 +15865,7 @@ if [[ $- == *i* ]]; then
         _init_maybe_offer_orphan_cleanup || true
     fi
     # Every ~6h: warn when gh / coderabbit logins have lapsed (warn-only).
-    if declare -F init_files_cli_auth_check > /dev/null 2>&1; then
+    if [[ -z "${_init_files_in_refresh_reload:-}" ]] && declare -F init_files_cli_auth_check > /dev/null 2>&1; then
         # The function reads an optional --force in $1; this periodic call deliberately passes none.
         # shellcheck disable=SC2119
         init_files_cli_auth_check || true

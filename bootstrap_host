@@ -47,6 +47,7 @@ no_dev=0
 dev_mode_explicit=0
 github_https=0
 github_transport_explicit=0
+public_only=0
 # Args forwarded to ./provision_init_files (built while parsing).
 install_args=()
 
@@ -99,7 +100,7 @@ usage()
 {
     cat <<'EOF'
 Usage: bootstrap_host [-f|--force] [-q|--quiet] [--no-dev|--dev]
-                      [--github-https|--github-ssh]
+                      [--github-https|--github-ssh|--public-only]
                       [--key-from HOST] [-h|--help]
 
   New-host bootstrap for init-files.
@@ -125,6 +126,14 @@ Usage: bootstrap_host [-f|--force] [-q|--quiet] [--no-dev|--dev]
     ./provision_init_files → verify.
     If GitHub SSH fails (RSA declined, no ed25519) but gh can auth,
     fall back to HTTPS automatically.
+
+  --public-only
+                install from the public repository only: anonymous HTTPS clone,
+                no gh login, no SSH key steps, no private config overlay (needs
+                only git, curl and tar). Prints what it skipped. Remembered per
+                host; a later run with --github-https / --github-ssh adds the
+                credentials and overlay in place, without re-cloning. Interactive
+                runs offer it first. Conflicts with --key-from.
 
   --key-from HOST
                 copy the preferred SSH key (+ .pub if present) from HOST in one SSH
@@ -175,6 +184,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --github-ssh)
             github_https=0
+            github_transport_explicit=1
+            install_args+=("$1")
+            shift
+            ;;
+        --public-only)
+            public_only=1
             github_transport_explicit=1
             install_args+=("$1")
             shift
@@ -242,6 +257,24 @@ init_files_host="$(_init_files_sanitize_host "$(_init_files_raw_host_label)")"
 init_files_github_https_flag="${tools_dir}/github-https.${init_files_host}"
 init_files_github_ssh_flag="${tools_dir}/github-ssh.${init_files_host}"
 init_files_no_dev_flag="${tools_dir}/no-dev.${init_files_host}"
+init_files_public_only_flag="${tools_dir}/public-only.${init_files_host}"
+
+# y/N prompt (default no). Returns 0 on yes. No under -q / non-TTY.
+prompt_yn_default_no()
+{
+    local prompt="$1"
+    local reply
+
+    if [[ $quiet -eq 1 ]] || [[ ! -t 0 || ! -t 2 ]]; then
+        return 1
+    fi
+    printf '%s ' "$prompt" >&2
+    read -r reply || reply=n
+    case "$reply" in
+        y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 # Y/n prompt (default yes). Returns 0 on yes. No under -q / non-TTY.
 prompt_yn()
@@ -535,6 +568,11 @@ choose_github_transport()
     # Already decided by flags (not by --key-from alone).
     [[ $github_transport_explicit -eq 0 ]] || return 0
 
+    if [[ -f "$init_files_public_only_flag" ]]; then
+        public_only=1
+        return 0
+    fi
+
     if [[ -f "$init_files_github_https_flag" ]]; then
         github_https=1
         return 0
@@ -557,6 +595,12 @@ choose_github_transport()
 GitHub access for clone / refresh on ${init_files_host}.
 
 EOF
+        if [[ -z "$key_from_host" ]] && prompt_yn_default_no "Install without GitHub credentials (public repository only)? [y/N]"; then
+            public_only=1
+            github_transport_explicit=1
+            install_args+=(--public-only)
+            return 0
+        fi
         if prompt_yn "Authenticate to GitHub with gh (HTTPS)? [Y/n]"; then
             github_https=1
             github_transport_explicit=1
@@ -584,6 +628,67 @@ EOF
 if [[ $dev_mode_explicit -eq 0 && -f "$init_files_no_dev_flag" ]]; then
     no_dev=1
 fi
+
+# Package-install command for the missing commands, by detected package manager.
+# ssh / ssh-keyscan / scp all come from the OpenSSH client package.
+prereq_install_hint()
+{
+    local cmd pkg
+    local pkgs=()
+    for cmd in "$@"; do
+        case "$cmd" in
+            ssh|ssh-keyscan|ssh-add|ssh-agent|scp) pkg=openssh-client ;;
+            *) pkg="$cmd" ;;
+        esac
+        case " ${pkgs[*]:-} " in *" $pkg "*) ;; *) pkgs+=("$pkg") ;; esac
+    done
+    if [[ "${OSTYPE:-}" == darwin* ]]; then
+        printf 'xcode-select --install'
+    elif [[ "${OSTYPE:-}" == linux-android* ]]; then
+        printf 'pkg install %s' "${pkgs[*]//openssh-client/openssh}"
+    elif command -v apt-get >/dev/null 2>&1; then
+        printf 'sudo apt-get update && sudo apt-get install -y %s' "${pkgs[*]}"
+    elif command -v dnf >/dev/null 2>&1; then
+        printf 'sudo dnf install -y %s' "${pkgs[*]//openssh-client/openssh-clients}"
+    elif command -v yum >/dev/null 2>&1; then
+        printf 'sudo yum install -y %s' "${pkgs[*]//openssh-client/openssh-clients}"
+    elif command -v pacman >/dev/null 2>&1; then
+        printf 'sudo pacman -S %s' "${pkgs[*]//openssh-client/openssh}"
+    elif command -v apk >/dev/null 2>&1; then
+        printf 'sudo apk add %s' "${pkgs[*]}"
+    else
+        printf 'install: %s' "${pkgs[*]}"
+    fi
+}
+
+# Report every missing command in one message, before anything changes the host.
+check_prerequisites()
+{
+    local cmd
+    local missing=()
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+    cat >&2 <<EOF
+ERROR: missing required command(s): ${missing[*]}
+
+Nothing was changed. Install them, then re-run bootstrap_host:
+  $(prereq_install_hint "${missing[@]}")
+EOF
+    exit 1
+}
+
+# Commands the chosen path needs; the ssh tools only when SSH can be involved.
+bootstrap_prerequisites()
+{
+    local need=(git curl tar)
+    if [[ $public_only -eq 0 && ( -n "$key_from_host" || $github_https -eq 0 ) ]]; then
+        need+=(ssh ssh-keyscan)
+        [[ -z "$key_from_host" ]] || need+=(scp)
+    fi
+    check_prerequisites "${need[@]}"
+}
 
 require_cmd()
 {
@@ -1275,6 +1380,12 @@ clone_repo_if_needed()
 
     mkdir -p "$(dirname "$clone_dir")" || die "cannot create $(dirname "$clone_dir")"
     log "Cloning  $repo_https -> $clone_dir"
+    if [[ $public_only -eq 1 ]]; then
+        # Anonymous: never prompt, never use a credential helper.
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone "$repo_https" "$clone_dir" \
+            || die "anonymous git clone of $repo_https failed (network, proxy, or a global git url rewrite to ssh)"
+        return 0
+    fi
     # Force the same GitHub SSH identity as verify (do not rely on Include alone).
     if [[ $github_https -eq 0 ]]; then
         local id="${github_key:-$github_ed25519_key}"
@@ -1339,7 +1450,10 @@ print_verify_summary()
         printf 'tools:    WARN missing tools file under %s\n' "$tools_dir"
     fi
 
-    if [[ $github_https -eq 1 ]]; then
+    if [[ $public_only -eq 1 ]]; then
+        printf 'GitHub:   public-only (anonymous clone; no login, SSH key or private overlay)\n'
+        printf '          add them later: provision_init_files --github-https (or --github-ssh)\n'
+    elif [[ $github_https -eq 1 ]]; then
         printf 'GitHub:   HTTPS mode\n'
         if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
             printf '          gh auth: OK\n'
@@ -1418,7 +1532,16 @@ EOF
 printf 'bootstrap_host (%s) starting on %s…\n' \
     "key-from-independent-2026-08-06" "${init_files_host}"
 
+if [[ $public_only -eq 1 && -n "$key_from_host" ]]; then
+    die "--public-only installs without credentials; it cannot be combined with --key-from"
+fi
+
 resolve_bootstrap_ssh_keys
+
+# Decide the path first: it fixes which commands are needed, and nothing on the
+# host changes until every one of them is present.
+choose_github_transport
+bootstrap_prerequisites
 
 # Preferred SSH key fetch is independent of GitHub transport (HTTPS vs SSH).
 if [[ -n "$key_from_host" ]]; then
@@ -1426,9 +1549,10 @@ if [[ -n "$key_from_host" ]]; then
     resolve_bootstrap_ssh_keys
 fi
 
-choose_github_transport
-
-if [[ $github_https -eq 1 ]]; then
+if [[ $public_only -eq 1 ]]; then
+    log "Mode:    public-only on ${init_files_host} (anonymous HTTPS clone, no credentials)"
+    log "SKIP     GitHub login (gh), SSH key steps, private config overlay"
+elif [[ $github_https -eq 1 ]]; then
     log "Mode:    HTTPS GitHub on ${init_files_host}"
     setup_https_mode
 else
@@ -1437,14 +1561,14 @@ else
 fi
 
 clone_repo_if_needed
-if [[ -f "${clone_dir}/lib/config_paths" ]]; then
+if [[ $public_only -eq 0 && -f "${clone_dir}/lib/config_paths" ]]; then
     # shellcheck disable=SC1091
     . "${clone_dir}/lib/config_paths"
     if declare -F init_files_ensure_private_config_repo > /dev/null 2>&1; then
         init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
     fi
 fi
-if [[ $github_https -eq 1 && $quiet -eq 0 && -t 0 && -t 2 ]]; then
+if [[ $public_only -eq 0 && $github_https -eq 1 && $quiet -eq 0 && -t 0 && -t 2 ]]; then
     bootstrap_source_github_lib 2>/dev/null || true
     if declare -F bootstrap_offer_node_toolchain > /dev/null 2>&1; then
         bootstrap_offer_node_toolchain "$clone_dir"

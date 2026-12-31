@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Tests for the credential-free install path (issue #78): bootstrap_host --public-only,
+# provision_init_files --public-only, the up-front prerequisite check and the doctor state.
+# Stub commands and a local git repository only: no network, no GitHub login.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# A local "origin" whose provision_init_files only records what it was called with.
+src="${work}/src"
+mkdir -p "$src/lib"
+cp "${root}/bootstrap_host" "$src/bootstrap_host"
+cat > "$src/provision_init_files" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "${HOME}/provision-args"
+EOF
+chmod +x "$src/provision_init_files"
+git -C "$src" init -q -b main
+git -C "$src" add -A
+git -C "$src" -c user.email=t@example.invalid -c user.name=t commit -qm init
+
+printf '\n=== bootstrap_host --public-only (anonymous clone, no credentials) ===\n'
+home="${work}/home"
+mkdir -p "$home"
+# Fake gh that fails loudly if the public-only path ever calls it.
+bin="${work}/bin"
+mkdir -p "$bin"
+printf '#!/usr/bin/env bash\necho gh-was-called >> "%s/gh-called"\nexit 1\n' "$work" > "$bin/gh"
+chmod +x "$bin/gh"
+out="$(HOME="$home" PATH="${bin}:${PATH}" INIT_FILES_REPO_HTTPS="$src" \
+    INIT_FILES_DIR="${home}/clone" bash "${root}/bootstrap_host" --public-only --no-dev </dev/null 2>&1)" || true
+assert_contains 'clones the repository' "$out" 'Cloning'
+assert_contains 'says it skipped credentials' "$out" 'SKIP     GitHub login (gh), SSH key steps, private config overlay'
+assert_contains 'verify names the public-only state' "$out" 'GitHub:   public-only'
+if [[ -d "${home}/clone/.git" ]]; then pass_case 'clone present'; else fail_case 'clone present'; fi
+if [[ ! -e "${work}/gh-called" ]]; then pass_case 'gh never called'; else fail_case 'gh never called'; fi
+if [[ ! -e "${home}/.ssh" ]]; then pass_case 'no ~/.ssh created by bootstrap'; else fail_case 'no ~/.ssh created by bootstrap'; fi
+assert_contains 'provision receives --public-only' "$(cat "${home}/provision-args" 2>/dev/null || true)" '--public-only'
+
+printf '\n=== bootstrap_host --public-only --key-from is refused ===\n'
+rc=0
+out="$(HOME="$home" bash "${root}/bootstrap_host" --public-only --key-from u@h </dev/null 2>&1)" || rc=$?
+assert_eq 'conflicting flags exit non-zero' "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+assert_contains 'conflict message' "$out" 'cannot be combined with --key-from'
+
+printf '\n=== missing prerequisites are reported together, before any change ===\n'
+nogit="${work}/nogit"
+mkdir -p "$nogit"
+for c in bash env cat dirname basename uname hostname sed tr awk grep mkdir rm date id readlink mktemp cut head tail sort ls wc sleep stat; do
+    p="$(command -v "$c" 2>/dev/null || true)"
+    [[ -n "$p" && "$p" == /* ]] && ln -s "$p" "$nogit/$c"
+done
+home2="${work}/home2"
+mkdir -p "$home2"
+rc=0
+out="$(HOME="$home2" PATH="$nogit" INIT_FILES_DIR="${home2}/clone" \
+    "$nogit/bash" "${root}/bootstrap_host" --public-only </dev/null 2>&1)" || rc=$?
+assert_eq 'exits 1' "$rc" 1
+assert_contains 'lists git' "$out" 'missing required command(s):'
+assert_contains 'lists tar too (all at once)' "$out" 'tar'
+assert_contains 'says nothing was changed' "$out" 'Nothing was changed'
+assert_contains 'prints an install command' "$out" 'install'
+if [[ ! -e "${home2}/clone" && ! -e "${home2}/.config" ]]; then pass_case 'host untouched'; else fail_case 'host untouched'; fi
+
+printf '\n=== provision_init_files --public-only ===\n'
+home3="${work}/home3"
+mkdir -p "$home3"
+rc=0
+out="$(HOME="$home3" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
+assert_eq 'does not ask for the overlay' "$(grep -c 'private config overlay not ready' <<<"$out" || true)" 0
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
+if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else fail_case 'remembers public-only for this host'; fi
+if [[ ! -d "${home3}/.local/share/config" ]]; then pass_case 'no overlay cloned'; else fail_case 'no overlay cloned'; fi
+
+printf '\n=== a later --github-https run clears the public-only state ===\n'
+HOME="$home3" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
+if [[ -z "$flag" ]]; then pass_case 'state cleared on upgrade'; else fail_case 'state cleared on upgrade'; fi
+
+printf '\n=== init_files_doctor reports the missing overlay as information ===\n'
+bashrc_text="$(<"${root}/bashrc")"
+assert_contains 'doctor has an info status' "$bashrc_text" '_doc_info()'
+assert_contains 'doctor names public-only install' "$bashrc_text" 'public-only install: no private config overlay'
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[[ $fail -eq 0 ]]
