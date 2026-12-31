@@ -201,7 +201,12 @@ p0=$pass f0=$fail
     rc=0; init_files_source_bashrc_local || rc=$?
     assert_eq 'bashrc.local not sourced' "$rc" 1
     rc=0; init_files_source_default_users_env || rc=$?
-    assert_eq 'default-users.env not sourced' "$rc" 1
+    assert_eq 'overlay default-users.env not sourced' "$rc" 1
+    printf 'INIT_FILES_DEFAULT_USERS=hostlocal\n' > "${init_files_config_dir}/default-users.env"
+    unset INIT_FILES_DEFAULT_USERS
+    rc=0; init_files_source_default_users_env || rc=$?
+    assert_eq 'host-local default-users.env is sourced' "$rc" 0
+    assert_eq 'the host-local value wins, not the overlay one' "${INIT_FILES_DEFAULT_USERS:-}" 'hostlocal'
     mkdir -p "${home4}/.local/share/config/grok" && printf 'x=1\n' > "${home4}/.local/share/config/grok/config.toml"
     rc=0; init_files_grok_config_link_source >/dev/null || rc=$?
     assert_eq 'grok link source empty on public-only' "$rc" 1
@@ -257,6 +262,16 @@ printf '\n=== bootstrap recognizes public-only remembered under an older host la
 read -r inner_pass inner_fail < "${work}/inner-counts2" 2>/dev/null || { inner_pass=0; inner_fail=1; }
 pass=$((pass + inner_pass))
 fail=$((fail + inner_fail))
+
+printf '\n=== refresh_init_files decides public-only before any gh probe ===\n'
+refresh_text="$(sed -n '/^function refresh_init_files()/,/^}/p' "${root}/bashrc")"
+po_line="$(grep -n 'init_files_public_only_flag' <<<"$refresh_text" | head -1 | cut -d: -f1)"
+gh_line="$(grep -n '_init_files_gh_authenticated' <<<"$refresh_text" | head -1 | cut -d: -f1)"
+if [[ -n "$po_line" && -n "$gh_line" && $po_line -lt $gh_line ]]; then
+    pass_case 'the public-only check precedes the gh probe in refresh_init_files'
+else
+    fail_case "the public-only check precedes the gh probe in refresh_init_files (public-only line=${po_line:-none}, gh line=${gh_line:-none})"
+fi
 
 printf '\n=== init_files_doctor reports the missing overlay as information ===\n'
 bashrc_text="$(<"${root}/bashrc")"

@@ -10414,6 +10414,9 @@ function refresh_init_files()
             rm -f "$github_https_flag" 2>/dev/null || true
             printf '1\n' > "$github_ssh_flag" || true
         fi
+    elif [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Public-only: anonymous HTTPS, decided before any marker or gh probe.
+        github_https=1
     elif [[ -f "$github_https_flag" ]]; then
         github_https=1
     elif [[ -f "$github_ssh_flag" ]]; then
@@ -15677,7 +15680,8 @@ export INIT_FILES_HOST_LABEL="$computer_name"
 #   INIT_FILES_DEFAULT_USER  — legacy singular: merged into the list (never
 #                              replaces). To replace entirely, set USERS.
 # Default allowlist lives in ~/.local/share/config/init-files/default-users.env
-# (private config overlay). Without it, alt-user highlighting is disabled.
+# (private config overlay); a public-only host reads ~/.config/init-files/default-users.env instead.
+# Without either, alt-user highlighting is disabled.
 init_files_default_users=
 if [[ -n "${INIT_FILES_DEFAULT_USERS+x}" ]]; then
     init_files_default_users="$INIT_FILES_DEFAULT_USERS"
