@@ -589,6 +589,15 @@ choose_github_transport()
         return 0
     fi
 
+    # Offered first, before the gh shortcut: a host that already has gh logged in may still want none of it.
+    if [[ -z "$key_from_host" && $quiet -eq 0 && -t 0 && -t 2 ]] \
+        && prompt_yn_default_no "Install without GitHub credentials (public repository only)? [y/N]"; then
+        public_only=1
+        github_transport_explicit=1
+        install_args+=(--public-only)
+        return 0
+    fi
+
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]] && "$gh_bin" auth status >/dev/null 2>&1; then
         github_https=1
@@ -602,12 +611,6 @@ choose_github_transport()
 GitHub access for clone / refresh on ${init_files_host}.
 
 EOF
-        if [[ -z "$key_from_host" ]] && prompt_yn_default_no "Install without GitHub credentials (public repository only)? [y/N]"; then
-            public_only=1
-            github_transport_explicit=1
-            install_args+=(--public-only)
-            return 0
-        fi
         if prompt_yn "Authenticate to GitHub with gh (HTTPS)? [Y/n]"; then
             github_https=1
             github_transport_explicit=1
@@ -702,7 +705,8 @@ check_prerequisites()
     for cmd in "$@"; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
-    [[ ${#missing[@]} -eq 0 ]] && return 0
+    # Bash 3.2 + set -u: an empty array is "unbound", so test the expansion, not the count.
+    [[ -n "${missing[*]:-}" ]] || return 0
     cat >&2 <<EOF
 ERROR: missing required command(s): ${missing[*]}
 

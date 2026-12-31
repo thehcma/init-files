@@ -153,6 +153,47 @@ env "${prov_env[@]}" bash "${root}/provision_init_files" --github-https --no-dev
 flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
 if [[ -z "$flag" ]]; then pass_case 'state cleared on upgrade'; else fail_case 'state cleared on upgrade'; fi
 
+printf '\n=== a public-only host ignores an overlay clone and keeps anonymous HTTPS ===\n'
+p0=$pass f0=$fail
+(
+    home4="${work}/home4"
+    mkdir -p "${home4}/.config/init-files" "${home4}/.local/share/config/claude" "${home4}/.local/share/config/init-files"
+    export HOME="$home4" XDG_CONFIG_HOME="${home4}/.config"
+    init_files_host=testhost
+    init_files_config_dir="${home4}/.config/init-files"
+    printf '# overlay\n' > "${home4}/.local/share/config/claude/CLAUDE.md"
+    printf 'overlay_ran=1\n' > "${home4}/.local/share/config/init-files/bashrc.local"
+    printf 'INIT_FILES_DEFAULT_USERS=x\n' > "${home4}/.local/share/config/init-files/default-users.env"
+    # shellcheck disable=SC1091
+    source "${root}/lib/config_paths"
+    claude_with="$(init_files_claude_source CLAUDE.md /clone)"
+    assert_contains 'overlay CLAUDE.md used without the flag' "$claude_with" 'config/claude/CLAUDE.md'
+    printf '1\n' > "${init_files_config_dir}/public-only.${init_files_host}"
+    assert_eq 'repository CLAUDE.md used on a public-only host' "$(init_files_claude_source CLAUDE.md /clone)" '/clone/claude/CLAUDE.md'
+    rc=0; init_files_source_bashrc_local || rc=$?
+    assert_eq 'bashrc.local not sourced' "$rc" 1
+    rc=0; init_files_source_default_users_env || rc=$?
+    assert_eq 'default-users.env not sourced' "$rc" 1
+    rc=0; init_files_grok_config_source >/dev/null || rc=$?
+    assert_eq 'grok config not linked' "$rc" 1
+
+    # _init_files_apply_github_transport must not write the https->ssh rewrite.
+    eval "$(sed -n '/^_init_files_apply_github_transport()/,/^}/p' "${root}/bashrc")"
+    # shellcheck disable=SC2034  # read by the eval'd bashrc function
+    init_tool_git="$(command -v git)"
+    # shellcheck disable=SC2034
+    init_files_repo='' init_files_repo_https='' init_files_dir=''
+    init_files_public_only_flag="${init_files_config_dir}/public-only.${init_files_host}"
+    git config --global 'url.git@github.com:.insteadOf' 'https://github.com/'
+    _init_files_apply_github_transport
+    assert_eq 'https->ssh rewrite removed' "$(git config --global --get 'url.git@github.com:.insteadof' || true)" ''
+    assert_eq 'no ssh command forced' "$(git config --global --get core.sshCommand || true)" ''
+    echo "$((pass - p0)) $((fail - f0))" > "${work}/inner-counts"
+)
+read -r inner_pass inner_fail < "${work}/inner-counts" 2>/dev/null || { inner_pass=0; inner_fail=1; }
+pass=$((pass + inner_pass))
+fail=$((fail + inner_fail))
+
 printf '\n=== init_files_doctor reports the missing overlay as information ===\n'
 bashrc_text="$(<"${root}/bashrc")"
 assert_contains 'doctor has an info status' "$bashrc_text" '_doc_info()'

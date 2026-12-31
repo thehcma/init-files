@@ -2652,6 +2652,8 @@ remove_stale_lan_snippet()
 
 install_git_ssh_snippet()
 {
+    # A public-only host takes no ssh configuration from anywhere (neither installs nor removes a snippet).
+    [[ ${public_only:-0} -eq 0 ]] || return 0
     local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin probe
     local -a probes
 

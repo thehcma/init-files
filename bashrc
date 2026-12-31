@@ -7440,14 +7440,16 @@ function init_files_doctor()
             preferred_key="$(init_files_github_identity_files_from_template "$(init_files_config_ssh_dir)/config.github" | head -1 || true)"
         fi
     fi
-    if [[ -n "$preferred_key" && -f "$preferred_key" ]]; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        _doc_info "public-only install: no SSH key or agent needed"
+    elif [[ -n "$preferred_key" && -f "$preferred_key" ]]; then
         _doc_ok "preferred SSH key present (${preferred_key/#$HOME/~})"
     elif [[ -n "$preferred_key" ]]; then
         _doc_warn "preferred SSH key missing ($preferred_key)"
     else
         _doc_warn "no overlay config.github IdentityFiles on disk (optional for HTTPS-only hosts)"
     fi
-    if type cache_ssh > /dev/null 2>&1; then
+    if [[ ! -f "${init_files_public_only_flag:-}" ]] && type cache_ssh > /dev/null 2>&1; then
         if cache_ssh -c 2>/dev/null; then
             _doc_ok "cache_ssh: key cached in agent"
         else
@@ -7468,7 +7470,9 @@ function init_files_doctor()
     fi
 
     # 5) GitHub transport
-    if [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]]; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        _doc_info "GitHub transport: anonymous HTTPS (public-only install)"
+    elif [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]]; then
         _doc_ok "GitHub transport: HTTPS flag (${init_files_host})"
     elif [[ -f "${init_files_github_ssh_flag:-$cfg/github-ssh.${init_files_host}}" ]]; then
         _doc_ok "GitHub transport: SSH flag (${init_files_host})"
@@ -15454,7 +15458,15 @@ _init_files_apply_github_transport()
     [[ -n "$git_bin" && -x "$git_bin" ]] || git_bin="$(command -v git 2>/dev/null || true)"
     [[ -n "$git_bin" && -x "$git_bin" ]] || return 0
 
-    if _init_files_is_github_https_host; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Public-only: anonymous HTTPS, no gh credential setup and no https->ssh rewrite
+        # (that would need an SSH key this host deliberately does not have).
+        existing=$("$git_bin" config --global --get "url.${instead_to}.insteadof" 2>/dev/null || true)
+        if [[ -n "$existing" ]]; then
+            "$git_bin" config --global --unset-all "url.${instead_to}.insteadOf" 2>/dev/null || true
+        fi
+        desired="${init_files_repo_https:-$init_files_repo}"
+    elif _init_files_is_github_https_host; then
         existing=$("$git_bin" config --global --get "url.${instead_to}.insteadof" 2>/dev/null || true)
         if [[ -n "$existing" ]]; then
             "$git_bin" config --global --unset-all "url.${instead_to}.insteadOf" 2>/dev/null || true
