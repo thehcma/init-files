@@ -568,6 +568,28 @@ EOF
 
 # Select GitHub transport when neither flag nor remembered preference decided.
 # Interactive: ask gh HTTPS first (guided); else guided SSH.
+# True when public-only is remembered for this host, or for an older label of it (provision_init_files
+# migrates those on its first run; bootstrap must not pick a credentialed path before that happens).
+public_only_remembered()
+{
+    local label tag scutil_bin
+    [[ -f "$init_files_public_only_flag" ]] && return 0
+    if [[ "${OSTYPE:-}" == darwin* ]]; then
+        scutil_bin="$(command -v scutil 2>/dev/null || true)"
+        [[ -n "$scutil_bin" ]] || scutil_bin=/usr/sbin/scutil
+        if [[ -x "$scutil_bin" ]]; then
+            label="$("$scutil_bin" --get LocalHostName 2>/dev/null || true)"
+            [[ -n "$label" ]] && { tag="$(_init_files_sanitize_host "$label")"; [[ -f "${tools_dir}/public-only.${tag}" ]] && return 0; }
+        fi
+    fi
+    for label in "$(hostname -s 2>/dev/null || true)" "$(hostname -f 2>/dev/null || true)"; do
+        [[ -n "$label" ]] || continue
+        tag="$(_init_files_sanitize_host "$label")"
+        [[ -n "$tag" && -f "${tools_dir}/public-only.${tag}" ]] && return 0
+    done
+    return 1
+}
+
 choose_github_transport()
 {
     local gh_bin
@@ -575,7 +597,7 @@ choose_github_transport()
     # Already decided by flags (not by --key-from alone).
     [[ $github_transport_explicit -eq 0 ]] || return 0
 
-    if [[ -f "$init_files_public_only_flag" ]]; then
+    if public_only_remembered; then
         public_only=1
         return 0
     fi

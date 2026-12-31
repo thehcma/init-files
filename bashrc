@@ -14573,7 +14573,8 @@ init_files_no_dev_flag_legacy="${init_files_state_dir}/no-dev"
 # Remembered GitHub transport (NFS-safe for the flag; ~/.gitconfig is shared).
 init_files_github_https_flag="${init_files_github_https_flag:-$init_files_config_dir/github-https.${init_files_host}}"
 init_files_github_ssh_flag="${init_files_github_ssh_flag:-$init_files_config_dir/github-ssh.${init_files_host}}"
-init_files_public_only_flag="${init_files_public_only_flag:-$init_files_config_dir/public-only.${init_files_host}}"
+# Always derived from the current host (a rename plus a forced reload must not keep the old path).
+init_files_public_only_flag="$init_files_config_dir/public-only.${init_files_host}"
 # Optional Starship (fancy) prompt preference for this host.
 init_files_fancy_prompt_flag="${init_files_fancy_prompt_flag:-$init_files_config_dir/fancy-prompt.${init_files_host}}"
 
