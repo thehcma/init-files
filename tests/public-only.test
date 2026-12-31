@@ -92,5 +92,4 @@ bashrc_text="$(<"${root}/bashrc")"
 assert_contains 'doctor has an info status' "$bashrc_text" '_doc_info()'
 assert_contains 'doctor names public-only install' "$bashrc_text" 'public-only install: no private config overlay'
 
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
-[[ $fail -eq 0 ]]
+test_summary

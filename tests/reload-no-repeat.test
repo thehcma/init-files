@@ -9,10 +9,11 @@ source "${script_dir}/lib/test-assert"
 test_init
 
 text="$(<"${script_dir}/../bashrc")"
+# shellcheck disable=SC2016  # the needles are literal bashrc text
 assert_contains 'tool report skipped on reload' "$text" \
     '-z "${INIT_FILES_SKIP_TOOL_CHECK:-}" && -z "${_init_files_in_refresh_reload:-}" ]]'
+# shellcheck disable=SC2016  # literal bashrc text
 assert_contains 'cli auth probe skipped on reload' "$text" \
     '[[ -z "${_init_files_in_refresh_reload:-}" ]] && declare -F init_files_cli_auth_check'
 
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
-[[ $fail -eq 0 ]]
+test_summary
