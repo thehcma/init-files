@@ -111,11 +111,12 @@ mkdir -p "$home3/.local/share/config/.ssh"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVERLAYKEYOVERLAYKEYOVERLAYKEYOVERLAYKEYAAAA overlay-key\n' \
     > "$home3/.local/share/config/.ssh/authorized_keys.shared"
 rc=0
-out="$(HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
+prov_env=(HOME="$home3" XDG_CONFIG_HOME="${home3}/.config" XDG_STATE_HOME="${home3}/.local/state" XDG_DATA_HOME="${home3}/.local/share" PATH="${stubs}:${PATH}")
+out="$(env "${prov_env[@]}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
 assert_eq 'does not ask for the overlay' "$(grep -c 'private config overlay not ready' <<<"$out" || true)" 0
-flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
-if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else fail_case 'remembers public-only for this host'; fi
-if ! find "${home3}/.config/init-files" -name 'github-https.*' -o -name 'github-ssh.*' 2>/dev/null | grep -q .; then
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
+if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else printf '%s\n' "$out" >&2; fail_case 'remembers public-only for this host'; fi
+if ! { find "${home3}/.config/init-files" \( -name 'github-https.*' -o -name 'github-ssh.*' \) 2>/dev/null || true; } | grep -q .; then
     pass_case 'records no GitHub transport'
 else
     fail_case 'records no GitHub transport'
@@ -128,12 +129,12 @@ fi
 if [[ ! -e "${home3}/.local/share/config/.git" ]]; then pass_case 'no overlay cloned'; else fail_case 'no overlay cloned'; fi
 
 printf '\n=== a remembered public-only host refuses --key-from before touching it ===\n'
-out="$(HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/bootstrap_host" --key-from u@h </dev/null 2>&1)" || true
+out="$(env "${prov_env[@]}" bash "${root}/bootstrap_host" --key-from u@h </dev/null 2>&1)" || true
 assert_contains 'remembered mode conflicts with --key-from' "$out" 'public-only install'
 
 printf '\n=== a later --github-https run clears the public-only state ===\n'
-HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
-flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
+env "${prov_env[@]}" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
 if [[ -z "$flag" ]]; then pass_case 'state cleared on upgrade'; else fail_case 'state cleared on upgrade'; fi
 
 printf '\n=== init_files_doctor reports the missing overlay as information ===\n'
