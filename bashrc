@@ -7374,6 +7374,7 @@ function init_files_doctor()
     _doc_ok() { _doc_status '1;32' OK "$@"; }
     _doc_warn() { _doc_status '1;33' WARN "$@"; warn=$((warn + 1)); }
     _doc_fail() { _doc_status '1;31' FAIL "$@"; fail=$((fail + 1)); }
+    _doc_info() { _doc_status '1;36' NOTE "$@"; }
 
     printf '=== init_files_doctor (%s) user=%s ===\n' "${init_files_host:-?}" "${USER:-?}"
 
@@ -7403,7 +7404,11 @@ function init_files_doctor()
     fi
 
     # 3) private config overlay (shared SSH)
-    if declare -F init_files_private_config_complete > /dev/null 2>&1; then
+    if [[ -f "${init_files_public_only_flag:-${init_files_config_dir:-$HOME/.config/init-files}/public-only.${init_files_host}}" ]] \
+        && declare -F init_files_private_config_complete > /dev/null 2>&1 \
+        && ! init_files_private_config_complete; then
+        _doc_info "public-only install: no private config overlay or GitHub login (add: ${clone_dir}/provision_init_files --github-https)"
+    elif declare -F init_files_private_config_complete > /dev/null 2>&1; then
         if init_files_private_config_complete; then
             _doc_ok "private config overlay ready ($(init_files_private_config_dir))"
             if declare -F init_files_private_config_url_drifted > /dev/null 2>&1 \
@@ -7435,14 +7440,16 @@ function init_files_doctor()
             preferred_key="$(init_files_github_identity_files_from_template "$(init_files_config_ssh_dir)/config.github" | head -1 || true)"
         fi
     fi
-    if [[ -n "$preferred_key" && -f "$preferred_key" ]]; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        _doc_info "public-only install: no SSH key or agent needed"
+    elif [[ -n "$preferred_key" && -f "$preferred_key" ]]; then
         _doc_ok "preferred SSH key present (${preferred_key/#$HOME/~})"
     elif [[ -n "$preferred_key" ]]; then
         _doc_warn "preferred SSH key missing ($preferred_key)"
     else
         _doc_warn "no overlay config.github IdentityFiles on disk (optional for HTTPS-only hosts)"
     fi
-    if type cache_ssh > /dev/null 2>&1; then
+    if [[ ! -f "${init_files_public_only_flag:-}" ]] && type cache_ssh > /dev/null 2>&1; then
         if cache_ssh -c 2>/dev/null; then
             _doc_ok "cache_ssh: key cached in agent"
         else
@@ -7463,7 +7470,9 @@ function init_files_doctor()
     fi
 
     # 5) GitHub transport
-    if [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]]; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        _doc_info "GitHub transport: anonymous HTTPS (public-only install)"
+    elif [[ -f "${init_files_github_https_flag:-$cfg/github-https.${init_files_host}}" ]]; then
         _doc_ok "GitHub transport: HTTPS flag (${init_files_host})"
     elif [[ -f "${init_files_github_ssh_flag:-$cfg/github-ssh.${init_files_host}}" ]]; then
         _doc_ok "GitHub transport: SSH flag (${init_files_host})"
@@ -9304,8 +9313,8 @@ _init_files_grok_config_status()
 {
     local grok_src link_target
     grok_src=""
-    if type init_files_grok_config_source > /dev/null 2>&1; then
-        grok_src="$(init_files_grok_config_source 2>/dev/null || true)"
+    if type init_files_grok_config_link_source > /dev/null 2>&1; then
+        grok_src="$(init_files_grok_config_link_source 2>/dev/null || true)"
     fi
     if [[ -z "$grok_src" ]]; then
         if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
@@ -9442,7 +9451,7 @@ _init_files_deploy_drift_reasons()
         fi
     fi
 
-    if type init_files_blumkin_config_drift > /dev/null 2>&1; then
+    if [[ ! -f "${init_files_public_only_flag:-}" ]] && type init_files_blumkin_config_drift > /dev/null 2>&1; then
         init_files_blumkin_config_drift
     fi
 }
@@ -9791,6 +9800,8 @@ _init_files_offer_private_config_update()
     local dir origin preferred np no git_bin local_head remote_head
     local drifted=0
 
+    # A public-only host does not probe or offer to update a private overlay, even if a clone is on disk.
+    [[ -f "${init_files_public_only_flag:-}" ]] && return 0
     declare -F init_files_private_config_dir > /dev/null 2>&1 || return 0
     dir="$(init_files_private_config_dir)"
     [[ -d "$dir/.git" ]] || return 0
@@ -10769,6 +10780,10 @@ function refresh_init_files()
         else
             provision_args+=(--github-ssh)
         fi
+    elif [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Remembered public-only: provision_init_files reads it itself; forwarding a
+        # saved transport would read as an upgrade request and clear it.
+        :
     elif [[ -f "$github_https_flag" ]]; then
         provision_args+=(--github-https)
     elif [[ -f "$github_ssh_flag" ]]; then
@@ -11492,8 +11507,8 @@ EOF
         esac
     done
 
-    if ! type init_files_grok_config_source > /dev/null 2>&1 \
-        || ! src="$(init_files_grok_config_source 2>/dev/null)"; then
+    if ! type init_files_grok_config_link_source > /dev/null 2>&1 \
+        || ! src="$(init_files_grok_config_link_source 2>/dev/null)"; then
         if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
             printf 'refresh_grok_config: ~/.grok/config.toml is a dangling link; restore grok/config.toml in the private config overlay or remove the link\n' >&2
             return 1
@@ -14558,6 +14573,8 @@ init_files_no_dev_flag_legacy="${init_files_state_dir}/no-dev"
 # Remembered GitHub transport (NFS-safe for the flag; ~/.gitconfig is shared).
 init_files_github_https_flag="${init_files_github_https_flag:-$init_files_config_dir/github-https.${init_files_host}}"
 init_files_github_ssh_flag="${init_files_github_ssh_flag:-$init_files_config_dir/github-ssh.${init_files_host}}"
+# Always derived from the current host (a rename plus a forced reload must not keep the old path).
+init_files_public_only_flag="$init_files_config_dir/public-only.${init_files_host}"
 # Optional Starship (fancy) prompt preference for this host.
 init_files_fancy_prompt_flag="${init_files_fancy_prompt_flag:-$init_files_config_dir/fancy-prompt.${init_files_host}}"
 
@@ -14970,6 +14987,10 @@ _init_files_maybe_offer_gh_account_switch()
 # Auto-detect persists github-https.<host> so later shells skip `gh auth status`.
 _init_files_is_github_https_host()
 {
+    # Public-only: anonymous HTTPS, decided before any gh probe, and no transport marker is written.
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        return 0
+    fi
     if [[ -f "$init_files_github_https_flag" ]]; then
         return 0
     fi
@@ -15279,6 +15300,13 @@ _init_files_git_https()
     local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0 gh_login=""
     _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Public-only host: anonymous, config-isolated (no gh token, credential helper or auth header).
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            GIT_ASKPASS=false SSH_ASKPASS=false \
+            "$git_bin" -c credential.helper= -c protocol.ssh.allow=never "$@"
+        return $?
+    fi
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
         # Name the account first (stored credentials only, from local config) and take that account's token, so the login reported with the result is the one
@@ -15444,7 +15472,15 @@ _init_files_apply_github_transport()
     [[ -n "$git_bin" && -x "$git_bin" ]] || git_bin="$(command -v git 2>/dev/null || true)"
     [[ -n "$git_bin" && -x "$git_bin" ]] || return 0
 
-    if _init_files_is_github_https_host; then
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Public-only: anonymous HTTPS, no gh credential setup and no https->ssh rewrite
+        # (that would need an SSH key this host deliberately does not have).
+        existing=$("$git_bin" config --global --get "url.${instead_to}.insteadof" 2>/dev/null || true)
+        if [[ -n "$existing" ]]; then
+            "$git_bin" config --global --unset-all "url.${instead_to}.insteadOf" 2>/dev/null || true
+        fi
+        desired="${init_files_repo_https:-$init_files_repo}"
+    elif _init_files_is_github_https_host; then
         existing=$("$git_bin" config --global --get "url.${instead_to}.insteadof" 2>/dev/null || true)
         if [[ -n "$existing" ]]; then
             "$git_bin" config --global --unset-all "url.${instead_to}.insteadOf" 2>/dev/null || true
@@ -15798,7 +15834,9 @@ if [[ $- == *i* ]]; then
         rewrite_stale_pipx_wrappers quiet 2>/dev/null || true
     fi
     # Emergency bypass: INIT_FILES_SKIP_TOOL_CHECK=1 source ~/.bashrc
-    if [[ -z "${INIT_FILES_SKIP_TOOL_CHECK:-}" ]] && ! _init_is_rocky_8_1; then
+    # The reload that refresh_init_files does after a pull re-enters this file in the same shell;
+    # the report already printed on the way in, so skip it there (it would print twice).
+    if [[ -z "${INIT_FILES_SKIP_TOOL_CHECK:-}" && -z "${_init_files_in_refresh_reload:-}" ]] && ! _init_is_rocky_8_1; then
         # Load bash-completion before the report so status shows the version
         # (BASH_COMPLETION_VERSINFO) instead of a bare "present".
         _init_load_bash_completion || true
@@ -15858,7 +15896,7 @@ if [[ $- == *i* ]]; then
         _init_maybe_offer_orphan_cleanup || true
     fi
     # Every ~6h: warn when gh / coderabbit logins have lapsed (warn-only).
-    if declare -F init_files_cli_auth_check > /dev/null 2>&1; then
+    if [[ -z "${_init_files_in_refresh_reload:-}" ]] && declare -F init_files_cli_auth_check > /dev/null 2>&1; then
         # The function reads an optional --force in $1; this periodic call deliberately passes none.
         # shellcheck disable=SC2119
         init_files_cli_auth_check || true

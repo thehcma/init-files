@@ -18,11 +18,21 @@ init_files_private_config_dir()
 # with the rest of the user's config; fall back to the copy in this clone when
 # the overlay has none. settings.json always comes from this clone.
 # Usage: init_files_claude_source <name> <clone_dir>
+# True when this host was installed with --public-only: the private overlay is not
+# consulted even if a clone of it is on disk (shared home, downgrade).
+init_files_public_only_active()
+{
+    local cfg="${init_files_config_dir:-${XDG_CONFIG_HOME:-$HOME/.config}/init-files}"
+
+    [[ -n "${init_files_host:-}" ]] || return 1
+    [[ -f "${init_files_public_only_flag:-${cfg}/public-only.${init_files_host}}" ]]
+}
+
 init_files_claude_source()
 {
     local name="$1" clone_dir="$2" overlay
 
-    if [[ "$name" == "CLAUDE.md" ]]; then
+    if [[ "$name" == "CLAUDE.md" ]] && ! init_files_public_only_active; then
         overlay="$(init_files_private_config_dir)/claude/CLAUDE.md"
         if [[ -f "$overlay" ]]; then
             printf '%s\n' "$overlay"
@@ -34,6 +44,14 @@ init_files_claude_source()
 
 # Canonical ~/.grok/config.toml in the private overlay (grok/config.toml).
 # Optional: failure (no output) when the overlay has no such file.
+# The overlay file to LINK ~/.grok/config.toml to: none on a public-only host. Callers that only
+# need to recognize the overlay file (the status-line write guard) use init_files_grok_config_source.
+init_files_grok_config_link_source()
+{
+    ! init_files_public_only_active || return 1
+    init_files_grok_config_source
+}
+
 init_files_grok_config_source()
 {
     local src
@@ -547,7 +565,7 @@ init_files_link_grok_config()
     # Read by refresh_grok_config and link_grok_config_to_overlay.
     # shellcheck disable=SC2034
     init_files_grok_lock_release_failed=0
-    src="$(init_files_grok_config_source)" || return 0
+    src="$(init_files_grok_config_link_source)" || return 0
     dest="${HOME}/.grok/config.toml"
     backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
     mkdir -p "$(dirname "$dest")" "$backup_dir" || return 3
@@ -967,6 +985,7 @@ init_files_try_clone_private_config()
 init_files_source_default_users_env()
 {
     local env_file
+    ! init_files_public_only_active || return 1
     env_file="$(init_files_config_default_users_env)"
     [[ -f "$env_file" ]] || return 1
     # shellcheck disable=SC1090
@@ -979,6 +998,7 @@ init_files_source_default_users_env()
 init_files_source_bashrc_local()
 {
     local local_file
+    ! init_files_public_only_active || return 1
     local_file="$(init_files_config_bashrc_local)"
     [[ -f "$local_file" ]] || return 1
     # shellcheck disable=SC1090

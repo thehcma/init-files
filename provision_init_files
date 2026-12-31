@@ -11,6 +11,8 @@ quiet=0
 no_dev=0
 dev_mode_explicit=0
 github_https=0
+public_only=0
+public_only_explicit=0
 github_transport_explicit=0
 skip_iterm=0
 init_files_state_dir="${init_files_state_dir:-${XDG_STATE_HOME:-$HOME/.local/state}/init-files}"
@@ -97,7 +99,7 @@ _init_files_migrate_bonjour_scoped_files()
 
     for local_host in "${legacy_hosts[@]}"; do
         pref_stuck=0
-        for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
+        for prefix in no-dev github-https github-ssh public-only fancy-prompt ssh-snippet-src tools; do
             src="$tools_dir/${prefix}.${local_host}"
             dest="$tools_dir/${prefix}.${init_files_host}"
             if [[ -e "$src" && ! -e "$dest" ]]; then
@@ -253,6 +255,9 @@ Usage: provision_init_files [-f|--force] [-q|--quiet] [--no-dev|--dev]
   --no-iterm    on macOS, skip merging curated terminal prefs — iTerm2,
                 Terminal.app font, and Mos scroll overrides (default: merge
                 when not -q).
+  --public-only install from the public repository only: no GitHub login, no SSH
+                key steps, no private config overlay. Remembered per host; a later
+                --github-https / --github-ssh run adds them in place.
   --iterm       merge curated terminal prefs on macOS (default when not -q;
                 kept for compatibility).
 EOF
@@ -266,6 +271,7 @@ while [[ $# -gt 0 ]]; do
         --dev) no_dev=0; dev_mode_explicit=1; shift ;;
         --github-https) github_https=1; github_transport_explicit=1; shift ;;
         --github-ssh) github_https=0; github_transport_explicit=1; shift ;;
+        --public-only) public_only=1; shift ;;
         --no-iterm) skip_iterm=1; shift ;;
         --iterm) skip_iterm=0; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -275,6 +281,17 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ $public_only -eq 1 && $github_transport_explicit -eq 1 ]]; then
+    usage >&2
+    init_files_die "--public-only installs without GitHub credentials; it cannot be combined with --github-https / --github-ssh"
+fi
+# An explicit --github-* (alone) is the operator's upgrade request; --public-only is the downgrade.
+if [[ $github_transport_explicit -eq 1 ]]; then
+    public_only_explicit=1
+elif [[ $public_only -eq 1 ]]; then
+    public_only_explicit=1
+fi
 
 log()
 {
@@ -392,6 +409,8 @@ init_files_no_dev_flag_legacy="${init_files_state_dir}/no-dev"
 # last host to run install/apply wins for that rewrite; flags stay per-host.
 init_files_github_https_flag="${init_files_github_https_flag:-$tools_dir/github-https.${init_files_host}}"
 init_files_github_ssh_flag="${init_files_github_ssh_flag:-$tools_dir/github-ssh.${init_files_host}}"
+# Public-only install (no GitHub login, no private overlay); remembered per host.
+init_files_public_only_flag="${init_files_public_only_flag:-$tools_dir/public-only.${init_files_host}}"
 
 # Honor a previously saved --no-dev preference when neither --dev nor --no-dev
 # was passed. Prefer hostname-scoped flag (NFS-safe); migrate legacy unscoped
@@ -417,9 +436,19 @@ if [[ $dev_mode_explicit -eq 0 ]]; then
     fi
 fi
 
+# Plain runs keep a remembered public-only install; --github-* clears it (upgrade in place).
+if [[ $public_only_explicit -eq 0 && -f "$init_files_public_only_flag" ]]; then
+    public_only=1
+fi
+if [[ $public_only -eq 1 ]]; then
+    mkdir -p "$tools_dir" && printf '1\n' > "$init_files_public_only_flag" || true
+elif [[ $public_only_explicit -eq 1 ]]; then
+    rm -f "$init_files_public_only_flag" 2>/dev/null || true
+fi
+
 # Transport when neither --github-https nor --github-ssh was passed:
 # remembered HTTPS, else remembered SSH opt-out, else gh auth → HTTPS.
-if [[ $github_transport_explicit -eq 0 ]]; then
+if [[ $github_transport_explicit -eq 0 && $public_only -eq 0 ]]; then
     if [[ -f "$init_files_github_https_flag" ]]; then
         github_https=1
     elif [[ -f "$init_files_github_ssh_flag" ]]; then
@@ -451,6 +480,8 @@ persist_no_dev_preference()
 
 persist_github_transport_preference()
 {
+    # A public-only host has no GitHub transport to remember (and gh must not be probed).
+    [[ $public_only -eq 0 ]] || return 0
     mkdir -p "$tools_dir" || return 0
     if [[ $github_https -eq 1 ]]; then
         printf '1\n' > "$init_files_github_https_flag" || true
@@ -2621,6 +2652,8 @@ remove_stale_lan_snippet()
 
 install_git_ssh_snippet()
 {
+    # A public-only host takes no ssh configuration from anywhere (neither installs nor removes a snippet).
+    [[ ${public_only:-0} -eq 0 ]] || return 0
     local spec="${INIT_FILES_SSH_SNIPPET_SRC:-}" clone_dir clone_real clone_top repo_path tmp problem ssh_err ssh_path ssh_count git_bin probe
     local -a probes
 
@@ -2844,6 +2877,7 @@ warn_if_github_key_missing()
 {
     local id
 
+    [[ $public_only -eq 0 ]] || return 0
     if [[ $github_https -eq 1 ]]; then
         log "OK       GitHub HTTPS mode (SSH key optional for git on ${init_files_host})"
         return 0
@@ -2864,9 +2898,13 @@ warn_if_github_key_missing()
 # GitHub transport (HTTPS credential helper / SSH insteadOf) before private
 # overlay clone so HTTPS clones use gh auth instead of username/password.
 log_section "GitHub"
-ensure_github_git_transport
-
-init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
+if [[ $public_only -eq 1 ]]; then
+    log "SKIP     GitHub login, SSH keys and private config overlay (public-only install)"
+    log "NOTE     add them later: provision_init_files --github-https (or --github-ssh)"
+else
+    ensure_github_git_transport
+    init_files_ensure_private_config_repo "$(( quiet == 0 ))" || true
+fi
 # Hint when overlay clone is behind cached origin/main (full pull is daily -q).
 if [[ $quiet -eq 0 ]] && declare -F init_files_private_config_behind_cached > /dev/null 2>&1 \
     && init_files_private_config_behind_cached; then
@@ -2882,8 +2920,16 @@ ssh_auth_src="$(init_files_config_ssh_authorized_keys_path 2>/dev/null || true)"
 ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || true)"
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
 log_section "SSH"
-install_shared_authorized_keys
-install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+if [[ $public_only -eq 1 ]]; then
+    # An overlay clone left from an earlier run must not feed a public-only host.
+    ssh_auth_src=
+    ssh_hosts_config_src=
+    ssh_github_config_src=
+    log "SKIP     shared authorized_keys, hosts and GitHub ssh snippets (public-only install)"
+else
+    install_shared_authorized_keys
+    install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+fi
 # Optional: a failure here is reported (the function already warned) but must not stop the rest of provisioning (set -e).
 install_git_ssh_snippet || init_files_warn "the optional ssh host snippet step failed; continuing"
 # Drop legacy snippet so Host blocks are not duplicated after rename.
@@ -2891,8 +2937,10 @@ if [[ -f "$ssh_hosts_snippet" && -f "$ssh_hosts_snippet_legacy" ]]; then
     rm -f "$ssh_hosts_snippet_legacy" || true
     log "Removed  legacy ${ssh_hosts_snippet_legacy/#$HOME/~}"
 fi
-install_github_ssh_snippet
-install_agent_ssh_snippet
+if [[ $public_only -eq 0 ]]; then
+    install_github_ssh_snippet
+    install_agent_ssh_snippet
+fi
 ensure_github_known_hosts
 warn_if_github_key_missing
 
@@ -3191,11 +3239,22 @@ backup_existing_claude_file()
 
 link_claude_files_to_repo()
 {
-    local name src dest current
+    local name src dest current overlay_dir
 
     for name in "${claude_tracked_files[@]}"; do
         src="$(init_files_claude_source "$name" "$repo_dir")"
         dest="${HOME}/.claude/$name"
+
+        # Switching to public-only (shared home, downgrade): drop a link that still points into the
+        # private overlay, so Claude does not keep reading it even when this clone has no fallback file.
+        if [[ $public_only -eq 1 && -L "$dest" ]]; then
+            current=$(readlink "$dest" 2>/dev/null || true)
+            overlay_dir="$(init_files_private_config_dir 2>/dev/null || true)"
+            if [[ -n "$overlay_dir" && "$current" == "$overlay_dir"/* ]]; then
+                rm -f "$dest" || return 1
+                log "Removed  ~/.claude/$name (was linked into the private overlay: $current; public-only install)"
+            fi
+        fi
 
         if [[ ! -f "$src" ]]; then
             log "Skip claude $name: missing $src"
@@ -3251,7 +3310,7 @@ link_grok_config_to_overlay()
 {
     local src status backup_path link_rc
 
-    src="$(init_files_grok_config_source 2>/dev/null)" || {
+    src="$(init_files_grok_config_link_source 2>/dev/null)" || {
         log "Skip grok config.toml: no grok/config.toml in the private config overlay"
         return 0
     }
@@ -3559,6 +3618,8 @@ maybe_link_shell_completions()
 maybe_link_blumkin_config()
 {
     [[ $quiet -eq 1 ]] && return 0
+    # Personal-profile files come from the private overlay; a public-only host takes none of them.
+    [[ $public_only -eq 0 ]] || return 0
     type init_files_blumkin_config_link_all > /dev/null 2>&1 || return 0
     type init_files_private_config_present > /dev/null 2>&1 || return 0
     init_files_private_config_present || return 0

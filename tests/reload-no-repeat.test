@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# The in-shell reload after refresh_init_files re-sources bashrc; the startup report and
+# the periodic login probe must not run a second time there.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+text="$(<"${script_dir}/../bashrc")"
+# shellcheck disable=SC2016  # the needles are literal bashrc text
+assert_contains 'tool report skipped on reload' "$text" \
+    '-z "${INIT_FILES_SKIP_TOOL_CHECK:-}" && -z "${_init_files_in_refresh_reload:-}" ]]'
+# shellcheck disable=SC2016  # literal bashrc text
+assert_contains 'cli auth probe skipped on reload' "$text" \
+    '[[ -z "${_init_files_in_refresh_reload:-}" ]] && declare -F init_files_cli_auth_check'
+
+test_summary

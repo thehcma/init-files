@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Tests for the credential-free install path (issue #78): bootstrap_host --public-only,
+# provision_init_files --public-only, the up-front prerequisite check and the doctor state.
+# Stub commands and a local git repository only: no network, no GitHub login.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+# A caller's XDG / git config paths must not leak into the child scripts.
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+export GIT_CONFIG_NOSYSTEM=1
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# A local "origin" whose provision_init_files only records what it was called with.
+src="${work}/src"
+mkdir -p "$src/lib"
+cp "${root}/bootstrap_host" "$src/bootstrap_host"
+cat > "$src/provision_init_files" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "${HOME}/provision-args"
+EOF
+chmod +x "$src/provision_init_files"
+git -C "$src" init -q
+git -C "$src" symbolic-ref HEAD refs/heads/main
+git -C "$src" add -A
+git -C "$src" -c user.email=t@example.invalid -c user.name=t commit -qm init
+
+printf '\n=== bootstrap_host --public-only (anonymous clone, no credentials) ===\n'
+home="${work}/home"
+mkdir -p "$home"
+# Fake gh that fails loudly if the public-only path ever calls it.
+bin="${work}/bin"
+mkdir -p "$bin"
+# The commands the preflight / provision require, so the result does not depend on the host.
+for c in gpg vim ssh ssh-add ssh-agent ssh-keygen ssh-keyscan scp cmp; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$bin/$c"
+    chmod +x "$bin/$c"
+done
+printf '#!/usr/bin/env bash\necho gh-was-called >> "%s/gh-called"\nexit 1\n' "$work" > "$bin/gh"
+chmod +x "$bin/gh"
+out="$(HOME="$home" PATH="${bin}:${PATH}" INIT_FILES_REPO_HTTPS="$src" \
+    INIT_FILES_DIR="${home}/clone" bash "${root}/bootstrap_host" --public-only --no-dev </dev/null 2>&1)" || true
+assert_contains 'clones the repository' "$out" 'Cloning'
+assert_contains 'says it skipped credentials' "$out" 'SKIP     GitHub login (gh), SSH key steps, private config overlay'
+assert_contains 'verify names the public-only state' "$out" 'GitHub:   public-only'
+if [[ -d "${home}/clone/.git" ]]; then pass_case 'clone present'; else fail_case 'clone present'; fi
+if [[ ! -e "${work}/gh-called" ]]; then pass_case 'gh never called'; else fail_case 'gh never called'; fi
+if [[ ! -e "${home}/.ssh" ]]; then pass_case 'no ~/.ssh created by bootstrap'; else fail_case 'no ~/.ssh created by bootstrap'; fi
+assert_contains 'provision receives --public-only' "$(cat "${home}/provision-args" 2>/dev/null || true)" '--public-only'
+
+printf '\n=== bootstrap_host --public-only --key-from is refused ===\n'
+rc=0
+out="$(HOME="$home" bash "${root}/bootstrap_host" --public-only --key-from u@h </dev/null 2>&1)" || rc=$?
+assert_eq 'conflicting flags exit non-zero' "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+assert_contains 'conflict message' "$out" 'needs credentials'
+
+printf '\n=== missing prerequisites are reported together, before any change ===\n'
+nogit="${work}/nogit"
+mkdir -p "$nogit"
+for c in bash env cat dirname basename uname hostname sed tr awk grep mkdir rm date id readlink mktemp cut head tail sort ls wc sleep stat; do
+    p="$(command -v "$c" 2>/dev/null || true)"
+    [[ -n "$p" && "$p" == /* ]] && ln -s "$p" "$nogit/$c"
+done
+home2="${work}/home2"
+mkdir -p "$home2"
+rc=0
+out="$(HOME="$home2" PATH="$nogit" INIT_FILES_DIR="${home2}/clone" \
+    "$nogit/bash" "${root}/bootstrap_host" --public-only </dev/null 2>&1)" || rc=$?
+assert_eq 'exits 1' "$rc" 1
+assert_contains 'lists git' "$out" 'missing required command(s):'
+assert_contains 'lists tar too (all at once)' "$out" 'tar'
+assert_contains 'says nothing was changed' "$out" 'Nothing was changed'
+assert_contains 'prints an install command' "$out" 'install'
+if [[ ! -e "${home2}/clone" && ! -e "${home2}/.config" ]]; then pass_case 'host untouched'; else fail_case 'host untouched'; fi
+
+printf '\n=== --force skips the provision-only commands in the preflight ===\n'
+only_base="${work}/only-base"
+mkdir -p "$only_base"
+for c in bash env cat dirname basename uname hostname sed tr awk grep mkdir rm date id readlink mktemp cut head tail sort ls wc sleep stat git curl tar; do
+    p="$(command -v "$c" 2>/dev/null || true)"
+    [[ -n "$p" && "$p" == /* ]] && ln -sf "$p" "$only_base/$c"
+done
+if [[ "$(uname -s)" != Darwin ]]; then
+    rc=0
+    out="$(HOME="${work}/home5" PATH="$only_base" INIT_FILES_DIR="${work}/home5/clone" INIT_FILES_REPO_HTTPS="$src" \
+        "$only_base/bash" "${root}/bootstrap_host" --public-only --force </dev/null 2>&1)" || rc=$?
+    assert_eq 'no missing-command stop under --force' "$(grep -c 'missing required command' <<<"$out" || true)" 0
+else
+    pass_case 'preflight is Linux-only (skipped on macOS)'
+fi
+
+printf '\n=== conflicting options are refused (both scripts agree) ===\n'
+for pair in '--public-only --github-https' '--github-https --public-only' '--public-only --github-ssh'; do
+    rc=0
+    # shellcheck disable=SC2086
+    out="$(HOME="$home" bash "${root}/bootstrap_host" $pair </dev/null 2>&1)" || rc=$?
+    assert_eq "bootstrap_host $pair is refused" "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+    rc=0
+    # shellcheck disable=SC2086
+    out="$(HOME="$home" bash "${root}/provision_init_files" $pair --no-dev -q </dev/null 2>&1)" || rc=$?
+    assert_eq "provision_init_files $pair is refused" "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+done
+assert_contains 'conflict message names both' "$out" 'cannot be combined'
+
+printf '\n=== anonymous clone ignores a global url rewrite ===\n'
+home_rw="${work}/home_rw"
+mkdir -p "$home_rw"
+printf '[url "/nonexistent-rewrite/"]\n\tinsteadOf = %s\n' "$src" > "${home_rw}/.gitconfig"
+out="$(HOME="$home_rw" PATH="${bin}:${PATH}" INIT_FILES_REPO_HTTPS="$src" \
+    INIT_FILES_DIR="${home_rw}/clone" bash "${root}/bootstrap_host" --public-only --no-dev </dev/null 2>&1)" || true
+if [[ -d "${home_rw}/clone/.git" ]]; then pass_case 'clone succeeds despite the rewrite'; else fail_case 'clone succeeds despite the rewrite'; fi
+
+# Stubs so provisioning cannot reach the network: ssh-keyscan, curl, vim, and a gh that is
+# logged in (public-only must still not record a GitHub transport).
+stubs="${work}/stubs"
+mkdir -p "$stubs"
+for c in ssh-keyscan curl vim; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/net-called"\nexit 1\n' "$c" "$work" > "$stubs/$c"
+    chmod +x "$stubs/$c"
+done
+for c in gpg ssh ssh-add ssh-agent ssh-keygen scp cmp; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/$c"
+    chmod +x "$stubs/$c"
+done
+printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/gh"
+chmod +x "$stubs/gh"
+
+printf '\n=== provision_init_files --public-only ===\n'
+home3="${work}/home3"
+mkdir -p "$home3/.local/share/config/.ssh"
+# An overlay left on disk from an earlier run must not feed a public-only host.
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVERLAYKEYOVERLAYKEYOVERLAYKEYOVERLAYKEYAAAA overlay-key\n' \
+    > "$home3/.local/share/config/.ssh/authorized_keys.shared"
+# A shared home or a downgrade: ~/.claude/CLAUDE.md already links into the overlay.
+mkdir -p "$home3/.claude" "$home3/.local/share/config/claude"
+printf '# private\n' > "$home3/.local/share/config/claude/CLAUDE.md"
+ln -s "$home3/.local/share/config/claude/CLAUDE.md" "$home3/.claude/CLAUDE.md"
+if [[ -L "$home3/.claude/CLAUDE.md" ]]; then pass_case 'fixture: CLAUDE.md links into the overlay before the run'; else fail_case 'fixture: CLAUDE.md links into the overlay before the run'; fi
+rc=0
+prov_env=(HOME="$home3" XDG_CONFIG_HOME="${home3}/.config" XDG_STATE_HOME="${home3}/.local/state" XDG_DATA_HOME="${home3}/.local/share" PATH="${stubs}:${PATH}")
+out="$(env "${prov_env[@]}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
+assert_eq 'provisioning succeeds' "$rc" 0
+if [[ ! -e "$home3/.claude/CLAUDE.md" && ! -L "$home3/.claude/CLAUDE.md" ]]; then
+    pass_case 'CLAUDE.md link into the overlay is dropped'
+else
+    fail_case "CLAUDE.md link into the overlay is dropped (now -> $(readlink "$home3/.claude/CLAUDE.md" 2>/dev/null || echo 'a file'))"
+fi
+if [[ -L "${home3}/.bashrc" ]]; then pass_case 'links ~/.bashrc'; else printf '%s\n' "$out" >&2; fail_case 'links ~/.bashrc'; fi
+assert_eq 'never mentions the overlay' "$(grep -ci 'private config overlay' <<<"$out" || true)" 0
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
+if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else printf '%s\n' "$out" >&2; fail_case 'remembers public-only for this host'; fi
+if ! { find "${home3}/.config/init-files" \( -name 'github-https.*' -o -name 'github-ssh.*' \) 2>/dev/null || true; } | grep -q .; then
+    pass_case 'records no GitHub transport'
+else
+    fail_case 'records no GitHub transport'
+fi
+if ! grep -qs 'overlay-key' "${home3}/.ssh/authorized_keys" 2>/dev/null; then
+    pass_case 'overlay authorized_keys not merged'
+else
+    fail_case 'overlay authorized_keys not merged'
+fi
+if [[ ! -e "${home3}/.local/share/config/.git" ]]; then pass_case 'no overlay cloned'; else fail_case 'no overlay cloned'; fi
+
+printf '\n=== a remembered public-only host refuses --key-from before touching it ===\n'
+out="$(env "${prov_env[@]}" bash "${root}/bootstrap_host" --key-from u@h </dev/null 2>&1)" || true
+assert_contains 'remembered mode conflicts with --key-from' "$out" 'public-only install'
+
+printf '\n=== a later --github-https run clears the public-only state ===\n'
+env "${prov_env[@]}" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
+flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
+if [[ -z "$flag" ]]; then pass_case 'state cleared on upgrade'; else fail_case 'state cleared on upgrade'; fi
+
+printf '\n=== a public-only host ignores an overlay clone and keeps anonymous HTTPS ===\n'
+p0=$pass f0=$fail
+(
+    home4="${work}/home4"
+    mkdir -p "${home4}/.config/init-files" "${home4}/.local/share/config/claude" "${home4}/.local/share/config/init-files"
+    export HOME="$home4" XDG_CONFIG_HOME="${home4}/.config"
+    init_files_host=testhost
+    init_files_config_dir="${home4}/.config/init-files"
+    printf '# overlay\n' > "${home4}/.local/share/config/claude/CLAUDE.md"
+    printf 'overlay_ran=1\n' > "${home4}/.local/share/config/init-files/bashrc.local"
+    printf 'INIT_FILES_DEFAULT_USERS=x\n' > "${home4}/.local/share/config/init-files/default-users.env"
+    # shellcheck disable=SC1091
+    source "${root}/lib/config_paths"
+    claude_with="$(init_files_claude_source CLAUDE.md /clone)"
+    assert_contains 'overlay CLAUDE.md used without the flag' "$claude_with" 'config/claude/CLAUDE.md'
+    printf '1\n' > "${init_files_config_dir}/public-only.${init_files_host}"
+    # shellcheck disable=SC2034  # read by the eval'd bashrc function
+    init_files_public_only_flag="${init_files_config_dir}/public-only.${init_files_host}"
+    assert_eq 'repository CLAUDE.md used on a public-only host' "$(init_files_claude_source CLAUDE.md /clone)" '/clone/claude/CLAUDE.md'
+    rc=0; init_files_source_bashrc_local || rc=$?
+    assert_eq 'bashrc.local not sourced' "$rc" 1
+    rc=0; init_files_source_default_users_env || rc=$?
+    assert_eq 'default-users.env not sourced' "$rc" 1
+    mkdir -p "${home4}/.local/share/config/grok" && printf 'x=1\n' > "${home4}/.local/share/config/grok/config.toml"
+    rc=0; init_files_grok_config_link_source >/dev/null || rc=$?
+    assert_eq 'grok link source empty on public-only' "$rc" 1
+    rc=0; init_files_grok_config_source >/dev/null || rc=$?
+    assert_eq 'overlay file still recognizable for the write guard' "$rc" 0
+
+    # Git runs for a public-only host never reach gh (no token injection) and never set an auth header.
+    eval "$(sed -n '/^_init_files_git_targets_github()/,/^}/p' "${root}/bashrc")"
+    eval "$(sed -n '/^_init_files_git_https()/,/^}/p' "${root}/bashrc")"
+    gh_probe="${work}/gh-probe"
+    mkdir -p "$gh_probe"
+    printf '#!/usr/bin/env bash\necho called >> "%s/gh-token-asked"\nexit 0\n' "$work" > "$gh_probe/gh"
+    chmod +x "$gh_probe/gh"
+    PATH="${gh_probe}:${PATH}" _init_files_git_https "$(command -v git)" config --global --get nothing.here || true
+    if [[ ! -e "${work}/gh-token-asked" ]]; then pass_case 'public-only git calls do not ask gh for a token'; else fail_case 'public-only git calls do not ask gh for a token'; fi
+
+    # _init_files_apply_github_transport must not write the https->ssh rewrite.
+    eval "$(sed -n '/^_init_files_apply_github_transport()/,/^}/p' "${root}/bashrc")"
+    # shellcheck disable=SC2034  # read by the eval'd bashrc function
+    init_tool_git="$(command -v git)"
+    # shellcheck disable=SC2034
+    init_files_repo='' init_files_repo_https='' init_files_dir=''
+    git config --global 'url.git@github.com:.insteadOf' 'https://github.com/'
+    _init_files_apply_github_transport
+    assert_eq 'https->ssh rewrite removed' "$(git config --global --get 'url.git@github.com:.insteadof' || true)" ''
+    assert_eq 'no ssh command forced' "$(git config --global --get core.sshCommand || true)" ''
+    echo "$((pass - p0)) $((fail - f0))" > "${work}/inner-counts"
+)
+read -r inner_pass inner_fail < "${work}/inner-counts" 2>/dev/null || { inner_pass=0; inner_fail=1; }
+pass=$((pass + inner_pass))
+fail=$((fail + inner_fail))
+
+printf '\n=== bootstrap recognizes public-only remembered under an older host label ===\n'
+(
+    eval "$(sed -n '/^_init_files_sanitize_host()/,/^}/p' "${root}/bootstrap_host")"
+    eval "$(sed -n '/^public_only_remembered()/,/^}/p' "${root}/bootstrap_host")"
+    p0=$pass f0=$fail
+    legacy_dir="${work}/legacy-tools"
+    mkdir -p "${legacy_dir}" "${work}/hn"
+    printf '#!/usr/bin/env bash\necho oldlabel\n' > "${work}/hn/hostname"
+    chmod +x "${work}/hn/hostname"
+    # shellcheck disable=SC2034  # read by the eval'd function
+    tools_dir="$legacy_dir"
+    # shellcheck disable=SC2034
+    init_files_public_only_flag="${legacy_dir}/public-only.newlabel"
+    rc=0; PATH="${work}/hn:${PATH}" OSTYPE=linux-gnu public_only_remembered || rc=$?
+    assert_eq 'nothing remembered yet' "$rc" 1
+    printf '1\n' > "${legacy_dir}/public-only.oldlabel"
+    rc=0; PATH="${work}/hn:${PATH}" OSTYPE=linux-gnu public_only_remembered || rc=$?
+    assert_eq 'older label is recognized' "$rc" 0
+    echo "$((pass - p0)) $((fail - f0))" > "${work}/inner-counts2"
+)
+read -r inner_pass inner_fail < "${work}/inner-counts2" 2>/dev/null || { inner_pass=0; inner_fail=1; }
+pass=$((pass + inner_pass))
+fail=$((fail + inner_fail))
+
+printf '\n=== init_files_doctor reports the missing overlay as information ===\n'
+bashrc_text="$(<"${root}/bashrc")"
+assert_contains 'doctor has an info status' "$bashrc_text" '_doc_info()'
+assert_contains 'doctor names public-only install' "$bashrc_text" 'public-only install: no private config overlay'
+
+test_summary
