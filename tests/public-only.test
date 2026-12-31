@@ -82,6 +82,22 @@ assert_contains 'says nothing was changed' "$out" 'Nothing was changed'
 assert_contains 'prints an install command' "$out" 'install'
 if [[ ! -e "${home2}/clone" && ! -e "${home2}/.config" ]]; then pass_case 'host untouched'; else fail_case 'host untouched'; fi
 
+printf '\n=== --force skips the provision-only commands in the preflight ===\n'
+only_base="${work}/only-base"
+mkdir -p "$only_base"
+for c in bash env cat dirname basename uname hostname sed tr awk grep mkdir rm date id readlink mktemp cut head tail sort ls wc sleep stat git curl tar; do
+    p="$(command -v "$c" 2>/dev/null || true)"
+    [[ -n "$p" && "$p" == /* ]] && ln -sf "$p" "$only_base/$c"
+done
+if [[ "$(uname -s)" != Darwin ]]; then
+    rc=0
+    out="$(HOME="${work}/home5" PATH="$only_base" INIT_FILES_DIR="${work}/home5/clone" INIT_FILES_REPO_HTTPS="$src" \
+        "$only_base/bash" "${root}/bootstrap_host" --public-only --force </dev/null 2>&1)" || rc=$?
+    assert_eq 'no missing-command stop under --force' "$(grep -c 'missing required command' <<<"$out" || true)" 0
+else
+    pass_case 'preflight is Linux-only (skipped on macOS)'
+fi
+
 printf '\n=== conflicting options are refused (both scripts agree) ===\n'
 for pair in '--public-only --github-https' '--github-https --public-only' '--public-only --github-ssh'; do
     rc=0

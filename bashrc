@@ -9800,6 +9800,8 @@ _init_files_offer_private_config_update()
     local dir origin preferred np no git_bin local_head remote_head
     local drifted=0
 
+    # A public-only host does not probe or offer to update a private overlay, even if a clone is on disk.
+    [[ -f "${init_files_public_only_flag:-}" ]] && return 0
     declare -F init_files_private_config_dir > /dev/null 2>&1 || return 0
     dir="$(init_files_private_config_dir)"
     [[ -d "$dir/.git" ]] || return 0

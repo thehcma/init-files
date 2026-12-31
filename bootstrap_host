@@ -728,7 +728,8 @@ bootstrap_prerequisites_base()
 bootstrap_prerequisites_path()
 {
     local need=(git curl tar)
-    if [[ "${OSTYPE:-}" != darwin* ]]; then
+    # --force is forwarded to provision_init_files, which then continues without its own tools.
+    if [[ "${OSTYPE:-}" != darwin* && $force -eq 0 ]]; then
         need+=(gpg vim ssh ssh-add ssh-agent ssh-keygen cmp)
     fi
     if [[ $public_only -eq 0 && ( -n "$key_from_host" || $github_https -eq 0 ) ]]; then
