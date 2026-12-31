@@ -7405,8 +7405,9 @@ function init_files_doctor()
 
     # 3) private config overlay (shared SSH)
     if [[ -f "${init_files_public_only_flag:-${init_files_config_dir:-$HOME/.config/init-files}/public-only.${init_files_host}}" ]] \
-        && ! { declare -F init_files_private_config_complete > /dev/null 2>&1 && init_files_private_config_complete; }; then
-        _doc_info "public-only install: no private config overlay or GitHub login (add: provision_init_files --github-https)"
+        && declare -F init_files_private_config_complete > /dev/null 2>&1 \
+        && ! init_files_private_config_complete; then
+        _doc_info "public-only install: no private config overlay or GitHub login (add: ${clone_dir}/provision_init_files --github-https)"
     elif declare -F init_files_private_config_complete > /dev/null 2>&1; then
         if init_files_private_config_complete; then
             _doc_ok "private config overlay ready ($(init_files_private_config_dir))"
@@ -10773,6 +10774,10 @@ function refresh_init_files()
         else
             provision_args+=(--github-ssh)
         fi
+    elif [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Remembered public-only: provision_init_files reads it itself; forwarding a
+        # saved transport would read as an upgrade request and clear it.
+        :
     elif [[ -f "$github_https_flag" ]]; then
         provision_args+=(--github-https)
     elif [[ -f "$github_ssh_flag" ]]; then

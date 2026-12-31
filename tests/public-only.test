@@ -51,7 +51,7 @@ printf '\n=== bootstrap_host --public-only --key-from is refused ===\n'
 rc=0
 out="$(HOME="$home" bash "${root}/bootstrap_host" --public-only --key-from u@h </dev/null 2>&1)" || rc=$?
 assert_eq 'conflicting flags exit non-zero' "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
-assert_contains 'conflict message' "$out" 'cannot be combined with --key-from'
+assert_contains 'conflict message' "$out" 'needs credentials'
 
 printf '\n=== missing prerequisites are reported together, before any change ===\n'
 nogit="${work}/nogit"
@@ -72,18 +72,67 @@ assert_contains 'says nothing was changed' "$out" 'Nothing was changed'
 assert_contains 'prints an install command' "$out" 'install'
 if [[ ! -e "${home2}/clone" && ! -e "${home2}/.config" ]]; then pass_case 'host untouched'; else fail_case 'host untouched'; fi
 
+printf '\n=== conflicting options are refused (both scripts agree) ===\n'
+for pair in '--public-only --github-https' '--github-https --public-only' '--public-only --github-ssh'; do
+    rc=0
+    # shellcheck disable=SC2086
+    out="$(HOME="$home" bash "${root}/bootstrap_host" $pair </dev/null 2>&1)" || rc=$?
+    assert_eq "bootstrap_host $pair is refused" "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+    rc=0
+    # shellcheck disable=SC2086
+    out="$(HOME="$home" bash "${root}/provision_init_files" $pair --no-dev -q </dev/null 2>&1)" || rc=$?
+    assert_eq "provision_init_files $pair is refused" "$([[ $rc -ne 0 ]] && echo yes || echo no)" yes
+done
+assert_contains 'conflict message names both' "$out" 'cannot be combined'
+
+printf '\n=== anonymous clone ignores a global url rewrite ===\n'
+home_rw="${work}/home_rw"
+mkdir -p "$home_rw"
+printf '[url "/nonexistent-rewrite/"]\n\tinsteadOf = %s\n' "$src" > "${home_rw}/.gitconfig"
+out="$(HOME="$home_rw" PATH="${bin}:${PATH}" INIT_FILES_REPO_HTTPS="$src" \
+    INIT_FILES_DIR="${home_rw}/clone" bash "${root}/bootstrap_host" --public-only --no-dev </dev/null 2>&1)" || true
+if [[ -d "${home_rw}/clone/.git" ]]; then pass_case 'clone succeeds despite the rewrite'; else fail_case 'clone succeeds despite the rewrite'; fi
+
+# Stubs so provisioning cannot reach the network: ssh-keyscan, curl, vim, and a gh that is
+# logged in (public-only must still not record a GitHub transport).
+stubs="${work}/stubs"
+mkdir -p "$stubs"
+for c in ssh-keyscan curl vim; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/net-called"\nexit 1\n' "$c" "$work" > "$stubs/$c"
+    chmod +x "$stubs/$c"
+done
+printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/gh"
+chmod +x "$stubs/gh"
+
 printf '\n=== provision_init_files --public-only ===\n'
 home3="${work}/home3"
-mkdir -p "$home3"
+mkdir -p "$home3/.local/share/config/.ssh"
+# An overlay left on disk from an earlier run must not feed a public-only host.
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVERLAYKEYOVERLAYKEYOVERLAYKEYOVERLAYKEYAAAA overlay-key\n' \
+    > "$home3/.local/share/config/.ssh/authorized_keys.shared"
 rc=0
-out="$(HOME="$home3" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
+out="$(HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
 assert_eq 'does not ask for the overlay' "$(grep -c 'private config overlay not ready' <<<"$out" || true)" 0
 flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
 if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else fail_case 'remembers public-only for this host'; fi
-if [[ ! -d "${home3}/.local/share/config" ]]; then pass_case 'no overlay cloned'; else fail_case 'no overlay cloned'; fi
+if ! find "${home3}/.config/init-files" -name 'github-https.*' -o -name 'github-ssh.*' 2>/dev/null | grep -q .; then
+    pass_case 'records no GitHub transport'
+else
+    fail_case 'records no GitHub transport'
+fi
+if ! grep -qs 'overlay-key' "${home3}/.ssh/authorized_keys" 2>/dev/null; then
+    pass_case 'overlay authorized_keys not merged'
+else
+    fail_case 'overlay authorized_keys not merged'
+fi
+if [[ ! -e "${home3}/.local/share/config/.git" ]]; then pass_case 'no overlay cloned'; else fail_case 'no overlay cloned'; fi
+
+printf '\n=== a remembered public-only host refuses --key-from before touching it ===\n'
+out="$(HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/bootstrap_host" --key-from u@h </dev/null 2>&1)" || true
+assert_contains 'remembered mode conflicts with --key-from' "$out" 'public-only install'
 
 printf '\n=== a later --github-https run clears the public-only state ===\n'
-HOME="$home3" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
+HOME="$home3" PATH="${stubs}:${PATH}" bash "${root}/provision_init_files" --github-https --no-dev -q </dev/null >/dev/null 2>&1 || true
 flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1)"
 if [[ -z "$flag" ]]; then pass_case 'state cleared on upgrade'; else fail_case 'state cleared on upgrade'; fi
 

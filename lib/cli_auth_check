@@ -57,7 +57,8 @@ init_files_cli_auth_problems()
         to="gtimeout 20"
     fi
 
-    if gh_bin="$(init_files_cli_auth_gh_bin)"; then
+    # A public-only host (no GitHub login by design) is never offered a gh login; other CLIs are still checked.
+    if [[ ! -f "${init_files_public_only_flag:-/nonexistent}" ]] && gh_bin="$(init_files_cli_auth_gh_bin)"; then
         gh_text="$(init_files_cli_auth_cmd_text "$gh_bin")"
         # shellcheck disable=SC2086  # $to is an intentional word-split prefix
         if ! $to "$gh_bin" auth status --hostname github.com > /dev/null 2>&1; then

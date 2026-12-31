@@ -177,18 +177,24 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --github-https)
+            [[ $public_only -eq 0 ]] \
+                || die "--github-https cannot be combined with --public-only"
             github_https=1
             github_transport_explicit=1
             install_args+=("$1")
             shift
             ;;
         --github-ssh)
+            [[ $public_only -eq 0 ]] \
+                || die "--github-ssh cannot be combined with --public-only"
             github_https=0
             github_transport_explicit=1
             install_args+=("$1")
             shift
             ;;
         --public-only)
+            [[ $github_transport_explicit -eq 0 ]] \
+                || die "--public-only installs without GitHub credentials; it cannot be combined with --github-https / --github-ssh"
             public_only=1
             github_transport_explicit=1
             install_args+=("$1")
@@ -1382,7 +1388,11 @@ clone_repo_if_needed()
     log "Cloning  $repo_https -> $clone_dir"
     if [[ $public_only -eq 1 ]]; then
         # Anonymous: never prompt, never use a credential helper.
-        GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone "$repo_https" "$clone_dir" \
+        # Ignore global/system git config: a url.*.insteadOf https->ssh rewrite would
+        # otherwise turn this into an SSH clone with whatever keys exist.
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            git -c credential.helper= -c protocol.ssh.allow=never -c protocol.git.allow=never \
+            clone "$repo_https" "$clone_dir" \
             || die "anonymous git clone of $repo_https failed (network, proxy, or a global git url rewrite to ssh)"
         return 0
     fi
@@ -1532,15 +1542,15 @@ EOF
 printf 'bootstrap_host (%s) starting on %s…\n' \
     "key-from-independent-2026-08-06" "${init_files_host}"
 
-if [[ $public_only -eq 1 && -n "$key_from_host" ]]; then
-    die "--public-only installs without credentials; it cannot be combined with --key-from"
-fi
-
 resolve_bootstrap_ssh_keys
 
-# Decide the path first: it fixes which commands are needed, and nothing on the
-# host changes until every one of them is present.
+# Decide the path first (this also loads a remembered public-only mode): it fixes
+# which commands are needed, and nothing on the host changes until every one of
+# them is present.
 choose_github_transport
+if [[ $public_only -eq 1 && -n "$key_from_host" ]]; then
+    die "--key-from needs credentials; this is a public-only install (drop --key-from, or upgrade first: bootstrap_host --github-https)"
+fi
 bootstrap_prerequisites
 
 # Preferred SSH key fetch is independent of GitHub transport (HTTPS vs SSH).

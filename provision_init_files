@@ -269,9 +269,9 @@ while [[ $# -gt 0 ]]; do
         -q|--quiet) quiet=1; shift ;;
         --no-dev) no_dev=1; dev_mode_explicit=1; shift ;;
         --dev) no_dev=0; dev_mode_explicit=1; shift ;;
-        --github-https) github_https=1; github_transport_explicit=1; public_only=0; public_only_explicit=1; shift ;;
-        --github-ssh) github_https=0; github_transport_explicit=1; public_only=0; public_only_explicit=1; shift ;;
-        --public-only) public_only=1; public_only_explicit=1; shift ;;
+        --github-https) github_https=1; github_transport_explicit=1; shift ;;
+        --github-ssh) github_https=0; github_transport_explicit=1; shift ;;
+        --public-only) public_only=1; shift ;;
         --no-iterm) skip_iterm=1; shift ;;
         --iterm) skip_iterm=0; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -281,6 +281,17 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ $public_only -eq 1 && $github_transport_explicit -eq 1 ]]; then
+    usage >&2
+    init_files_die "--public-only installs without GitHub credentials; it cannot be combined with --github-https / --github-ssh"
+fi
+# An explicit --github-* (alone) is the operator's upgrade request; --public-only is the downgrade.
+if [[ $github_transport_explicit -eq 1 ]]; then
+    public_only_explicit=1
+elif [[ $public_only -eq 1 ]]; then
+    public_only_explicit=1
+fi
 
 log()
 {
@@ -437,7 +448,7 @@ fi
 
 # Transport when neither --github-https nor --github-ssh was passed:
 # remembered HTTPS, else remembered SSH opt-out, else gh auth → HTTPS.
-if [[ $github_transport_explicit -eq 0 ]]; then
+if [[ $github_transport_explicit -eq 0 && $public_only -eq 0 ]]; then
     if [[ -f "$init_files_github_https_flag" ]]; then
         github_https=1
     elif [[ -f "$init_files_github_ssh_flag" ]]; then
@@ -469,6 +480,8 @@ persist_no_dev_preference()
 
 persist_github_transport_preference()
 {
+    # A public-only host has no GitHub transport to remember (and gh must not be probed).
+    [[ $public_only -eq 0 ]] || return 0
     mkdir -p "$tools_dir" || return 0
     if [[ $github_https -eq 1 ]]; then
         printf '1\n' > "$init_files_github_https_flag" || true
@@ -2905,8 +2918,16 @@ ssh_auth_src="$(init_files_config_ssh_authorized_keys_path 2>/dev/null || true)"
 ssh_hosts_config_src="$(init_files_config_ssh_hosts_config_path 2>/dev/null || true)"
 ssh_github_config_src="$(init_files_config_ssh_github_config_path 2>/dev/null || true)"
 log_section "SSH"
-install_shared_authorized_keys
-install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+if [[ $public_only -eq 1 ]]; then
+    # An overlay clone left from an earlier run must not feed a public-only host.
+    ssh_auth_src=
+    ssh_hosts_config_src=
+    ssh_github_config_src=
+    log "SKIP     shared authorized_keys, hosts and GitHub ssh snippets (public-only install)"
+else
+    install_shared_authorized_keys
+    install_ssh_config_snippet "$ssh_hosts_config_src" "$ssh_hosts_snippet" "shared hosts ssh config"
+fi
 # Optional: a failure here is reported (the function already warned) but must not stop the rest of provisioning (set -e).
 install_git_ssh_snippet || init_files_warn "the optional ssh host snippet step failed; continuing"
 # Drop legacy snippet so Host blocks are not duplicated after rename.
@@ -2914,8 +2935,10 @@ if [[ -f "$ssh_hosts_snippet" && -f "$ssh_hosts_snippet_legacy" ]]; then
     rm -f "$ssh_hosts_snippet_legacy" || true
     log "Removed  legacy ${ssh_hosts_snippet_legacy/#$HOME/~}"
 fi
-install_github_ssh_snippet
-install_agent_ssh_snippet
+if [[ $public_only -eq 0 ]]; then
+    install_github_ssh_snippet
+    install_agent_ssh_snippet
+fi
 ensure_github_known_hosts
 warn_if_github_key_missing
 
