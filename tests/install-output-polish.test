@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Small install-output fixes from #81: apt-first hints on apt hosts, no stale banner label,
 # pipx absence on a --no-dev host is a NOTE.
+# The variables set here are read by code run through eval; the sed patterns are literal.
+# shellcheck disable=SC2034,SC2016
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,9 +31,32 @@ assert_eq 'other hints are untouched' "$hint_mac" "brew install gdb"
 assert_eq 'empty hints stay empty' "$hint_empty" ""
 
 printf '\n=== banner and doctor wording ===\n'
-assert_not_contains 'no stale revision label in the banner' "$(grep -n 'starting on' "${root}/bootstrap_host")" 'key-from-independent'
-doctor_text="$(sed -n '/no host pipx under/,+3p' "${root}/bashrc")"
-assert_contains 'pipx on a --no-dev host is a NOTE' "$(grep -B2 'this is a --no-dev host' "${root}/bashrc")" '_doc_info'
-assert_contains 'pipx on a full host stays a WARN' "$doctor_text" '_doc_warn'
+# Execute the real banner statement with a fixed host name and assert everything it prints.
+banner_stmt="$(sed -n "/^printf 'bootstrap_host starting/p" "${root}/bootstrap_host")"
+init_files_host=testhost
+banner_out="$(eval "$banner_stmt")"
+assert_eq 'the banner is one line with the host and no revision label' "$banner_out" 'bootstrap_host starting on testhost…'
+
+# Execute the real pipx reporting block with the no-dev flag present and absent.
+pipx_block="$(sed -n '/if \[\[ -n "\$wrapper" && -f "\$wrapper" \]\]; then/,/^    fi$/p' "${root}/bashrc")"
+warn=0
+_doc_ok() { printf 'OK %s\n' "$*"; }
+_doc_fail() { printf 'FAIL %s\n' "$*"; }
+_doc_info() { printf 'NOTE %s\n' "$*"; }
+_doc_warn() { printf 'WARN %s\n' "$*"; warn=$((warn + 1)); }
+host_tag() { printf 'testhost'; }
+wrapper=""
+nodev_flag_file="$(mktemp)"
+init_files_no_dev_flag="$nodev_flag_file"
+out_nodev="$(eval "$pipx_block")"
+rm -f "$nodev_flag_file"
+init_files_no_dev_flag="/nonexistent/no-dev.testhost"
+warn=0
+out_full="$(eval "$pipx_block"; echo "warn=$warn")"
+assert_contains 'a --no-dev host gets a NOTE' "$out_nodev" 'NOTE no host pipx'
+assert_not_contains 'a --no-dev host gets no WARN' "$out_nodev" 'WARN'
+assert_contains 'a full host gets a WARN' "$out_full" 'WARN no host pipx'
+assert_contains 'a full host counts the warning' "$out_full" 'warn=1'
+assert_not_contains 'a full host gets no NOTE' "$out_full" 'NOTE'
 
 test_summary
