@@ -39,6 +39,7 @@ Canonical interactive **bash** init for macOS (Darwin 21.6+) and Linux (Ubuntu, 
 | `~/.config/init-files/no-dev.<hostname>` | Presence = **this host** is non-dev (NFS-safe; plain install/refresh keep it) |
 | `~/.config/init-files/github-https.<hostname>` | Presence = **this host** uses GitHub HTTPS (no https→ssh `insteadOf`) |
 | `~/.config/init-files/github-ssh.<hostname>` | Presence = **this host** prefers SSH even when `gh` is logged in |
+| `~/.config/init-files/public-only.<hostname>` | Presence = **this host** was installed with `--public-only` (no GitHub login, SSH key steps or private overlay); see [Credential-free install](#credential-free-install---public-only) |
 | `~/.local/state/init-files/` | Refresh stamp / state (XDG state) |
 | `~/.local/state/bash/` | Per-session history + `history.all` archive — see [shell UX](docs/shell-ux.md) |
 | `docs/shell-ux.md` (in the clone) | Operator guide: history, completion, globs, fzf, `check_tool_versions` |
@@ -113,10 +114,12 @@ chmod +x /tmp/bootstrap_host
 # minimal:  /tmp/bootstrap_host --no-dev
 # preferred SSH key only (GitHub stays HTTPS if gh logged in):  /tmp/bootstrap_host --key-from HOST
 # force GitHub SSH:  /tmp/bootstrap_host --github-ssh
+# no GitHub credentials at all (public repo only):  /tmp/bootstrap_host --public-only --no-dev
 ```
 
 Interactive prompts (when no transport flag / remembered preference):
 
+0. **`Install without GitHub credentials (public repository only)? [y/N]`** — asked first, also when `gh` is already logged in (not asked with `--key-from`, an explicit transport flag, or a remembered choice). `y` is the same as `--public-only`; see [Credential-free install](#credential-free-install---public-only).
 1. **gh auth login (HTTPS)** — recommended; may offer `brew install gh` on modern macOS, then runs `gh auth login`
 2. **SSH — copy preferred key** from a donor host (prompts for `HOST`, e.g. `user@other-host`) — also selects GitHub SSH; if GitHub rejects RSA and a personal ed25519 GitHub key is missing, bootstrap falls back to HTTPS when `gh` can authenticate
 3. **SSH — key already on this machine**
@@ -150,6 +153,37 @@ source ~/.bashrc
 ```
 
 When you change `bootstrap_host` here, update the public raw URL host so curl bootstrap stays current.
+
+### Credential-free install (`--public-only`)
+
+For a host that only needs the shell setup (a server, a service account): no GitHub login, no SSH key copied onto it, no private config overlay.
+
+```bash
+# on the host, or over ssh as one non-interactive command:
+curl -fsSL https://raw.githubusercontent.com/thehcma/init-files/main/bootstrap_host -o /tmp/bootstrap_host
+chmod +x /tmp/bootstrap_host
+/tmp/bootstrap_host --public-only --no-dev     # add --no-dev unless this is a development box
+```
+
+Pass `--public-only` explicitly when unattended: without a flag and without a terminal, `bootstrap_host` falls back to the SSH path (or HTTPS when `gh` is already logged in).
+
+**What it does:** clones `https://github.com/thehcma/init-files.git` anonymously (global and system git config are ignored for that clone, so a configured https→ssh rewrite, credential helper, auth header or askpass cannot turn it into an authenticated or SSH clone), then runs `provision_init_files --public-only`.
+
+**What it skips** (and says so in its output): GitHub login (`gh`), SSH key steps, `--key-from`, the private config overlay, and everything read from the overlay: shared `authorized_keys`, host / GitHub / agent ssh snippets, the LAN host snippet, the overlay's `CLAUDE.md` (the repository's own is used; an existing `~/.claude/CLAUDE.md` link into the overlay is removed), grok config, `bashrc.local`, `default-users.env`, Blumkin links, and private-config probes and update offers. It still adds `github.com` to `~/.ssh/known_hosts`.
+
+**What it still needs.** `git`, `curl` and `tar` are checked before any question is asked. On Linux and Termux the rest of what `provision_init_files` requires is checked next (`gpg`, `vim`, `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen`, `cmp`; macOS gets them from Xcode CLT or the Homebrew offer). Every missing command is reported in one message, with the install command for the detected package manager, before anything on the host changes. `--force` skips the checks that only `provision_init_files` cares about. Making those tools optional for public-only was considered and left as is (see [#78](https://github.com/thehcma/init-files/issues/78)).
+
+**It is remembered per host** in `~/.config/init-files/public-only.<hostname>` (moved with the other per-host preferences when the host label changes). Plain `bootstrap_host`, `provision_init_files` and `refresh_init_files` runs stay public-only: they keep anonymous HTTPS, write no `github-https` / `github-ssh` marker, never ask `gh` for a token and never probe or offer an overlay update. `init_files_doctor` reports the missing overlay, SSH key and transport as `NOTE`, not `WARN`.
+
+**Combining options.** `--public-only` with `--github-https`, `--github-ssh` or `--key-from` is refused.
+
+**Adding credentials later** (no re-clone):
+
+```bash
+~/.local/share/init-files/provision_init_files --github-https    # or --github-ssh; clears the public-only state
+```
+
+Then the overlay and SSH setup run as in a normal install.
 
 ### scp fallback (no curl)
 
@@ -243,6 +277,7 @@ Flags (also accepted by `bootstrap_host` and forwarded to `provision_init_files`
 | `--dev` | Require development tools again; **clears** the saved non-dev preference. |
 | `--github-https` | Use HTTPS for GitHub git (clear https→ssh `insteadOf`). **Persists** for this host (`github-https.<hostname>`). Also auto-selected when `gh` is authenticated and SSH was not remembered. Same flag on `refresh_init_files`. See [Where the flags are available](#where-the-flags-are-available). |
 | `--github-ssh` | Use SSH via `insteadOf`. **Persists** as `github-ssh.<hostname>` so gh auth does not flip the host back to HTTPS. Same flag on `refresh_init_files`. |
+| `--public-only` | Install from the public repository only: no GitHub login, SSH key steps or private overlay. **Persists** as `public-only.<hostname>`. Refused together with `--github-https` / `--github-ssh`; a later `--github-https` / `--github-ssh` clears it. See [Credential-free install](#credential-free-install---public-only). |
 | `--no-iterm` | On macOS, skip merging curated iTerm2 prefs (default: merge when not `-q`). Same flag on `refresh_init_files`. |
 | `--iterm` | Merge curated iTerm2 prefs on macOS (default when not `-q`; kept for compatibility). |
 | `-h` / `--help` | Usage |
@@ -455,6 +490,8 @@ Tests: `tests/net-deadline.test`.
 | Minimal host (no git/python/make/…) | `provision_init_files --no-dev` or `refresh_init_files --no-dev` |
 | Switch full install → non-dev | `refresh_init_files --no-dev` (persists) |
 | Switch non-dev → full install | `refresh_init_files --dev` or `provision_init_files --dev` |
+| No GitHub credentials on this host (server / service account) | `bootstrap_host --public-only --no-dev` (first time) or `provision_init_files --public-only` |
+| Add GitHub credentials to a public-only host | `provision_init_files --github-https` (or `--github-ssh`) |
 | Prefer GitHub HTTPS on this host | `provision_init_files --github-https` or `refresh_init_files --github-https` |
 | Prefer GitHub SSH on this host | `provision_init_files --github-ssh` or `refresh_init_files --github-ssh` |
 | New commits on `main` (bashrc / docs / rules) | `refresh_init_files` (provisions + reloads current shell) |
@@ -775,8 +812,9 @@ Overrides: `INIT_FILES_SSH_KEY` (absolute path), `INIT_FILES_SSH_KEY_BASENAME` (
 | --- | --- |
 | On disk (NFS-safe, per host) | `~/.config/init-files/github-https.<hostname>` — HTTPS preferred |
 | | `~/.config/init-files/github-ssh.<hostname>` — SSH opt-out (wins over gh auto-HTTPS) |
-| `bootstrap_host` | Interactive chooser (default: `gh auth login`); `--github-https` / `--github-ssh`; `--key-from HOST` fetches preferred SSH key only (does not force GitHub SSH) |
-| `./provision_init_files` | `--github-https` / `--github-ssh` (see [install flags](#process-first-time-installation)) |
+| | `~/.config/init-files/public-only.<hostname>` — no GitHub credentials (wins over both; no transport marker is written) |
+| `bootstrap_host` | Interactive chooser (first question: public-only; then `gh auth login`); `--public-only` / `--github-https` / `--github-ssh`; `--key-from HOST` fetches preferred SSH key only (does not force GitHub SSH) |
+| `./provision_init_files` | `--public-only` / `--github-https` / `--github-ssh` (see [install flags](#process-first-time-installation)) |
 | `refresh_init_files` | `--github-https` / `--github-ssh` (same persistence; re-runs `provision_init_files` with the flag) |
 | Auto (no flag file yet) | If `gh auth status` succeeds and `github-ssh.<hostname>` is absent → write `github-https.<hostname>` and use HTTPS |
 
