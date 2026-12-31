@@ -185,13 +185,28 @@ p0=$pass f0=$fail
     claude_with="$(init_files_claude_source CLAUDE.md /clone)"
     assert_contains 'overlay CLAUDE.md used without the flag' "$claude_with" 'config/claude/CLAUDE.md'
     printf '1\n' > "${init_files_config_dir}/public-only.${init_files_host}"
+    # shellcheck disable=SC2034  # read by the eval'd bashrc function
+    init_files_public_only_flag="${init_files_config_dir}/public-only.${init_files_host}"
     assert_eq 'repository CLAUDE.md used on a public-only host' "$(init_files_claude_source CLAUDE.md /clone)" '/clone/claude/CLAUDE.md'
     rc=0; init_files_source_bashrc_local || rc=$?
     assert_eq 'bashrc.local not sourced' "$rc" 1
     rc=0; init_files_source_default_users_env || rc=$?
     assert_eq 'default-users.env not sourced' "$rc" 1
+    mkdir -p "${home4}/.local/share/config/grok" && printf 'x=1\n' > "${home4}/.local/share/config/grok/config.toml"
+    rc=0; init_files_grok_config_link_source >/dev/null || rc=$?
+    assert_eq 'grok link source empty on public-only' "$rc" 1
     rc=0; init_files_grok_config_source >/dev/null || rc=$?
-    assert_eq 'grok config not linked' "$rc" 1
+    assert_eq 'overlay file still recognizable for the write guard' "$rc" 0
+
+    # Git runs for a public-only host never reach gh (no token injection) and never set an auth header.
+    eval "$(sed -n '/^_init_files_git_targets_github()/,/^}/p' "${root}/bashrc")"
+    eval "$(sed -n '/^_init_files_git_https()/,/^}/p' "${root}/bashrc")"
+    gh_probe="${work}/gh-probe"
+    mkdir -p "$gh_probe"
+    printf '#!/usr/bin/env bash\necho called >> "%s/gh-token-asked"\nexit 0\n' "$work" > "$gh_probe/gh"
+    chmod +x "$gh_probe/gh"
+    PATH="${gh_probe}:${PATH}" _init_files_git_https "$(command -v git)" config --global --get nothing.here || true
+    if [[ ! -e "${work}/gh-token-asked" ]]; then pass_case 'public-only git calls do not ask gh for a token'; else fail_case 'public-only git calls do not ask gh for a token'; fi
 
     # _init_files_apply_github_transport must not write the https->ssh rewrite.
     eval "$(sed -n '/^_init_files_apply_github_transport()/,/^}/p' "${root}/bashrc")"
@@ -199,7 +214,6 @@ p0=$pass f0=$fail
     init_tool_git="$(command -v git)"
     # shellcheck disable=SC2034
     init_files_repo='' init_files_repo_https='' init_files_dir=''
-    init_files_public_only_flag="${init_files_config_dir}/public-only.${init_files_host}"
     git config --global 'url.git@github.com:.insteadOf' 'https://github.com/'
     _init_files_apply_github_transport
     assert_eq 'https->ssh rewrite removed' "$(git config --global --get 'url.git@github.com:.insteadof' || true)" ''

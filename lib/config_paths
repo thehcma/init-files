@@ -44,11 +44,18 @@ init_files_claude_source()
 
 # Canonical ~/.grok/config.toml in the private overlay (grok/config.toml).
 # Optional: failure (no output) when the overlay has no such file.
+# The overlay file to LINK ~/.grok/config.toml to: none on a public-only host. Callers that only
+# need to recognize the overlay file (the status-line write guard) use init_files_grok_config_source.
+init_files_grok_config_link_source()
+{
+    ! init_files_public_only_active || return 1
+    init_files_grok_config_source
+}
+
 init_files_grok_config_source()
 {
     local src
     local dir
-    ! init_files_public_only_active || return 1
     src="$(init_files_private_config_dir)/grok/config.toml"
     if [[ ! -f "$src" ]]; then
         return 1
@@ -558,7 +565,7 @@ init_files_link_grok_config()
     # Read by refresh_grok_config and link_grok_config_to_overlay.
     # shellcheck disable=SC2034
     init_files_grok_lock_release_failed=0
-    src="$(init_files_grok_config_source)" || return 0
+    src="$(init_files_grok_config_link_source)" || return 0
     dest="${HOME}/.grok/config.toml"
     backup_dir="${XDG_STATE_HOME:-$HOME/.local/state}/init-files/grok-backup"
     mkdir -p "$(dirname "$dest")" "$backup_dir" || return 3

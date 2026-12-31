@@ -9313,8 +9313,8 @@ _init_files_grok_config_status()
 {
     local grok_src link_target
     grok_src=""
-    if type init_files_grok_config_source > /dev/null 2>&1; then
-        grok_src="$(init_files_grok_config_source 2>/dev/null || true)"
+    if type init_files_grok_config_link_source > /dev/null 2>&1; then
+        grok_src="$(init_files_grok_config_link_source 2>/dev/null || true)"
     fi
     if [[ -z "$grok_src" ]]; then
         if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
@@ -11507,8 +11507,8 @@ EOF
         esac
     done
 
-    if ! type init_files_grok_config_source > /dev/null 2>&1 \
-        || ! src="$(init_files_grok_config_source 2>/dev/null)"; then
+    if ! type init_files_grok_config_link_source > /dev/null 2>&1 \
+        || ! src="$(init_files_grok_config_link_source 2>/dev/null)"; then
         if [[ -L "${HOME}/.grok/config.toml" && ! -e "${HOME}/.grok/config.toml" ]]; then
             printf 'refresh_grok_config: ~/.grok/config.toml is a dangling link; restore grok/config.toml in the private config overlay or remove the link\n' >&2
             return 1
@@ -14986,6 +14986,10 @@ _init_files_maybe_offer_gh_account_switch()
 # Auto-detect persists github-https.<host> so later shells skip `gh auth status`.
 _init_files_is_github_https_host()
 {
+    # Public-only: anonymous HTTPS, decided before any gh probe, and no transport marker is written.
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        return 0
+    fi
     if [[ -f "$init_files_github_https_flag" ]]; then
         return 0
     fi
@@ -15295,6 +15299,12 @@ _init_files_git_https()
     local token gh_bin basic err_file retry_file rc=0 retry_rc=0 gh_target=0 gh_login=""
     _init_files_git_targets_github "$git_bin" "${@:2}" && gh_target=1
     shift
+    if [[ -f "${init_files_public_only_flag:-}" ]]; then
+        # Public-only host: anonymous, config-isolated (no gh token, credential helper or auth header).
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            "$git_bin" -c credential.helper= -c protocol.ssh.allow=never "$@"
+        return $?
+    fi
     gh_bin="$(command -v gh 2>/dev/null || true)"
     if [[ -n "$gh_bin" && -x "$gh_bin" ]]; then
         # Name the account first (stored credentials only, from local config) and take that account's token, so the login reported with the result is the one

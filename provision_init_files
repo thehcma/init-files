@@ -3299,7 +3299,7 @@ link_grok_config_to_overlay()
 {
     local src status backup_path link_rc
 
-    src="$(init_files_grok_config_source 2>/dev/null)" || {
+    src="$(init_files_grok_config_link_source 2>/dev/null)" || {
         log "Skip grok config.toml: no grok/config.toml in the private config overlay"
         return 0
     }
