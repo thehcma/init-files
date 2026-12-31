@@ -981,12 +981,17 @@ init_files_try_clone_private_config()
 
 # Source init-files/default-users.env from the config clone when present.
 # Returns 0 when the file exists and is sourced (even if INIT_FILES_DEFAULT_USERS
-# stays empty); 1 when the file is missing.
+# stays empty); 1 when the file is missing. A public-only host has no overlay, so it reads the
+# host-local ~/.config/init-files/default-users.env instead (same format; without it there is no
+# alt-user badge).
 init_files_source_default_users_env()
 {
     local env_file
-    ! init_files_public_only_active || return 1
-    env_file="$(init_files_config_default_users_env)"
+    if init_files_public_only_active; then
+        env_file="${init_files_config_dir:-${XDG_CONFIG_HOME:-$HOME/.config}/init-files}/default-users.env"
+    else
+        env_file="$(init_files_config_default_users_env)"
+    fi
     [[ -f "$env_file" ]] || return 1
     # shellcheck disable=SC1090
     . "$env_file"

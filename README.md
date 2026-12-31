@@ -169,17 +169,26 @@ Pass `--public-only` explicitly when unattended: without a flag and without a te
 
 **What it does:** clones `https://github.com/thehcma/init-files.git` anonymously (global and system git config are ignored for that clone, so a configured https→ssh rewrite, credential helper, auth header or askpass cannot turn it into an authenticated or SSH clone), then runs `provision_init_files --public-only`.
 
-**What it skips** (and says so in its output): GitHub login (`gh`), SSH key steps, `--key-from`, the private config overlay, and everything read from the overlay: shared `authorized_keys`, host / GitHub / agent ssh snippets, the LAN host snippet, the overlay's `CLAUDE.md` (the repository's own is used; an existing `~/.claude/CLAUDE.md` link into the overlay is removed), grok config, `bashrc.local`, `default-users.env`, Blumkin links, and private-config probes and update offers. It still adds `github.com` to `~/.ssh/known_hosts`.
+**What it skips** (and says so in its output): GitHub login (`gh`), SSH key steps, `--key-from`, the private config overlay, and everything read from the overlay: shared `authorized_keys`, host / GitHub / agent ssh snippets, the LAN host snippet, the overlay's `CLAUDE.md` (the repository's own is used; an existing `~/.claude/CLAUDE.md` link into the overlay is removed), grok config, `bashrc.local`, the overlay's `default-users.env` (a host-local one is read instead, see below), Blumkin links, and private-config probes and update offers. It still adds `github.com` to `~/.ssh/known_hosts`.
 
-**What it still needs.** `git`, `curl` and `tar` are checked before any question is asked. On Linux and Termux the rest of what `provision_init_files` requires is checked next (`gpg`, `vim`, `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen`, `cmp`; macOS gets them from Xcode CLT or the Homebrew offer). Every missing command is reported in one message, with the install command for the detected package manager, before anything on the host changes. `--force` skips the checks that only `provision_init_files` cares about. Making those tools optional for public-only was considered and left as is (see [#78](https://github.com/thehcma/init-files/issues/78)).
+**What it still needs.** `git`, `curl` and `tar` are checked before any question is asked. On Linux and Termux the rest of what `provision_init_files` requires is checked next (`gpg`, `vim`, `ssh`, `ssh-add`, `ssh-agent`, `ssh-keygen`, `cmp`; macOS gets them from Xcode CLT or the Homebrew offer). Each check reports all of its own missing commands in one message, with the install command for the detected package manager, before anything on the host changes. If `git`, `curl` or `tar` is missing, that is reported first; the second check (the rest) runs on the next try. `--force` skips the checks that only `provision_init_files` cares about. Making those tools optional for public-only was considered and left as is (see [#78](https://github.com/thehcma/init-files/issues/78)).
 
 **It is remembered per host** in `~/.config/init-files/public-only.<hostname>` (moved with the other per-host preferences when the host label changes). Plain `bootstrap_host`, `provision_init_files` and `refresh_init_files` runs stay public-only: they keep anonymous HTTPS, write no `github-https` / `github-ssh` marker, never ask `gh` for a token and never probe or offer an overlay update. `init_files_doctor` reports the missing overlay, SSH key and transport as `NOTE`, not `WARN`.
 
-**Combining options.** `--public-only` with `--github-https`, `--github-ssh` or `--key-from` is refused.
-
-**Adding credentials later** (no re-clone):
+**The alt-user badge.** The yellow-on-red badge for a login that is not one of your usual users needs an allowlist, normally from the overlay's `default-users.env`. A public-only host has no overlay, so it reads the host-local `~/.config/init-files/default-users.env` instead (same format); without it there is no badge. For example, to highlight any login but `hcma`:
 
 ```bash
+printf 'INIT_FILES_DEFAULT_USERS=hcma\n' > ~/.config/init-files/default-users.env
+```
+
+(`INIT_FILES_DEFAULT_USERS` set in the environment still wins.)
+
+**Combining options.** `--public-only` with `--github-https`, `--github-ssh` or `--key-from` is refused.
+
+**Adding credentials later** (no re-clone). Provision does not log in for you, so have the credential ready first: install and log in `gh` (`gh auth login`) for HTTPS, or copy a GitHub-registered SSH key onto the host and load it (`cache_ssh`) for SSH. Without one, `provision_init_files --github-https` warns and continues, and the host is no longer public-only but cannot reach the overlay either.
+
+```bash
+gh auth login                                                    # HTTPS; or put an SSH key in place for --github-ssh
 ~/.local/share/init-files/provision_init_files --github-https    # or --github-ssh; clears the public-only state
 ```
 
@@ -469,7 +478,7 @@ Tests: `tests/net-deadline.test`.
 | `init_files_no_dev_flag` | `~/.config/init-files/no-dev.<hostname>` (presence = this host is non-dev) |
 | `init_files_github_https_flag` | `~/.config/init-files/github-https.<hostname>` (presence = GitHub HTTPS on this host) |
 | `init_files_github_ssh_flag` | `~/.config/init-files/github-ssh.<hostname>` (presence = force SSH despite gh auth) |
-| `INIT_FILES_DEFAULT_USERS` | Space-separated quiet-prompt allowlist. **Default:** from `~/.local/share/config/init-files/default-users.env` when config clone present; otherwise unset (no alt-user badge). |
+| `INIT_FILES_DEFAULT_USERS` | Space-separated quiet-prompt allowlist. **Default:** from `~/.local/share/config/init-files/default-users.env` when config clone present (a public-only host reads `~/.config/init-files/default-users.env` instead); otherwise unset (no alt-user badge). |
 | Private `bashrc.local` | Optional personal aliases/helpers from `~/.local/share/config/init-files/bashrc.local` (sourced after public aliases). |
 | `INIT_FILES_DEFAULT_USER` | Legacy singular: **merged** into the allowlist (does not replace). Prefer `INIT_FILES_DEFAULT_USERS` for a full override. |
 | `INIT_FILES_ALT_USER` | Set by bashrc when `$USER` is not allowlisted (starship reads this; do not set by hand) |
@@ -491,7 +500,7 @@ Tests: `tests/net-deadline.test`.
 | Switch full install → non-dev | `refresh_init_files --no-dev` (persists) |
 | Switch non-dev → full install | `refresh_init_files --dev` or `provision_init_files --dev` |
 | No GitHub credentials on this host (server / service account) | `bootstrap_host --public-only --no-dev` (first time) or `provision_init_files --public-only` |
-| Add GitHub credentials to a public-only host | `provision_init_files --github-https` (or `--github-ssh`) |
+| Add GitHub credentials to a public-only host | log in first (`gh auth login`, or an SSH key + `cache_ssh`), then `provision_init_files --github-https` (or `--github-ssh`) |
 | Prefer GitHub HTTPS on this host | `provision_init_files --github-https` or `refresh_init_files --github-https` |
 | Prefer GitHub SSH on this host | `provision_init_files --github-ssh` or `refresh_init_files --github-ssh` |
 | New commits on `main` (bashrc / docs / rules) | `refresh_init_files` (provisions + reloads current shell) |
