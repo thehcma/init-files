@@ -54,6 +54,12 @@ init_files_no_dev_flag="/nonexistent/no-dev.testhost"
 warn=0
 out_full="$(eval "$pipx_block"; echo "warn=$warn")"
 assert_contains 'a --no-dev host gets a NOTE' "$out_nodev" 'NOTE no host pipx'
+# A host whose no-dev marker is still a legacy one: only the migration-aware helper sees it.
+# shellcheck disable=SC2329  # called by the eval'd doctor block
+_init_files_is_no_dev_host() { return 0; }
+out_legacy="$(eval "$pipx_block")"
+unset -f _init_files_is_no_dev_host
+assert_contains 'a legacy no-dev marker also gets the NOTE' "$out_legacy" 'NOTE no host pipx'
 assert_not_contains 'a --no-dev host gets no WARN' "$out_nodev" 'WARN'
 assert_contains 'a full host gets a WARN' "$out_full" 'WARN no host pipx'
 assert_contains 'a full host counts the warning' "$out_full" 'warn=1'

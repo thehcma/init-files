@@ -7542,7 +7542,9 @@ function init_files_doctor()
             _doc_ok "pipx wrapper $wrapper"
         fi
     else
-        if [[ -f "${init_files_no_dev_flag:-}" ]]; then
+        # The migration-aware check: a legacy unscoped/state no-dev marker counts too.
+        if { type _init_files_is_no_dev_host > /dev/null 2>&1 && _init_files_is_no_dev_host; } \
+            || [[ -f "${init_files_no_dev_flag:-}" ]]; then
             _doc_info "no host pipx under ~/.local/opt/pipx/$(host_tag 2>/dev/null || echo '?') (optional; this is a --no-dev host)"
         else
             _doc_warn "no host pipx under ~/.local/opt/pipx/$(host_tag 2>/dev/null || echo '?') (optional)"
