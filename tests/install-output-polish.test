@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Small install-output fixes from #81: apt-first hints on apt hosts, no stale banner label,
+# pipx absence on a --no-dev host is a NOTE.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+printf '\n=== apt-first install hints ===\n'
+eval "$(sed -n '/^init_files_order_linux_hints()/,/^}/p' "${root}/provision_init_files")"
+hint_git="sudo dnf install git   # or: sudo apt install git"
+hint_gpg="sudo dnf install gnupg2   # or: sudo apt install gnupg"
+hint_fzf="sudo apt install fzf   # or: sudo dnf install fzf"
+hint_mac="brew install gdb"
+hint_empty=""
+init_files_order_linux_hints dnf
+assert_eq 'dnf hosts keep the dnf-first hints' "$hint_git" "sudo dnf install git   # or: sudo apt install git"
+init_files_order_linux_hints apt
+assert_eq 'apt first on an apt host' "$hint_git" "sudo apt install git   # or: sudo dnf install git"
+assert_eq 'package names differ per manager' "$hint_gpg" "sudo apt install gnupg   # or: sudo dnf install gnupg2"
+assert_eq 'already apt-first hints are untouched' "$hint_fzf" "sudo apt install fzf   # or: sudo dnf install fzf"
+assert_eq 'other hints are untouched' "$hint_mac" "brew install gdb"
+assert_eq 'empty hints stay empty' "$hint_empty" ""
+
+printf '\n=== banner and doctor wording ===\n'
+assert_not_contains 'no stale revision label in the banner' "$(grep -n 'starting on' "${root}/bootstrap_host")" 'key-from-independent'
+doctor_text="$(sed -n '/no host pipx under/,+3p' "${root}/bashrc")"
+assert_contains 'pipx on a --no-dev host is a NOTE' "$(grep -B2 'this is a --no-dev host' "${root}/bashrc")" '_doc_info'
+assert_contains 'pipx on a full host stays a WARN' "$doctor_text" '_doc_warn'
+
+test_summary

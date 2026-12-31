@@ -7542,7 +7542,11 @@ function init_files_doctor()
             _doc_ok "pipx wrapper $wrapper"
         fi
     else
-        _doc_warn "no host pipx under ~/.local/opt/pipx/$(host_tag 2>/dev/null || echo '?') (optional)"
+        if [[ -f "${init_files_no_dev_flag:-}" ]]; then
+            _doc_info "no host pipx under ~/.local/opt/pipx/$(host_tag 2>/dev/null || echo '?') (optional; this is a --no-dev host)"
+        else
+            _doc_warn "no host pipx under ~/.local/opt/pipx/$(host_tag 2>/dev/null || echo '?') (optional)"
+        fi
     fi
 
     # 7) OS tier
