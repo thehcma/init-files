@@ -129,8 +129,9 @@ Usage: bootstrap_host [-f|--force] [-q|--quiet] [--no-dev|--dev]
 
   --public-only
                 install from the public repository only: anonymous HTTPS clone,
-                no gh login, no SSH key steps, no private config overlay (needs
-                only git, curl and tar). Prints what it skipped. Remembered per
+                no gh login, no SSH key steps, no private config overlay (still
+                needs what provision_init_files requires: git, curl, tar, gpg,
+                vim, ssh tools, cmp; missing ones are listed up front). Prints what it skipped. Remembered per
                 host; a later run with --github-https / --github-ssh adds the
                 credentials and overlay in place, without re-cloning. Interactive
                 runs offer it first. Conflicts with --key-from.
@@ -635,36 +636,62 @@ if [[ $dev_mode_explicit -eq 0 && -f "$init_files_no_dev_flag" ]]; then
     no_dev=1
 fi
 
+# Package that provides COMMAND for package manager MGR (apt dnf yum pacman apk pkg).
+prereq_package_for()
+{
+    local cmd="$1" mgr="$2"
+    case "$cmd" in
+        ssh|ssh-keyscan|ssh-add|ssh-agent|ssh-keygen|scp)
+            case "$mgr" in
+                apt) printf 'openssh-client' ;;
+                dnf|yum) printf 'openssh-clients' ;;
+                *) printf 'openssh' ;;
+            esac
+            ;;
+        gpg) case "$mgr" in dnf|yum) printf 'gnupg2' ;; *) printf 'gnupg' ;; esac ;;
+        vim) case "$mgr" in dnf|yum) printf 'vim-enhanced' ;; *) printf 'vim' ;; esac ;;
+        cmp) printf 'diffutils' ;;
+        *) printf '%s' "$cmd" ;;
+    esac
+}
+
 # Package-install command for the missing commands, by detected package manager.
-# ssh / ssh-keyscan / scp all come from the OpenSSH client package.
 prereq_install_hint()
 {
-    local cmd pkg
+    local cmd pkg mgr verb
     local pkgs=()
-    for cmd in "$@"; do
-        case "$cmd" in
-            ssh|ssh-keyscan|ssh-add|ssh-agent|scp) pkg=openssh-client ;;
-            *) pkg="$cmd" ;;
-        esac
-        case " ${pkgs[*]:-} " in *" $pkg "*) ;; *) pkgs+=("$pkg") ;; esac
-    done
     if [[ "${OSTYPE:-}" == darwin* ]]; then
         printf 'xcode-select --install'
+        return 0
     elif [[ "${OSTYPE:-}" == linux-android* ]]; then
-        printf 'pkg install %s' "${pkgs[*]//openssh-client/openssh}"
+        mgr=pkg
     elif command -v apt-get >/dev/null 2>&1; then
-        printf 'sudo apt-get update && sudo apt-get install -y %s' "${pkgs[*]}"
+        mgr=apt
     elif command -v dnf >/dev/null 2>&1; then
-        printf 'sudo dnf install -y %s' "${pkgs[*]//openssh-client/openssh-clients}"
+        mgr=dnf
     elif command -v yum >/dev/null 2>&1; then
-        printf 'sudo yum install -y %s' "${pkgs[*]//openssh-client/openssh-clients}"
+        mgr=yum
     elif command -v pacman >/dev/null 2>&1; then
-        printf 'sudo pacman -S %s' "${pkgs[*]//openssh-client/openssh}"
+        mgr=pacman
     elif command -v apk >/dev/null 2>&1; then
-        printf 'sudo apk add %s' "${pkgs[*]}"
+        mgr=apk
     else
-        printf 'install: %s' "${pkgs[*]}"
+        printf 'install: %s' "$*"
+        return 0
     fi
+    for cmd in "$@"; do
+        pkg="$(prereq_package_for "$cmd" "$mgr")"
+        case " ${pkgs[*]:-} " in *" $pkg "*) ;; *) pkgs+=("$pkg") ;; esac
+    done
+    case "$mgr" in
+        apt) verb='sudo apt-get update && sudo apt-get install -y' ;;
+        dnf) verb='sudo dnf install -y' ;;
+        yum) verb='sudo yum install -y' ;;
+        pacman) verb='sudo pacman -S' ;;
+        apk) verb='sudo apk add' ;;
+        *) verb='pkg install' ;;
+    esac
+    printf '%s %s' "$verb" "${pkgs[*]}"
 }
 
 # Report every missing command in one message, before anything changes the host.
@@ -685,13 +712,23 @@ EOF
     exit 1
 }
 
-# Commands the chosen path needs; the ssh tools only when SSH can be involved.
-bootstrap_prerequisites()
+# What every path needs to fetch and unpack the clone; checked before any question is asked.
+bootstrap_prerequisites_base()
+{
+    check_prerequisites git curl tar
+}
+
+# The rest, once the path is chosen. provision_init_files requires these even with --no-dev
+# (they are not dev tools); macOS gets them from Xcode CLT or offers Homebrew, so only the
+# other platforms are checked here. ssh-keyscan / scp only when SSH is involved.
+bootstrap_prerequisites_path()
 {
     local need=(git curl tar)
+    if [[ "${OSTYPE:-}" != darwin* ]]; then
+        need+=(gpg vim ssh ssh-add ssh-agent ssh-keygen cmp)
+    fi
     if [[ $public_only -eq 0 && ( -n "$key_from_host" || $github_https -eq 0 ) ]]; then
-        need+=(ssh ssh-keyscan)
-        [[ -z "$key_from_host" ]] || need+=(scp)
+        need+=(ssh ssh-add ssh-agent ssh-keygen ssh-keyscan scp)
     fi
     check_prerequisites "${need[@]}"
 }
@@ -1542,16 +1579,17 @@ EOF
 printf 'bootstrap_host (%s) starting on %s…\n' \
     "key-from-independent-2026-08-06" "${init_files_host}"
 
-resolve_bootstrap_ssh_keys
+# git, curl and tar first: nothing below (questions, key resolution, clone) works without them.
+bootstrap_prerequisites_base
 
-# Decide the path first (this also loads a remembered public-only mode): it fixes
-# which commands are needed, and nothing on the host changes until every one of
-# them is present.
+# Decide the path (this also loads a remembered public-only mode), then check the
+# rest. Nothing on the host changes until every command is present.
 choose_github_transport
 if [[ $public_only -eq 1 && -n "$key_from_host" ]]; then
     die "--key-from needs credentials; this is a public-only install (drop --key-from, or upgrade first: bootstrap_host --github-https)"
 fi
-bootstrap_prerequisites
+bootstrap_prerequisites_path
+[[ $public_only -eq 1 ]] || resolve_bootstrap_ssh_keys
 
 # Preferred SSH key fetch is independent of GitHub transport (HTTPS vs SSH).
 if [[ -n "$key_from_host" ]]; then

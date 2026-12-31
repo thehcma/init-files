@@ -13,6 +13,10 @@ test_init
 root="$(cd "${script_dir}/.." && pwd)"
 readonly root
 
+# A caller's XDG / git config paths must not leak into the child scripts.
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+export GIT_CONFIG_NOSYSTEM=1
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -25,7 +29,8 @@ cat > "$src/provision_init_files" <<'EOF'
 printf '%s\n' "$*" > "${HOME}/provision-args"
 EOF
 chmod +x "$src/provision_init_files"
-git -C "$src" init -q -b main
+git -C "$src" init -q
+git -C "$src" symbolic-ref HEAD refs/heads/main
 git -C "$src" add -A
 git -C "$src" -c user.email=t@example.invalid -c user.name=t commit -qm init
 
@@ -35,6 +40,11 @@ mkdir -p "$home"
 # Fake gh that fails loudly if the public-only path ever calls it.
 bin="${work}/bin"
 mkdir -p "$bin"
+# The commands the preflight / provision require, so the result does not depend on the host.
+for c in gpg vim ssh ssh-add ssh-agent ssh-keygen ssh-keyscan scp cmp; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$bin/$c"
+    chmod +x "$bin/$c"
+done
 printf '#!/usr/bin/env bash\necho gh-was-called >> "%s/gh-called"\nexit 1\n' "$work" > "$bin/gh"
 chmod +x "$bin/gh"
 out="$(HOME="$home" PATH="${bin}:${PATH}" INIT_FILES_REPO_HTTPS="$src" \
@@ -101,6 +111,10 @@ for c in ssh-keyscan curl vim; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/net-called"\nexit 1\n' "$c" "$work" > "$stubs/$c"
     chmod +x "$stubs/$c"
 done
+for c in gpg ssh ssh-add ssh-agent ssh-keygen scp cmp; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/$c"
+    chmod +x "$stubs/$c"
+done
 printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/gh"
 chmod +x "$stubs/gh"
 
@@ -113,7 +127,9 @@ printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVERLAYKEYOVERLAYKEYOVERLAYKEYOVERL
 rc=0
 prov_env=(HOME="$home3" XDG_CONFIG_HOME="${home3}/.config" XDG_STATE_HOME="${home3}/.local/state" XDG_DATA_HOME="${home3}/.local/share" PATH="${stubs}:${PATH}")
 out="$(env "${prov_env[@]}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
-assert_eq 'does not ask for the overlay' "$(grep -c 'private config overlay not ready' <<<"$out" || true)" 0
+assert_eq 'provisioning succeeds' "$rc" 0
+if [[ -L "${home3}/.bashrc" ]]; then pass_case 'links ~/.bashrc'; else printf '%s\n' "$out" >&2; fail_case 'links ~/.bashrc'; fi
+assert_eq 'never mentions the overlay' "$(grep -ci 'private config overlay' <<<"$out" || true)" 0
 flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"
 if [[ -n "$flag" ]]; then pass_case 'remembers public-only for this host'; else printf '%s\n' "$out" >&2; fail_case 'remembers public-only for this host'; fi
 if ! { find "${home3}/.config/init-files" \( -name 'github-https.*' -o -name 'github-ssh.*' \) 2>/dev/null || true; } | grep -q .; then
