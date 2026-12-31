@@ -99,7 +99,7 @@ _init_files_migrate_bonjour_scoped_files()
 
     for local_host in "${legacy_hosts[@]}"; do
         pref_stuck=0
-        for prefix in no-dev github-https github-ssh fancy-prompt ssh-snippet-src tools; do
+        for prefix in no-dev github-https github-ssh public-only fancy-prompt ssh-snippet-src tools; do
             src="$tools_dir/${prefix}.${local_host}"
             dest="$tools_dir/${prefix}.${init_files_host}"
             if [[ -e "$src" && ! -e "$dest" ]]; then
@@ -3239,11 +3239,22 @@ backup_existing_claude_file()
 
 link_claude_files_to_repo()
 {
-    local name src dest current
+    local name src dest current overlay_dir
 
     for name in "${claude_tracked_files[@]}"; do
         src="$(init_files_claude_source "$name" "$repo_dir")"
         dest="${HOME}/.claude/$name"
+
+        # Switching to public-only (shared home, downgrade): drop a link that still points into the
+        # private overlay, so Claude does not keep reading it even when this clone has no fallback file.
+        if [[ $public_only -eq 1 && -L "$dest" ]]; then
+            current=$(readlink "$dest" 2>/dev/null || true)
+            overlay_dir="$(init_files_private_config_dir 2>/dev/null || true)"
+            if [[ -n "$overlay_dir" && "$current" == "$overlay_dir"/* ]]; then
+                rm -f "$dest" || return 1
+                log "Removed  ~/.claude/$name (was linked into the private overlay: $current; public-only install)"
+            fi
+        fi
 
         if [[ ! -f "$src" ]]; then
             log "Skip claude $name: missing $src"
@@ -3607,6 +3618,8 @@ maybe_link_shell_completions()
 maybe_link_blumkin_config()
 {
     [[ $quiet -eq 1 ]] && return 0
+    # Personal-profile files come from the private overlay; a public-only host takes none of them.
+    [[ $public_only -eq 0 ]] || return 0
     type init_files_blumkin_config_link_all > /dev/null 2>&1 || return 0
     type init_files_private_config_present > /dev/null 2>&1 || return 0
     init_files_private_config_present || return 0

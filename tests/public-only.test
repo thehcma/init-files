@@ -144,6 +144,11 @@ rc=0
 prov_env=(HOME="$home3" XDG_CONFIG_HOME="${home3}/.config" XDG_STATE_HOME="${home3}/.local/state" XDG_DATA_HOME="${home3}/.local/share" PATH="${stubs}:${PATH}")
 out="$(env "${prov_env[@]}" bash "${root}/provision_init_files" --public-only --no-dev -q </dev/null 2>&1)" || rc=$?
 assert_eq 'provisioning succeeds' "$rc" 0
+claude_target="$(readlink "$home3/.claude/CLAUDE.md" 2>/dev/null || true)"
+case "$claude_target" in
+    "$home3"/.local/share/config/*) fail_case 'CLAUDE.md link into the overlay is dropped' ;;
+    *) pass_case 'CLAUDE.md link into the overlay is dropped' ;;
+esac
 if [[ -L "${home3}/.bashrc" ]]; then pass_case 'links ~/.bashrc'; else printf '%s\n' "$out" >&2; fail_case 'links ~/.bashrc'; fi
 assert_eq 'never mentions the overlay' "$(grep -ci 'private config overlay' <<<"$out" || true)" 0
 flag="$(find "${home3}/.config/init-files" -name 'public-only.*' 2>/dev/null | head -1 || true)"

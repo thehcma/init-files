@@ -9451,7 +9451,7 @@ _init_files_deploy_drift_reasons()
         fi
     fi
 
-    if type init_files_blumkin_config_drift > /dev/null 2>&1; then
+    if [[ ! -f "${init_files_public_only_flag:-}" ]] && type init_files_blumkin_config_drift > /dev/null 2>&1; then
         init_files_blumkin_config_drift
     fi
 }
@@ -15302,6 +15302,7 @@ _init_files_git_https()
     if [[ -f "${init_files_public_only_flag:-}" ]]; then
         # Public-only host: anonymous, config-isolated (no gh token, credential helper or auth header).
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            GIT_ASKPASS=false SSH_ASKPASS=false \
             "$git_bin" -c credential.helper= -c protocol.ssh.allow=never "$@"
         return $?
     fi
