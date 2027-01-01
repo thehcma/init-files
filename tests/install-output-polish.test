@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Small install-output fixes from #81: apt-first hints on apt hosts, no stale banner label,
+# pipx absence on a --no-dev host is a NOTE.
+# The variables set here are read by code run through eval; the sed patterns are literal.
+# shellcheck disable=SC2034,SC2016
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+printf '\n=== apt-first install hints ===\n'
+eval "$(sed -n '/^init_files_order_linux_hints()/,/^}/p' "${root}/provision_init_files")"
+hint_git="sudo dnf install git   # or: sudo apt install git"
+hint_gpg="sudo dnf install gnupg2   # or: sudo apt install gnupg"
+hint_fzf="sudo apt install fzf   # or: sudo dnf install fzf"
+hint_mac="brew install gdb"
+hint_empty=""
+init_files_order_linux_hints dnf
+assert_eq 'dnf hosts keep the dnf-first hints' "$hint_git" "sudo dnf install git   # or: sudo apt install git"
+init_files_order_linux_hints apt
+assert_eq 'apt first on an apt host' "$hint_git" "sudo apt install git   # or: sudo dnf install git"
+assert_eq 'package names differ per manager' "$hint_gpg" "sudo apt install gnupg   # or: sudo dnf install gnupg2"
+assert_eq 'already apt-first hints are untouched' "$hint_fzf" "sudo apt install fzf   # or: sudo dnf install fzf"
+assert_eq 'other hints are untouched' "$hint_mac" "brew install gdb"
+assert_eq 'empty hints stay empty' "$hint_empty" ""
+
+printf '\n=== banner and doctor wording ===\n'
+# Execute the real banner statement with a fixed host name and assert everything it prints.
+banner_stmt="$(sed -n "/^printf 'bootstrap_host starting/p" "${root}/bootstrap_host")"
+init_files_host=testhost
+banner_out="$(eval "$banner_stmt")"
+assert_eq 'the banner is one line with the host and no revision label' "$banner_out" 'bootstrap_host starting on testhost…'
+
+# Execute the real pipx reporting block with the no-dev flag present and absent.
+pipx_block="$(sed -n '/if \[\[ -n "\$wrapper" && -f "\$wrapper" \]\]; then/,/^    fi$/p' "${root}/bashrc")"
+warn=0
+_doc_ok() { printf 'OK %s\n' "$*"; }
+_doc_fail() { printf 'FAIL %s\n' "$*"; }
+_doc_info() { printf 'NOTE %s\n' "$*"; }
+_doc_warn() { printf 'WARN %s\n' "$*"; warn=$((warn + 1)); }
+host_tag() { printf 'testhost'; }
+wrapper=""
+nodev_flag_file="$(mktemp)"
+init_files_no_dev_flag="$nodev_flag_file"
+out_nodev="$(eval "$pipx_block")"
+rm -f "$nodev_flag_file"
+init_files_no_dev_flag="/nonexistent/no-dev.testhost"
+warn=0
+out_full="$(eval "$pipx_block"; echo "warn=$warn")"
+assert_contains 'a --no-dev host gets a NOTE' "$out_nodev" 'NOTE no host pipx'
+# A host whose no-dev marker is still a legacy one: only the migration-aware helper sees it.
+# shellcheck disable=SC2329  # called by the eval'd doctor block
+_init_files_is_no_dev_host() { return 0; }
+out_legacy="$(eval "$pipx_block")"
+unset -f _init_files_is_no_dev_host
+assert_contains 'a legacy no-dev marker also gets the NOTE' "$out_legacy" 'NOTE no host pipx'
+assert_not_contains 'a --no-dev host gets no WARN' "$out_nodev" 'WARN'
+assert_contains 'a full host gets a WARN' "$out_full" 'WARN no host pipx'
+assert_contains 'a full host counts the warning' "$out_full" 'warn=1'
+assert_not_contains 'a full host gets no NOTE' "$out_full" 'NOTE'
+
+test_summary

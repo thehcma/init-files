@@ -1227,6 +1227,27 @@ else
     hint_litra=""
 fi
 
+# On an apt host (Debian / Ubuntu) show the apt command first: the hints above are written dnf-first.
+# $1 = apt or dnf. Rewrites every "sudo dnf install X   # or: sudo apt install Y" hint_* variable.
+init_files_order_linux_hints()
+{
+    local want="${1:-}" var val dnf_pkg apt_pkg
+    local re='^sudo dnf install ([^[:space:]]+) +# or: sudo apt install ([^[:space:]]+)$'
+
+    [[ "$want" == apt ]] || return 0
+    for var in ${!hint_@}; do
+        val="${!var}"
+        if [[ "$val" =~ $re ]]; then
+            dnf_pkg="${BASH_REMATCH[1]}"
+            apt_pkg="${BASH_REMATCH[2]}"
+            printf -v "$var" '%s' "sudo apt install ${apt_pkg}   # or: sudo dnf install ${dnf_pkg}"
+        fi
+    done
+}
+if command -v apt-get > /dev/null 2>&1 && ! command -v dnf > /dev/null 2>&1; then
+    init_files_order_linux_hints apt
+fi
+
 # True when a Homebrew formula is linked/installed — path check only.
 # Never use `brew list` here: it walks Cellar (can hang for minutes on large
 # formulae like bash-completion@2) and blocks interactive check_tool_versions.

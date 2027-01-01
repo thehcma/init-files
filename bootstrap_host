@@ -1604,8 +1604,7 @@ EOF
 
 # --- main --------------------------------------------------------------------
 
-printf 'bootstrap_host (%s) starting on %s…\n' \
-    "key-from-independent-2026-08-06" "${init_files_host}"
+printf 'bootstrap_host starting on %s…\n' "${init_files_host}"
 
 # git, curl and tar first: nothing below (questions, key resolution, clone) works without them.
 bootstrap_prerequisites_base
