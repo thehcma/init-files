@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# pipx_binary_usable and pipx_metadata_version when init_tool_python3 is unset
+# (e.g. non-interactive snapshot shells that capture bashrc functions without
+# unexported init_tool_* variables).
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+eval "$(sed -n '/^function pipx_binary_usable()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^function pipx_metadata_version()/,/^}/p' "${root}/bashrc")"
+eval "$(sed -n '/^function python3_meets_minimum()/,/^}/p' "${root}/bashrc")"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+mkdir -p "${work}/bin" "${work}/site"
+
+# Baked wrapper that works regardless of init_tool_python3.
+cat > "${work}/bin/pipx-baked" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == --version ]] && printf '1.21.7\n'
+EOF
+chmod +x "${work}/bin/pipx-baked"
+
+# Legacy wrapper that requires init_tool_python3.
+cat > "${work}/bin/pipx-stale" <<'EOF'
+#!/usr/bin/env bash
+exec env -u PIP_PREFIX "$init_tool_python3" -m pipx "$@"
+EOF
+chmod +x "${work}/bin/pipx-stale"
+
+# Broken wrapper whose baked interpreter is missing.
+cat > "${work}/bin/pipx-broken" <<'EOF'
+#!/usr/bin/env bash
+exec /nonexistent/python3 -m pipx "$@"
+EOF
+chmod +x "${work}/bin/pipx-broken"
+
+# Fake old python3 (3.9) for minimum-version gate check.
+cat > "${work}/py39" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-c"* ]]; then printf '3.9\n'; exit 0; fi
+if [[ "$*" == *"--version"* ]]; then printf 'Python 3.9.0\n'; exit 0; fi
+exit 1
+EOF
+chmod +x "${work}/py39"
+
+unset init_tool_python3
+
+if pipx_metadata_version "${work}/site" >/dev/null 2>&1; then
+    fail_case 'pipx_metadata_version returns non-zero when init_tool_python3 is unset'
+else
+    pass_case 'pipx_metadata_version returns non-zero when init_tool_python3 is unset'
+fi
+
+if pipx_binary_usable "${work}/bin/pipx-baked"; then
+    pass_case 'baked pipx wrapper is usable when init_tool_python3 is unset'
+else
+    fail_case 'baked pipx wrapper is usable when init_tool_python3 is unset'
+fi
+
+if pipx_binary_usable "${work}/bin/pipx-stale"; then
+    fail_case 'stale pipx wrapper is rejected when init_tool_python3 is unset'
+else
+    pass_case 'stale pipx wrapper is rejected when init_tool_python3 is unset'
+fi
+
+if pipx_binary_usable "${work}/bin/pipx-broken"; then
+    fail_case 'broken pipx wrapper is rejected when init_tool_python3 is unset'
+else
+    pass_case 'broken pipx wrapper is rejected when init_tool_python3 is unset'
+fi
+
+# When init_tool_python3 IS set and below minimum, keep rejecting.
+# shellcheck disable=SC2034
+init_tool_python3="${work}/py39"
+if pipx_binary_usable "${work}/bin/pipx-baked"; then
+    fail_case 'pipx wrapper is still rejected when init_tool_python3 is below 3.10'
+else
+    pass_case 'pipx wrapper is still rejected when init_tool_python3 is below 3.10'
+fi
+
+test_summary

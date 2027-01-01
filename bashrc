@@ -8205,7 +8205,9 @@ function pipx_binary_usable()
         return 0
     fi
 
-    if ! python3_meets_minimum; then
+    # Gate on the minimum only when an interpreter is known; a baked wrapper carries its own,
+    # and a legacy one that needs init_tool_python3 fails the --version run below.
+    if [[ -n "${init_tool_python3:-}" ]] && ! python3_meets_minimum; then
         return 1
     fi
 
@@ -8349,6 +8351,8 @@ function pipx_metadata_version()
 
     site_dir="${1:-$(pipx_host_dir)/current/site}"
     [[ -d "$site_dir" ]] || return 1
+    # Snapshot shells can carry this function without the unexported init_tool_* variables.
+    [[ -n "${init_tool_python3:-}" ]] || return 1
 
     PYTHONPATH="$site_dir" "$init_tool_python3" - <<'PY' 2> /dev/null
 import sys
