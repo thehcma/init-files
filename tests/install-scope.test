@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# What a first install does and does not do (#78, #81): no desktop-tool hints on a headless host, a fetched key
+# is checked before it is used, the agent is named in the failure, ssh_agent_find, and the did / skipped summary.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+# /tmp, not $TMPDIR: an agent socket path must stay under the ~104 byte unix-socket limit on macOS.
+work="$(mktemp -d /tmp/isc.XXXXXX)"
+agent_pids=()
+cleanup() {
+    local pid
+    for pid in ${agent_pids[@]+"${agent_pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# --- is_headless_linux ----------------------------------------------------------------------------------
+eval "$(sed -n '/^is_headless_linux()$/,/^}$/p' "${root}/provision_init_files")"
+mkdir -p "${work}/sessions_empty" "${work}/sessions_desktop"
+: > "${work}/sessions_desktop/plasma.desktop"
+
+headless() { # headless DISPLAY WAYLAND OSTYPE DIR...
+    local d="$1" w="$2" o="$3"
+    shift 3
+    (
+        OSTYPE="$o"
+        if [[ -n "$d" ]]; then export DISPLAY="$d"; else unset DISPLAY; fi
+        if [[ -n "$w" ]]; then export WAYLAND_DISPLAY="$w"; else unset WAYLAND_DISPLAY; fi
+        is_headless_linux "$@"
+    ) && echo yes || echo no
+}
+assert_eq 'a Linux host with no display and no desktop session is headless' "$(headless '' '' linux-gnu "${work}/sessions_empty" "${work}/missing")" 'yes'
+assert_eq 'a desktop session installed means not headless' "$(headless '' '' linux-gnu "${work}/sessions_empty" "${work}/sessions_desktop")" 'no'
+assert_eq 'an X display means not headless' "$(headless ':0' '' linux-gnu "${work}/sessions_empty")" 'no'
+assert_eq 'a Wayland display means not headless' "$(headless '' 'wayland-0' linux-gnu "${work}/sessions_empty")" 'no'
+assert_eq 'macOS is never "headless Linux"' "$(headless '' '' darwin25 "${work}/sessions_empty")" 'no'
+assert_eq 'Termux keeps its own handling' "$(headless '' '' linux-android "${work}/sessions_empty")" 'no'
+
+# The tool records are gated on it (the set of recorded tools changed, so the revision moved in both files).
+gate="$(grep -n 'is_headless_linux' "${root}/provision_init_files" | wc -l | tr -d ' ')"
+if (( gate >= 3 )); then pass_case 'gvim and the desktop tools are gated on is_headless_linux'; else fail_case 'gvim and the desktop tools are gated on is_headless_linux'; fi
+prov_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/provision_init_files" | head -n 1)"
+bash_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/bashrc" | head -n 1)"
+assert_eq 'INIT_FILES_TOOLS_REVISION is the same in provision_init_files and bashrc' "$prov_rev" "$bash_rev"
+
+# --- ssh_private_key_file_ok / ssh_agent_state (bootstrap_host) ---------------------------------------
+eval "$(sed -n '/^ssh_private_key_file_ok()$/,/^}$/p' "${root}/bootstrap_host")"
+eval "$(sed -n '/^ssh_agent_state()$/,/^}$/p' "${root}/bootstrap_host")"
+
+ssh-keygen -q -t ed25519 -N '' -f "${work}/key" -C test
+ssh-keygen -q -t ed25519 -N '' -f "${work}/key_other" -C other
+: > "${work}/empty"
+printf '<html>404</html>\n' > "${work}/page"
+
+key_ok() { ssh_private_key_file_ok "$1" && echo yes || echo no; }
+assert_eq 'a private key file is accepted' "$(key_ok "${work}/key")" 'yes'
+assert_eq 'a public key is not a private key' "$(key_ok "${work}/key.pub")" 'no'
+assert_eq 'an empty file is not a private key' "$(key_ok "${work}/empty")" 'no'
+assert_eq 'an error page is not a private key' "$(key_ok "${work}/page")" 'no'
+assert_eq 'a missing file is not a private key' "$(key_ok "${work}/nope")" 'no'
+
+assert_eq 'no SSH_AUTH_SOCK is named as such' "$(unset SSH_AUTH_SOCK; ssh_agent_state)" 'not running in this shell (SSH_AUTH_SOCK is unset)'
+assert_contains 'a dead socket is reported as unreachable' "$(SSH_AUTH_SOCK="${work}/dead.sock" ssh_agent_state)" 'not reachable'
+
+start_agent() { # start_agent SOCKET -> starts a private agent on that socket
+    local out pid
+    out="$(ssh-agent -a "$1" -s)"
+    pid="$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' <<< "$out")"
+    agent_pids+=("$pid")
+}
+start_agent "${work}/a1.sock"
+assert_contains 'an agent with no key says so' "$(SSH_AUTH_SOCK="${work}/a1.sock" ssh_agent_state)" 'no key loaded'
+SSH_AUTH_SOCK="${work}/a1.sock" ssh-add -q "${work}/key"
+assert_eq 'an agent with a key counts it' "$(SSH_AUTH_SOCK="${work}/a1.sock" ssh_agent_state)" 'reachable, 1 key(s) loaded'
+
+# --- ssh_agent_find (bashrc) --------------------------------------------------------------------------
+eval "$(sed -n '/^function ssh_agent_find()$/,/^}$/p' "${root}/bashrc")"
+home="${work}/home"
+mkdir -p "${home}/.ssh/agent"
+find_agent() { (unset SSH_AUTH_SOCK; HOME="$home"; ssh_agent_find "$@" 2>&1); }
+
+assert_contains 'with no agent socket it says nothing is loaded' "$(find_agent "${work}/key")" 'no agent under ~/.ssh/agent/'
+
+# Agent A holds the key; agent B is newer and empty. The one with the key is found, not the newest.
+start_agent "${home}/.ssh/agent/s.AAAA.agent.1"
+SSH_AUTH_SOCK="${home}/.ssh/agent/s.AAAA.agent.1" ssh-add -q "${work}/key"
+sleep 1
+start_agent "${home}/.ssh/agent/s.BBBB.agent.2"
+out="$(find_agent "${work}/key")"
+assert_eq 'the agent that holds the key is found, not merely the newest' "$out" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
+out="$(find_agent "${work}/key_other")" || true
+assert_contains 'a key no agent holds is reported, with the command to load it' "$out" "ssh-add ${work}/key_other"
+out="$(find_agent)"
+assert_eq 'with no key named, the first agent that has any key is found' "$out" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
+assert_contains 'a missing key file is an error' "$(find_agent "${work}/nope")" 'no such key file'
+# The export line is valid for eval.
+eval "$(find_agent "${work}/key")"
+assert_eq 'eval of the output sets SSH_AUTH_SOCK' "$SSH_AUTH_SOCK" "${home}/.ssh/agent/s.AAAA.agent.1"
+unset SSH_AUTH_SOCK
+
+# --- print_verify_scope (bootstrap_host) --------------------------------------------------------------
+eval "$(sed -n '/^print_verify_scope()$/,/^}$/p' "${root}/bootstrap_host")"
+scope_home="${work}/scope_home"
+mkdir -p "$scope_home"
+scope() { (HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
+
+out="$(scope 1 1)"
+assert_contains 'a public-only summary says what was skipped' "$out" 'skipped:  GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)'
+assert_contains 'a no-dev summary says the dev tools are optional' "$out" '(--no-dev)'
+assert_contains 'it says what was done' "$out" 'did:      clone, tool discovery'
+assert_contains 'no allowlist is called out' "$out" 'no alternate-user allowlist'
+assert_not_contains 'no backup line without a backup' "$out" 'backup:'
+
+: > "${scope_home}/.bashrc.bak.20270101"
+mkdir -p "${scope_home}/.config/init-files"
+: > "${scope_home}/.config/init-files/default-users.env"
+out="$(scope 0 0)"
+assert_contains 'the replaced ~/.bashrc is named with its backup' "$out" 'backup:   the previous ~/.bashrc was replaced by the symlink; kept as ~/.bashrc.bak.20270101'
+assert_not_contains 'with an allowlist file there is no allowlist note' "$out" 'no alternate-user allowlist'
+assert_contains 'a full install skips nothing' "$out" 'skipped:  nothing'
+
+test_summary

@@ -53,6 +53,7 @@ Options:
       --tty           with run: force a pseudo-terminal
   -n, --print         with start: print the ssh command instead of running it
       --all           with stop: every master of this machine
+      --no-clean      with list: only report; do not remove the leftover of a master found down
   -h, --help          this help
 
 The socket is mode 0600 under your account, so only you can use it. Close it when done.
@@ -220,7 +221,7 @@ ssh_master_split_record()
 ssh_master_main()
 {
     local action="" host="" socket="" port="" identity="" like="" persist="$ssh_master_default_persist"
-    local list_c=0 forget_rc=0 batch=0 tty=0 print_only=0 all=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
+    local list_c=0 forget_rc=0 batch=0 tty=0 print_only=0 all=0 no_clean=0 failed=0 stop_rc=0 rec rec_port port_for_cmd sock_opt start_hint stop_hint up_target sock ran=0 start_rc=0
     local -a command=()
 
     while (( $# > 0 )); do
@@ -235,6 +236,7 @@ ssh_master_main()
             --tty) tty=1; shift ;;
             -n | --print) print_only=1; shift ;;
             --all) all=1; shift ;;
+            --no-clean) no_clean=1; shift ;;
             --) shift; break ;;
             -*) init_files_die "unknown option: $1 (see --help)" ;;
             *)
@@ -326,6 +328,8 @@ ssh_master_main()
                     printf 'up    %s  %s\n' "$rec" "$sock"
                 elif (( list_c != 0 )); then
                     printf 'down  %s  %s  (kept: not confirmed down)\n' "$rec" "$sock"
+                elif (( no_clean == 1 )); then
+                    printf 'down  %s  %s  (leftover, not removed: --no-clean)\n' "$rec" "$sock"
                 else
                     # Down: reported once, and the leftover is removed (under the start lock, after a
                     # second probe) so it is not listed again. A start under way, or a master that came

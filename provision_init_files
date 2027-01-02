@@ -518,6 +518,25 @@ is_termux()
     [[ "${OSTYPE:-}" == linux-android* ]]
 }
 
+# A Linux host nobody logs in to graphically: no X / Wayland display in this environment and no desktop
+# session installed (a display manager's session files). Such a host is not nagged about desktop-only
+# tools (gvim, VNC, terminator, Chrome, KDE). A VNC desktop server installs session files, so it is not
+# headless. The session directories are arguments so the test can point at its own.
+is_headless_linux()
+{
+    local dir
+    [[ "${OSTYPE:-}" == linux-gnu* ]] || return 1
+    [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] || return 1
+    (( $# > 0 )) || set -- /usr/share/xsessions /usr/share/wayland-sessions
+    for dir in "$@"; do
+        # A directory with at least one entry is an installed desktop session.
+        if [[ -d "$dir" ]] && [[ -n "$(ls -A "$dir" 2>/dev/null)" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
 # macOS 26+ (Darwin 25+): the only macOS tier where Homebrew is supported.
 is_modern_macos()
 {
@@ -557,6 +576,10 @@ is_modern_macos()
     || init_files_die "missing ${repo_dir}/lib/coderabbit_skills (clone incomplete?)"
 # shellcheck disable=SC1091
 . "${repo_dir}/lib/coderabbit_skills"
+[[ -f "${repo_dir}/lib/github_known_hosts" ]] \
+    || init_files_die "missing ${repo_dir}/lib/github_known_hosts (clone incomplete?)"
+# shellcheck disable=SC1091
+. "${repo_dir}/lib/github_known_hosts"
 [[ -f "${repo_dir}/lib/tool_version_cache" ]] \
     || init_files_die "missing ${repo_dir}/lib/tool_version_cache (clone incomplete?)"
 # shellcheck disable=SC1091
@@ -626,7 +649,7 @@ fi
 
 # Bump when the record_tool set changes so refresh_init_files can detect drift.
 # Keep in sync with INIT_FILES_TOOLS_REVISION in bashrc.
-INIT_FILES_TOOLS_REVISION=13
+INIT_FILES_TOOLS_REVISION=14
 
 declare -a REQUIRED_MISSING=()
 declare -a OPTIONAL_MISSING=()
@@ -1713,13 +1736,15 @@ if is_darwin; then
     # Meslo LG Nerd Font (iTerm / Vim glyphs) — user-local zip, not brew cask.
     record_optional_meslo_nerd_font
 else
-    record_tool gvim optional "${hint_gvim}" \
-        /usr/bin/gvim \
-        /usr/local/bin/gvim \
-        /bin/gvim
+    # gvim and the X11/KDE/VNC desktop tools have no use on a headless server: do not nag. (Termux skips the X11/KDE/VNC ones only.)
+    if ! is_headless_linux; then
+        record_tool gvim optional "${hint_gvim}" \
+            /usr/bin/gvim \
+            /usr/local/bin/gvim \
+            /bin/gvim
+    fi
 
-    # X11/KDE/VNC desktop tools do not exist on a phone; do not nag about them on Termux.
-    if ! is_termux; then
+    if ! is_termux && ! is_headless_linux; then
         record_tool vncserver optional "sudo dnf install tigervnc-server   # or apt install tigervnc-standalone-server" \
             /usr/bin/vncserver
 
@@ -2780,29 +2805,14 @@ install_git_ssh_snippet()
     log "Installed ${ssh_lan_snippet/#$HOME/~}"
 }
 
+# Host keys come from GitHub's published list over HTTPS (lib/github_known_hosts), with the fingerprints printed.
 ensure_github_known_hosts()
 {
-    local known="${ssh_dir}/known_hosts"
-
-    mkdir -p "$ssh_dir" || return 1
-    touch "$known" || return 1
-    chmod 600 "$known" || true
-
-    if grep -qE '^(github\.com|[0-9.]+\s+.*github)' "$known" 2>/dev/null \
-        || grep -q ' github.com ' "$known" 2>/dev/null
-    then
+    if init_files_seed_github_known_hosts "${ssh_dir}/known_hosts" log; then
         return 0
     fi
-
-    if command -v ssh-keyscan > /dev/null 2>&1; then
-        ssh-keyscan -t ed25519,rsa github.com >> "$known" 2>/dev/null || true
-        if grep -q 'github.com' "$known" 2>/dev/null; then
-            log "Added    github.com to ~/.ssh/known_hosts"
-        else
-            log "WARN     could not ssh-keyscan github.com"
-            log_todo "Check GitHub SSH later with: ssh -T git@github.com"
-        fi
-    fi
+    log "WARN     could not add github.com host keys to ~/.ssh/known_hosts"
+    log_todo "Check GitHub SSH later with: ssh -T git@github.com"
 }
 
 ensure_github_https_credentials()
@@ -2962,7 +2972,10 @@ if [[ $public_only -eq 0 ]]; then
     install_github_ssh_snippet
     install_agent_ssh_snippet
 fi
-ensure_github_known_hosts
+# A public-only install has no SSH: it neither needs nor adds a github.com host key.
+if [[ $public_only -eq 0 ]]; then
+    ensure_github_known_hosts
+fi
 warn_if_github_key_missing
 
 # ~/.bashrc is a symlink into the clone so refresh_init_files only needs to git pull.

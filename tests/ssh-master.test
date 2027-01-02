@@ -1027,6 +1027,18 @@ assert_contains 'and says its leftover was removed' "$out" '(leftover removed)'
 run_tool list; out="$run_out"
 assert_not_contains 'a second list no longer shows it' "$out" 'gamma'
 assert_contains 'but still shows the live one' "$out" 'up    alpha:'
+# list --no-clean only reports: the record of a dead master stays, and a later plain list still finds it.
+mkm gamma; killm "$sock_c"
+run_tool list --no-clean; out="$run_out"
+assert_exit_0 'list --no-clean succeeds' "$last_status"
+assert_contains 'list --no-clean reports the dead master as down' "$out" 'down  gamma:'
+assert_contains 'and says it was not removed' "$out" '(leftover, not removed: --no-clean)'
+assert_not_contains 'it does not claim to have removed it' "$out" '(leftover removed)'
+assert_contains 'the record of the dead master is still there' "$(ls "${sock_c}.target" 2>&1)" 'gamma.sock.target'
+run_tool list --no-clean; out="$run_out"
+assert_contains 'a second list --no-clean still shows it' "$out" 'down  gamma:'
+run_tool list; out="$run_out"
+assert_contains 'a plain list then removes it as before' "$out" '(leftover removed)'
 # A config error makes `ssh -O check` fail before it reaches the socket: that is not proof the master is down,
 # so nothing is removed (the cleanup probe ignores the ssh configuration).
 mkm gamma; mkm delta; killm "$sock_c"

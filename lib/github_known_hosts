@@ -1,0 +1,60 @@
+# shellcheck shell=bash
+# Put GitHub's SSH host keys into a known_hosts file before the first SSH clone.
+#
+# A non-interactive `git clone` cannot ask to trust a new host, so a host that never connected to github.com fails
+# with "Host key verification failed". The keys come from GitHub's published list over HTTPS
+# (https://api.github.com/meta, field ssh_keys): a better root of trust than whatever answers first on port 22.
+# Only when that is unreachable does it fall back to ssh-keyscan (trust on first use, said so in the log line).
+# Each added key's fingerprint is printed, so it can be compared by eye with GitHub's documented ones.
+#
+# SYNC: bootstrap_host carries a copy of init_files_seed_github_known_hosts (it must stay curl/scp-able before
+# the clone exists). tests/github-known-hosts.test asserts the two bodies are identical: change both together.
+#
+# Bash 3.2-portable; sourced, so it returns (never exits).
+
+# init_files_seed_github_known_hosts KNOWN_HOSTS_FILE LOG_FUNCTION
+# 0 = github.com has a host key in the file afterwards (already there, or added); 1 = it could not be added.
+init_files_seed_github_known_hosts()
+{
+    local known="$1" logfn="$2" tmp source="" line
+
+    mkdir -p "$(dirname "$known")" || return 1
+    touch "$known" || return 1
+    chmod 600 "$known" 2>/dev/null || true
+
+    if grep -qE '^(github\.com|[0-9.]+[[:space:]]+.*github)' "$known" 2>/dev/null \
+        || grep -q ' github.com ' "$known" 2>/dev/null
+    then
+        return 0
+    fi
+
+    tmp="$(mktemp)" || return 1
+    if command -v curl > /dev/null 2>&1; then
+        curl -fsS --max-time 20 https://api.github.com/meta 2> /dev/null \
+            | grep -oE '"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+"' \
+            | tr -d '"' | sed 's/^/github.com /' > "$tmp" 2> /dev/null || true
+        [[ -s "$tmp" ]] && source="api.github.com/meta over HTTPS"
+    fi
+    if [[ -z "$source" ]] && command -v ssh-keyscan > /dev/null 2>&1; then
+        ssh-keyscan -T 15 -t ed25519,ecdsa,rsa github.com 2> /dev/null | grep -v '^#' > "$tmp" || true
+        [[ -s "$tmp" ]] && source="ssh-keyscan on first contact, not verified"
+    fi
+    if [[ -z "$source" ]]; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    # A last line without a newline would otherwise fuse with the first added key.
+    if [[ -s "$known" && -n "$(tail -c 1 "$known")" ]]; then
+        printf '\n' >> "$known"
+    fi
+    cat "$tmp" >> "$known"
+    "$logfn" "Added    github.com host keys to ~/.ssh/known_hosts (${source})"
+    if command -v ssh-keygen > /dev/null 2>&1; then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && "$logfn" "         ${line}"
+        done < <(ssh-keygen -lf "$tmp" 2> /dev/null | awk '{print $2, $4}')
+    fi
+    rm -f "$tmp"
+    return 0
+}

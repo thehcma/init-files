@@ -966,28 +966,64 @@ write_github_ssh_snippet()
     log "Installed ${ssh_github_snippet/#$HOME/~} (keys: ${ids[*]})"
 }
 
-ensure_github_known_hosts()
+# SYNC: lib/github_known_hosts (bootstrap_host must stay curl/scp-able before the clone exists, so it carries a
+# copy; tests/github-known-hosts.test asserts the two are identical).
+init_files_seed_github_known_hosts()
 {
-    local known="${ssh_dir}/known_hosts"
+    local known="$1" logfn="$2" tmp source="" line
 
-    mkdir -p "$ssh_dir" || return 1
+    mkdir -p "$(dirname "$known")" || return 1
     touch "$known" || return 1
-    chmod 600 "$known" || true
+    chmod 600 "$known" 2>/dev/null || true
 
-    if grep -qE '^(github\.com|[0-9.]+\s+.*github)' "$known" 2>/dev/null \
+    if grep -qE '^(github\.com|[0-9.]+[[:space:]]+.*github)' "$known" 2>/dev/null \
         || grep -q ' github.com ' "$known" 2>/dev/null
     then
         return 0
     fi
 
-    if command -v ssh-keyscan >/dev/null 2>&1; then
-        ssh-keyscan -t ed25519,rsa github.com >> "$known" 2>/dev/null || true
-        if grep -q 'github.com' "$known" 2>/dev/null; then
-            log "Added    github.com to ~/.ssh/known_hosts"
-        else
-            log "WARN     could not ssh-keyscan github.com"
-        fi
+    tmp="$(mktemp)" || return 1
+    if command -v curl > /dev/null 2>&1; then
+        curl -fsS --max-time 20 https://api.github.com/meta 2> /dev/null \
+            | grep -oE '"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+"' \
+            | tr -d '"' | sed 's/^/github.com /' > "$tmp" 2> /dev/null || true
+        [[ -s "$tmp" ]] && source="api.github.com/meta over HTTPS"
     fi
+    if [[ -z "$source" ]] && command -v ssh-keyscan > /dev/null 2>&1; then
+        ssh-keyscan -T 15 -t ed25519,ecdsa,rsa github.com 2> /dev/null | grep -v '^#' > "$tmp" || true
+        [[ -s "$tmp" ]] && source="ssh-keyscan on first contact, not verified"
+    fi
+    if [[ -z "$source" ]]; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    # A last line without a newline would otherwise fuse with the first added key.
+    if [[ -s "$known" && -n "$(tail -c 1 "$known")" ]]; then
+        printf '\n' >> "$known"
+    fi
+    cat "$tmp" >> "$known"
+    "$logfn" "Added    github.com host keys to ~/.ssh/known_hosts (${source})"
+    if command -v ssh-keygen > /dev/null 2>&1; then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] && "$logfn" "         ${line}"
+        done < <(ssh-keygen -lf "$tmp" 2> /dev/null | awk '{print $2, $4}')
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+# The host key must be in place before any SSH clone: a non-interactive git cannot ask to trust it, and the
+# failure it prints ("Host key verification failed") does not say why. Stop here, with the manual step.
+ensure_github_known_hosts()
+{
+    if init_files_seed_github_known_hosts "${ssh_dir}/known_hosts" log; then
+        return 0
+    fi
+    die "could not add the github.com host key to ~/.ssh/known_hosts (no route to api.github.com or github.com:22?).
+Add it by hand, then re-run:
+  curl -fsS https://api.github.com/meta | grep -oE '\"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+\"' | tr -d '\"' | sed 's/^/github.com /' >> ~/.ssh/known_hosts
+Or avoid SSH for GitHub: bootstrap_host --github-https, or --public-only"
 }
 
 set_github_ssh_insteadof()
@@ -1186,6 +1222,7 @@ ERROR: GitHub SSH auth failed.
   SSH key candidate: ${ssh_key} $([[ -f "$ssh_key" ]] && echo present || echo MISSING)
   key fp:          ${fp:-unknown}
   ssh:             ${ssh_ver:-unknown}
+  ssh-agent:       $(ssh_agent_state)
   other candidate: ${github_ed25519_key} $([[ -f "$github_ed25519_key" ]] && echo present || echo MISSING)
 
 Prefer HTTPS:
@@ -1255,6 +1292,28 @@ EOF
 }
 
 # Copy preferred SSH key (+ optional .pub) from a donor host in one SSH auth (one password).
+# A private key file: not empty, not an error page, not a public key. (The passphrase is never asked here.)
+ssh_private_key_file_ok()
+{
+    [[ -s "$1" ]] && grep -q -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$1" 2>/dev/null
+}
+
+# One word for the report: what the SSH agent looks like from this shell.
+ssh_agent_state()
+{
+    local rc=0 count
+    if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+        printf 'not running in this shell (SSH_AUTH_SOCK is unset)'
+        return 0
+    fi
+    count="$(ssh-add -l 2>/dev/null)" || rc=$?
+    case "$rc" in
+        0) printf 'reachable, %s key(s) loaded' "$(printf '%s\n' "$count" | grep -c .)" ;;
+        1) printf 'reachable, no key loaded (ssh-add KEY)' ;;
+        *) printf 'not reachable (SSH_AUTH_SOCK=%s)' "$SSH_AUTH_SOCK" ;;
+    esac
+}
+
 fetch_ssh_key_from_host()
 {
     local src_host="$1"
@@ -1294,6 +1353,8 @@ fetch_ssh_key_from_host()
     chmod 700 "$ssh_dir" || true
 
     if [[ -f "$ssh_key" && $force -eq 0 ]]; then
+        ssh_private_key_file_ok "$ssh_key" \
+            || die "${ssh_key/#$HOME/~} exists but is not a private key (empty, or a public key or an error page). Remove it or use -f to fetch it again from ${src_host}."
         log "OK       SSH key already present; skip fetch from ${src_host} (use -f to overwrite)"
         return 0
     fi
@@ -1319,6 +1380,8 @@ EOF
         die "failed to fetch SSH key from ${src_host}. Check SSH access / basename, then retry."
     fi
     [[ -f "$ssh_key" ]] || die "fetch produced no $ssh_key"
+    ssh_private_key_file_ok "$ssh_key" \
+        || die "the file fetched from ${src_host} (${ssh_key/#$HOME/~}) is not a private key. Check that ~/.ssh/${key_basename} on ${src_host} is the private half, then retry."
     chmod 600 "$ssh_key" || true
     if [[ -f "$ssh_pub" ]]; then
         chmod 644 "$ssh_pub" || true
@@ -1347,12 +1410,16 @@ setup_ssh_mode()
     chmod 700 "$ssh_dir" || true
 
     if [[ -f "$ssh_key" ]]; then
+        ssh_private_key_file_ok "$ssh_key" \
+            || die "${ssh_key/#$HOME/~} is not a private key (empty, or a public key or an error page); fix or replace it, then re-run"
         chmod 600 "$ssh_key" || true
         if [[ -f "$ssh_pub" ]]; then
             chmod 644 "$ssh_pub" || true
         fi
         log "OK       SSH key present (${ssh_key/#$HOME/~})"
     elif [[ -f "$github_ed25519_key" ]]; then
+        ssh_private_key_file_ok "$github_ed25519_key" \
+            || die "${github_ed25519_key/#$HOME/~} is not a private key (empty, or a public key or an error page); fix or replace it, then re-run"
         chmod 600 "$github_ed25519_key" || true
         log "OK       GitHub SSH key present (${github_ed25519_key/#$HOME/~}); no preferred SSH key on this host"
     else
@@ -1487,6 +1554,40 @@ run_install()
     "$install_bin" ${install_args[@]+"${install_args[@]}"}
 }
 
+# What this run did and what it left out, so nobody has to read the scroll-back to find out.
+print_verify_scope()
+{
+    local backup did skipped users_env f
+
+    backup=""
+    for f in "${HOME}"/.bashrc.bak.*; do
+        [[ -e "$f" ]] || continue
+        if [[ -z "$backup" || "$f" -nt "$backup" ]]; then backup="$f"; fi
+    done
+    if [[ -n "$backup" ]]; then
+        # "~" built by hand: whether ${var/#$HOME/~} tilde-expands its replacement differs between bash versions.
+        [[ "$backup" == "${HOME}"/* ]] && backup="~${backup#"${HOME}"}"
+        printf 'backup:   the previous ~/.bashrc was replaced by the symlink; kept as %s\n' "$backup"
+    fi
+
+    did="clone, tool discovery, ~/.bashrc symlink, vim and claude/copilot config links"
+    skipped=""
+    if [[ $public_only -eq 1 ]]; then
+        skipped="GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)"
+    fi
+    if [[ $no_dev -eq 1 ]]; then
+        skipped="${skipped:+${skipped}; }git / python3 / make / patch / gdb / colordiff are optional (--no-dev)"
+    fi
+    printf 'did:      %s\n' "$did"
+    printf 'skipped:  %s\n' "${skipped:-nothing}"
+
+    users_env="${HOME}/.config/init-files/default-users.env"
+    if [[ ! -f "$users_env" && ! -f "${HOME}/.local/share/config/init-files/default-users.env" ]]; then
+        printf 'users:    no alternate-user allowlist; the prompt shows no alternate-user badge\n'
+        printf '          set INIT_FILES_DEFAULT_USERS in ~/.config/init-files/default-users.env to get one\n'
+    fi
+}
+
 print_verify_summary()
 {
     local head_sha tools_file link_target instead
@@ -1546,6 +1647,8 @@ print_verify_summary()
             printf '          ssh -T: FAIL (run: cache_ssh && ssh -T git@github.com)\n'
         fi
     fi
+
+    print_verify_scope
 
     printf '\nNext: source ~/.bashrc   (or open a new shell)\n'
     if [[ $no_dev -eq 0 ]]; then
