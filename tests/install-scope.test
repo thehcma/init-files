@@ -82,6 +82,10 @@ key_ok() { ssh_private_key_file_ok "$1" && echo yes || echo no; }
 assert_eq 'a private key file is accepted' "$(key_ok "${work}/key")" 'yes'
 assert_eq 'a public key is not a private key' "$(key_ok "${work}/key.pub")" 'no'
 assert_eq 'an empty file is not a private key' "$(key_ok "${work}/empty")" 'no'
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\n' > "${work}/truncated"
+assert_eq 'a key cut off after its first line is not a private key' "$(key_ok "${work}/truncated")" 'no'
+ssh-keygen -q -t ed25519 -N 'a passphrase' -f "${work}/key_pass" -C pass
+assert_eq 'a passphrase-protected key is accepted, without being asked for the passphrase' "$(key_ok "${work}/key_pass" </dev/null)" 'yes'
 assert_eq 'an error page is not a private key' "$(key_ok "${work}/page")" 'no'
 assert_eq 'a missing file is not a private key' "$(key_ok "${work}/nope")" 'no'
 
@@ -245,6 +249,8 @@ plug_run() { # plug_run PUBLIC_ONLY
     (
         unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
         HOME="$plughome"
+        # A private TMPDIR, so the cleanup check sees only this test's wrapper directories.
+        export TMPDIR="${work}/plugtmp"; mkdir -p "$TMPDIR"
         # An inherited -c style setting (GIT_CONFIG_PARAMETERS) must not reach the clones either.
         export GIT_CONFIG_PARAMETERS="'http.extraheader=Authorization: Bearer secret'"
         # shellcheck disable=SC2034  # read by the eval'd run_vim_plug_install
@@ -269,6 +275,6 @@ assert_contains 'vim itself keeps its own HOME (its plugin directories)' "$out" 
 out="$(plug_run 0)"
 assert_contains 'a credentialed install leaves git configuration alone' "$out" 'insteadof'
 assert_contains 'including the extra header it inherited' "$out" 'Bearer secret'
-assert_eq 'the wrapper directory is gone afterwards' "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'init-files-anon-git.*' 2>/dev/null | wc -l | tr -d ' ')" '0'
+assert_eq 'the wrapper directory is gone afterwards' "$(find "${work}/plugtmp" -maxdepth 1 -name 'init-files-anon-git.*' 2>/dev/null | wc -l | tr -d ' ')" '0'
 
 test_summary

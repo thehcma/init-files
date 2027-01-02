@@ -1308,7 +1308,11 @@ EOF
 # A private key file: not empty, not an error page, not a public key. (The passphrase is never asked here.)
 ssh_private_key_file_ok()
 {
-    [[ -s "$1" ]] && grep -q -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$1" 2>/dev/null
+    # Both delimiters, so a truncated download is refused; a passphrase-protected key has them too, and nothing
+    # is decrypted or asked here.
+    [[ -s "$1" ]] \
+        && grep -q -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$1" 2>/dev/null \
+        && grep -q -- '-----END [A-Z ]*PRIVATE KEY-----' "$1" 2>/dev/null
 }
 
 # One word for the report: what the SSH agent looks like from this shell.
