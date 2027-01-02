@@ -17,15 +17,27 @@ init_files_run_anonymous()
     fi
     [[ -n "$real_git" ]] || { echo "init_files_run_anonymous: git not found" >&2; return 2; }
     dir="$(mktemp -d "${TMPDIR:-/tmp}/init-files-anon-git.XXXXXX")" || return 2
-    mkdir -p "${dir}/empty" "${dir}/bin"
+    # Every setup step must succeed: without the wrapper, `git` would resolve to the ordinary one, with the
+    # user's configuration and credentials, so nothing is launched on a failure (callers test this in an `if`).
+    mkdir -p "${dir}/empty" "${dir}/bin" || { rm -rf "$dir"; return 2; }
     {
         printf '#!/bin/sh\n'
         printf 'unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS\n'
         printf 'HOME=%q XDG_CONFIG_HOME=%q GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 SSH_ASKPASS=false GIT_ASKPASS=false\n' "${dir}/empty" "${dir}/empty"
         printf 'export HOME XDG_CONFIG_HOME GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT SSH_ASKPASS GIT_ASKPASS\n'
-        printf 'exec %q -c credential.helper= -c protocol.ssh.allow=never -c protocol.git.allow=never "$@"\n' "$real_git"
-    } > "${dir}/bin/git"
-    chmod 700 "${dir}/bin/git"
+        # shellcheck disable=SC2016  # the wrapper's own $1, $2, $k must expand when it runs, not now
+        # A plugin repository has its own .git/config: reset the authentication settings it may carry, the
+        # URL-scoped ones (http.<url>.extraHeader) by name, since -c overrides the repository's configuration.
+        # The repository is the current directory, or the one named by a leading -C.
+        printf 'repo=.; [ "$1" = "-C" ] && [ -n "$2" ] && repo="$2"\n'
+        # shellcheck disable=SC2016  # the wrapper's own variables expand when it runs
+        printf 'for k in $(%q -C "$repo" config --local --get-regexp "extraheader|cookiefile|sslcert|sslkey" 2>/dev/null | awk "{print \\$1}"); do\n' "$real_git"
+        # shellcheck disable=SC2016  # the wrapper's own variables expand when it runs
+        printf '    set -- -c "$k=" "$@"\n'
+        printf 'done\n'
+        printf 'exec %q -c credential.helper= -c protocol.ssh.allow=never -c protocol.git.allow=never -c http.extraHeader= -c http.cookieFile= "$@"\n' "$real_git"
+    } > "${dir}/bin/git" || { rm -rf "$dir"; return 2; }
+    chmod 700 "${dir}/bin/git" || { rm -rf "$dir"; return 2; }
     PATH="${dir}/bin:${PATH}" "$@" || rc=$?
     rm -rf "$dir"
     return "$rc"

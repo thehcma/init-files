@@ -84,6 +84,10 @@ assert_eq 'a public key is not a private key' "$(key_ok "${work}/key.pub")" 'no'
 assert_eq 'an empty file is not a private key' "$(key_ok "${work}/empty")" 'no'
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\n' > "${work}/truncated"
 assert_eq 'a key cut off after its first line is not a private key' "$(key_ok "${work}/truncated")" 'no'
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\n-----END OPENSSH PRIVATE KEY-----\n' > "${work}/hollow"
+assert_eq 'delimiters with no key data between them are not a private key' "$(key_ok "${work}/hollow")" 'no'
+printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nnot-base64-key-data\n-----END OPENSSH PRIVATE KEY-----\n' > "${work}/garbage"
+assert_eq 'delimiters around garbage are not a private key' "$(key_ok "${work}/garbage")" 'no'
 ssh-keygen -q -t ed25519 -N 'a passphrase' -f "${work}/key_pass" -C pass
 assert_eq 'a passphrase-protected key is accepted, without being asked for the passphrase' "$(key_ok "${work}/key_pass" </dev/null)" 'yes'
 assert_eq 'an error page is not a private key' "$(key_ok "${work}/page")" 'no'
@@ -276,5 +280,23 @@ out="$(plug_run 0)"
 assert_contains 'a credentialed install leaves git configuration alone' "$out" 'insteadof'
 assert_contains 'including the extra header it inherited' "$out" 'Bearer secret'
 assert_eq 'the wrapper directory is gone afterwards' "$(find "${work}/plugtmp" -maxdepth 1 -name 'init-files-anon-git.*' 2>/dev/null | wc -l | tr -d ' ')" '0'
+
+# An existing plugin repository (PlugUpdate) carries its own configuration: its auth headers must not be sent either.
+plugrepo="${work}/plugrepo"
+git init -q "$plugrepo"
+git -C "$plugrepo" config http.extraHeader 'Authorization: Bearer localsecret'
+git -C "$plugrepo" config 'http.https://github.com/.extraHeader' 'Authorization: Bearer urlsecret'
+repo_probe="${work}/repo_probe"
+printf '#!/usr/bin/env bash\n{ git -C "%s" config --get-urlmatch http.extraHeader https://github.com/x/y ; cd "%s" && git config --get-urlmatch http.extraHeader https://github.com/x/y ; } > "%s" 2>&1\n' "$plugrepo" "$plugrepo" "$repo_probe" > "${work}/vimstub"
+: > "$repo_probe"
+(unset GIT_CONFIG_PARAMETERS; HOME="$plughome"; init_files_run_anonymous "${work}/vimstub")
+assert_not_contains 'a plugin repository'"'"'s own extra header is not sent by an anonymous clone or update (-C form)' "$(cat "$repo_probe")" 'secret'
+unset_probe="$(cd "$plugrepo" && HOME="$plughome" git config --get-urlmatch http.extraHeader https://github.com/x/y)"
+assert_contains 'the same header is visible to an ordinary git, so the test proves something' "$unset_probe" 'urlsecret'
+# Wrapper setup failure: the command is not run.
+ran="${work}/ran"; rm -f "$ran"
+rc=0; (TMPDIR="${work}/no/such/dir" init_files_run_anonymous touch "$ran") 2>/dev/null || rc=$?
+assert_eq 'when the wrapper directory cannot be made the command is not run' "$(test -e "$ran" && echo ran || echo not-run)" 'not-run'
+assert_eq 'and the call fails' "$rc" '2'
 
 test_summary
