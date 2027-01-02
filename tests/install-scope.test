@@ -132,7 +132,7 @@ eval "$(sed -n '/^print_verify_scope()$/,/^}$/p' "${root}/bootstrap_host")"
 scope_home="${work}/scope_home"
 mkdir -p "$scope_home"
 # shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
-scope() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER; HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
+scope() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME; HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
 
 out="$(scope 1 1)"
 assert_contains 'a public-only summary says what was skipped' "$out" 'skipped:  GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)'
@@ -168,7 +168,7 @@ echo 'INIT_FILES_DEFAULT_USERS=alice' > "${scope_home}/.config/init-files/defaul
 assert_not_contains 'a public-only host with its own allowlist has no note' "$(scope 1 0)" 'no alternate-user allowlist'
 rm -f "${scope_home}/.config/init-files/default-users.env" "${scope_home}/.local/share/config/init-files/default-users.env"
 # shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
-out="$(unset INIT_FILES_DEFAULT_USER; export INIT_FILES_DEFAULT_USERS="carol"; HOME="$scope_home"; public_only=1; no_dev=0; print_verify_scope)"
+out="$(unset INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME; export INIT_FILES_DEFAULT_USERS="carol"; HOME="$scope_home"; public_only=1; no_dev=0; print_verify_scope)"
 assert_not_contains 'an allowlist exported in the environment counts, with no file at all' "$out" 'no alternate-user allowlist'
 
 # --- require_private_key_files: both setup paths use it -------------------------------------------------
