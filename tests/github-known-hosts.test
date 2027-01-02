@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# lib/github_known_hosts: GitHub's host keys from api.github.com/meta (HTTPS) before the first SSH clone, the
+# ssh-keyscan fallback, the fingerprints in the log, and the copy carried by bootstrap_host (#78).
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/test-assert"
+test_init
+
+root="$(cd "${script_dir}/.." && pwd)"
+readonly root
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "${work}/bin"
+
+# shellcheck disable=SC1091
+source "${root}/lib/github_known_hosts"
+
+# Two real host keys, so ssh-keygen can print real fingerprints.
+ssh-keygen -q -t ed25519 -N '' -f "${work}/k_ed" -C test
+ssh-keygen -q -t ecdsa -b 256 -N '' -f "${work}/k_ec" -C test
+ed_key="$(awk '{print $1" "$2}' "${work}/k_ed.pub")"
+ec_key="$(awk '{print $1" "$2}' "${work}/k_ec.pub")"
+readonly ed_key ec_key
+ed_fp="$(ssh-keygen -lf "${work}/k_ed.pub" | awk '{print $2}')"
+readonly ed_fp
+
+cat > "${work}/meta.json" <<EOF
+{
+  "verifiable_password_authentication": true,
+  "ssh_key_fingerprints": {"SHA256_ED25519": "SHA256:not-compared"},
+  "ssh_keys": [
+    "${ed_key}",
+    "${ec_key}"
+  ],
+  "web": ["192.0.2.0/24"]
+}
+EOF
+
+# Stubs: curl serves the meta document (or fails), ssh-keyscan answers like the real one (comment lines first).
+stub_curl_ok() { printf '#!/usr/bin/env bash\ncat "%s"\n' "${work}/meta.json" > "${work}/bin/curl"; chmod +x "${work}/bin/curl"; }
+stub_curl_fail() { printf '#!/usr/bin/env bash\nexit 22\n' > "${work}/bin/curl"; chmod +x "${work}/bin/curl"; }
+stub_keyscan_ok() {
+    printf '#!/usr/bin/env bash\necho "# github.com:22 SSH-2.0-stub"\necho "github.com %s"\n' "$ed_key" > "${work}/bin/ssh-keyscan"
+    chmod +x "${work}/bin/ssh-keyscan"
+}
+stub_keyscan_fail() { printf '#!/usr/bin/env bash\nexit 1\n' > "${work}/bin/ssh-keyscan"; chmod +x "${work}/bin/ssh-keyscan"; }
+
+logged=""
+log_line() { logged+="$1"$'\n'; }
+
+seed() { # seed KNOWN
+    logged=""
+    PATH="${work}/bin:${PATH}" init_files_seed_github_known_hosts "$1" log_line
+}
+
+# --- from the published list ----------------------------------------------------------------------
+stub_curl_ok; stub_keyscan_fail
+known="${work}/known1"
+rc=0; seed "$known" || rc=$?
+assert_eq 'seeding from the API succeeds' "$rc" '0'
+assert_contains 'the ed25519 key is written for github.com' "$(cat "$known")" "github.com ${ed_key}"
+assert_contains 'and the ecdsa key' "$(cat "$known")" "github.com ${ec_key}"
+assert_not_contains 'unrelated fields of the document are not taken for keys' "$(cat "$known")" '192.0.2.0'
+assert_contains 'the log says the keys came from the HTTPS list' "$logged" 'api.github.com/meta over HTTPS'
+assert_contains 'the log prints the ed25519 fingerprint to compare by eye' "$logged" "$ed_fp"
+assert_eq 'the known_hosts file is private' "$(stat -c %a "$known" 2>/dev/null || stat -f %Lp "$known")" '600'
+
+rc=0; seed "$known" || rc=$?
+assert_eq 'a second run succeeds' "$rc" '0'
+assert_eq 'and adds nothing (no duplicate keys)' "$(grep -c "^github.com ${ed_key}$" "$known")" '1'
+assert_eq 'and logs nothing' "$logged" ''
+
+# --- a last line without a newline is not fused with the first added key --------------------------
+known="${work}/known2"
+printf 'other.example ssh-ed25519 AAAAother' > "$known"
+seed "$known" || true
+assert_contains 'the existing line keeps its own line' "$(cat "$known")" 'other.example ssh-ed25519 AAAAother'
+assert_eq 'the added key starts a new line' "$(grep -c "^github.com ${ed_key}$" "$known")" '1'
+
+# --- fallback: the list is unreachable ------------------------------------------------------------
+stub_curl_fail; stub_keyscan_ok
+known="${work}/known3"
+rc=0; seed "$known" || rc=$?
+assert_eq 'the keyscan fallback succeeds' "$rc" '0'
+assert_contains 'the key from keyscan is written' "$(cat "$known")" "github.com ${ed_key}"
+assert_not_contains 'keyscan comment lines are not written' "$(cat "$known")" '# github.com:22'
+assert_contains 'the log says it is unverified first contact' "$logged" 'not verified'
+
+# --- nothing reachable ----------------------------------------------------------------------------
+stub_curl_fail; stub_keyscan_fail
+known="${work}/known4"
+rc=0; seed "$known" || rc=$?
+assert_eq 'with no source the call fails' "$rc" '1'
+assert_eq 'and leaves known_hosts empty' "$(wc -c < "$known" | tr -d ' ')" '0'
+assert_eq 'and logs nothing itself (the caller explains)' "$logged" ''
+
+# --- a hashed entry (HashKnownHosts) already counts --------------------------------------------------
+stub_curl_fail; stub_keyscan_fail
+known="${work}/known5"
+printf 'github.com %s\n' "$ed_key" > "$known"
+ssh-keygen -q -H -f "$known" 2> /dev/null
+rm -f "${known}.old"
+assert_not_contains 'the entry really is hashed (no cleartext github.com)' "$(cat "$known")" 'github.com'
+before="$(cat "$known")"
+rc=0; seed "$known" || rc=$?
+assert_eq 'a hashed github.com entry is recognized, so no discovery is needed' "$rc" '0'
+assert_eq 'and the file is left as it was' "$(cat "$known")" "$before"
+
+# --- a failed write is a failure, not a success ------------------------------------------------------
+stub_curl_ok; stub_keyscan_fail
+known="${work}/known_is_a_directory"
+mkdir "$known"
+rc=0; seed "$known" || rc=$?
+assert_eq 'when the keys cannot be written the call fails' "$rc" '1'
+assert_not_contains 'and does not claim to have added them' "$logged" 'Added'
+chmod 700 "$known"
+
+# --- the copy in bootstrap_host is the same function ------------------------------------------------
+lib_body="$(sed -n '/^init_files_seed_github_known_hosts()$/,/^}$/p' "${root}/lib/github_known_hosts")"
+boot_body="$(sed -n '/^init_files_seed_github_known_hosts()$/,/^}$/p' "${root}/bootstrap_host")"
+if [[ -n "$lib_body" && "$lib_body" == "$boot_body" ]]; then
+    pass_case 'bootstrap_host carries an identical copy of init_files_seed_github_known_hosts'
+else
+    fail_case 'bootstrap_host carries an identical copy of init_files_seed_github_known_hosts'
+fi
+
+# --- bootstrap_host fails (returns, so a retry or the HTTPS fallback can follow) with the manual step
+
+stub_curl_fail; stub_keyscan_fail
+out="$(
+    # shellcheck disable=SC2034  # read by the eval'd bootstrap_host function
+    ssh_dir="${work}/ssh_boot"
+    export PATH="${work}/bin:${PATH}"
+    # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
+    log() { :; }
+    # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 9; }
+    eval "$boot_body"
+    eval "$(sed -n '/^ensure_github_known_hosts()$/,/^}$/p' "${root}/bootstrap_host")"
+    ensure_github_known_hosts 2>&1
+    echo "rc=$?"
+)" || true
+assert_contains 'bootstrap_host reports the missing host key' "$out" 'could not add the github.com host key'
+assert_contains 'and returns non-zero rather than dying, so callers can retry or fall back to HTTPS' "$out" 'rc=1'
+assert_not_contains 'it does not call die itself' "$out" 'DIE:'
+assert_contains 'and prints the manual command' "$out" 'curl -fsS https://api.github.com/meta'
+assert_contains 'and the way around SSH' "$out" '--public-only'
+
+# --- provision_init_files: a public-only run adds no SSH host key ------------------------------------
+guard="$(grep -B1 '^    ensure_github_known_hosts$' "${root}/provision_init_files" | head -n 1)"
+assert_contains 'provision_init_files only seeds host keys when not public-only' "$guard" 'public_only -eq 0'
+
+test_summary

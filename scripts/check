@@ -16,13 +16,23 @@ echo "==> tests"
 shopt -s nullglob
 tests=(tests/*.test)
 shopt -u nullglob
+failed=()
 if [[ ${#tests[@]} -eq 0 ]]; then
   echo "no tests/*.test"
 else
+  # Run every test, so one failure does not hide the ones after it; report all of them at the end.
   for t in "${tests[@]}"; do
     echo "--> $t"
-    bash "$t"
+    if ! bash "$t"; then
+      failed+=("$t")
+    fi
   done
+fi
+
+if [[ -n "${failed[*]:-}" ]]; then
+  echo "==> scripts/check FAILED: ${#failed[@]} of ${#tests[@]} test file(s)" >&2
+  printf '    %s\n' "${failed[@]}" >&2
+  exit 1
 fi
 
 echo "==> scripts/check passed"

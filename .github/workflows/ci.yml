@@ -81,7 +81,14 @@ jobs:
 
       - name: Tests
         run: |
+          # Run every test file, so one failure does not hide the ones after it; fail at the end.
+          failed=()
           for t in tests/*.test; do
             [[ -f "$t" ]] || continue
-            bash "$t"
+            echo "--> $t"
+            bash "$t" || failed+=("$t")
           done
+          if [[ ${#failed[@]} -gt 0 ]]; then
+            echo "FAILED test files: ${failed[*]}" >&2
+            exit 1
+          fi

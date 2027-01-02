@@ -22,7 +22,7 @@
 # Absolute tool paths from `provision_init_files` (see ~/.config/init-files/tools.<hostname>).
 # Host scope matches PS1: macOS ComputerName (not Bonjour LocalHostName / hostname -s).
 # Bump when provision's record_tool set changes (keep in sync with provision_init_files).
-INIT_FILES_TOOLS_REVISION=13
+INIT_FILES_TOOLS_REVISION=14
 # Defined before tools load so we do not depend on init_tool_scutil.
 _init_files_raw_host_label()
 {
@@ -91,6 +91,10 @@ fi
 if [[ -f "${_init_files_clone_dir}/lib/config_paths" ]]; then
     # shellcheck disable=SC1091
     . "${_init_files_clone_dir}/lib/config_paths"
+fi
+if [[ -f "${_init_files_clone_dir}/lib/anonymous_git" ]]; then
+    # shellcheck disable=SC1091
+    . "${_init_files_clone_dir}/lib/anonymous_git"
 fi
 if [[ -f "${_init_files_clone_dir}/lib/blumkin_config" ]]; then
     # shellcheck disable=SC1091
@@ -11373,10 +11377,16 @@ EOF
             printf 'refresh_vimrc: vim not found\n' >&2
             return 1
         }
+        # A public-only host clones anonymously, as provision did (no inherited rewrite to SSH, no credential).
+        local -a plug_runner=()
+        if declare -F init_files_public_only_active >/dev/null 2>&1 && init_files_public_only_active \
+            && declare -F init_files_run_anonymous >/dev/null 2>&1; then
+            plug_runner=(init_files_run_anonymous)
+        fi
         # Prefer --not-a-term when available (Vim 8.2+) to avoid TTY plugin UI.
-        if ! "$vim_bin" -n --not-a-term -u "$vimrc_dest" \
+        if ! ${plug_runner[@]+"${plug_runner[@]}"} "$vim_bin" -n --not-a-term -u "$vimrc_dest" \
             +PlugInstall +PlugUpdate +qall </dev/null >/dev/null 2>&1 \
-            && ! "$vim_bin" -n -u "$vimrc_dest" \
+            && ! ${plug_runner[@]+"${plug_runner[@]}"} "$vim_bin" -n -u "$vimrc_dest" \
             +PlugInstall +PlugUpdate +qall </dev/null >/dev/null 2>&1; then
             printf 'refresh_vimrc: PlugInstall/Update failed\n' >&2
             return 1
@@ -12531,6 +12541,72 @@ function set_agent_iterm_badge()
     fi
 }
 
+# Find the ssh-agent that holds a key when this shell has no SSH_AUTH_SOCK (an agent's tool shell, a
+# non-login job). OpenSSH binds agent sockets as ~/.ssh/agent/s.*; the one with the key is not always the
+# newest. Also tries the socket start_agent recorded in ~/.ssh/environment. Prints `export SSH_AUTH_SOCK=...` for the first live agent that lists KEY (any key when no KEY is
+# given), so `eval "$(ssh_agent_find [KEY])"` sets it. Read-only: it never starts an agent or adds a key.
+function ssh_agent_find()
+{
+    local key="" fp="" sock out rc add_cmd keygen_cmd
+    local -a candidates=()
+
+    case "${1:-}" in
+        -h | --help)
+            echo "Usage: eval \"\$(ssh_agent_find [KEY_FILE])\""
+            echo "  Print an export line for the ssh-agent (a socket under ~/.ssh/agent/) that lists KEY_FILE's key, or any key."
+            return 0
+            ;;
+    esac
+    key="${1:-}"
+    add_cmd="${init_tool_ssh_add:-}"
+    if [[ -z "$add_cmd" || ! -x "$add_cmd" ]]; then
+        add_cmd="$(command -v ssh-add 2>/dev/null || true)"
+    fi
+    [[ -n "$add_cmd" ]] || { echo "ssh_agent_find: ssh-add not found" >&2; return 2; }
+    if [[ -n "$key" ]]; then
+        [[ -f "$key" ]] || { echo "ssh_agent_find: no such key file: ${key}" >&2; return 2; }
+        keygen_cmd="${init_tool_ssh_keygen:-}"
+        if [[ -z "$keygen_cmd" || ! -x "$keygen_cmd" ]]; then
+            keygen_cmd="$(command -v ssh-keygen 2>/dev/null || true)"
+        fi
+        [[ -n "$keygen_cmd" ]] || { echo "ssh_agent_find: ssh-keygen not found" >&2; return 2; }
+        fp="$("$keygen_cmd" -lf "$key" 2>/dev/null | awk '{print $2}')"
+        [[ -n "$fp" ]] || { echo "ssh_agent_find: cannot read a fingerprint from ${key}" >&2; return 2; }
+    fi
+
+    # This shell's own agent first, then the sockets newest first.
+    [[ -z "${SSH_AUTH_SOCK:-}" ]] || candidates+=("$SSH_AUTH_SOCK")
+    # The socket start_agent saved (older OpenSSH binds outside ~/.ssh/agent/).
+    sock="$(sed -n -E 's/^(export[[:space:]]+)?SSH_AUTH_SOCK=([^;[:space:]]+).*/\2/p' "${ssh_env:-$HOME/.ssh/environment}" 2>/dev/null | tail -n 1 | tr -d "\"'")"
+    [[ -z "$sock" ]] || candidates+=("$sock")
+    while IFS= read -r sock; do
+        [[ -n "$sock" ]] && candidates+=("$sock")
+    done < <(
+        # Glob options are the caller's; this listing needs the defaults whatever they are (set -f would hand
+        # ls the literal pattern, nullglob would list the current directory).
+        set +f
+        shopt -u nullglob failglob 2>/dev/null || true
+        ls -1t "$HOME"/.ssh/agent/s.* 2>/dev/null || true
+    )
+
+    for sock in ${candidates[@]+"${candidates[@]}"}; do
+        [[ -S "$sock" ]] || continue
+        rc=0
+        out="$(SSH_AUTH_SOCK="$sock" "$add_cmd" -l 2>/dev/null)" || rc=$?
+        (( rc == 0 )) || continue
+        if [[ -z "$fp" ]] || grep -qF -- "$fp" <<< "$out"; then
+            printf 'export SSH_AUTH_SOCK=%q\n' "$sock"
+            return 0
+        fi
+    done
+    if [[ -n "$key" ]]; then
+        echo "ssh_agent_find: no agent under ~/.ssh/agent/ lists ${key} (load it: ssh-add ${key})" >&2
+    else
+        echo "ssh_agent_find: no agent under ~/.ssh/agent/ has a key loaded (ssh-add KEY)" >&2
+    fi
+    return 1
+}
+
 # Open / use / close a persistent multiplexed SSH connection (a ControlMaster) to any host
 # (see ssh_master).
 # shellcheck disable=SC2120  # arguments come from the interactive prompt
@@ -12701,7 +12777,7 @@ function _init_files_ssh_master_complete()
     fi
     local h
     if [[ "$cur" == -* && -z "$quote" ]]; then
-        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --help" -- "$cur")
+        while IFS= read -r h; do [[ -n "$h" ]] && COMPREPLY+=("${h:${#keep}}"); done < <(compgen -W "--socket --port --identity --like --batch --persist --tty --print --all --no-clean --help" -- "$cur")
         return 0
     fi
     if [[ -z "$action" ]]; then
