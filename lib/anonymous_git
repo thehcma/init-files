@@ -1,0 +1,32 @@
+# shellcheck shell=bash
+# init_files_run_anonymous CMD [ARG...]: run CMD (vim, for plugin clones) so that every `git` it starts is anonymous:
+# no credential helper, no prompt, no ssh protocol, and none of the user's git configuration (a global https->ssh
+# url.insteadOf rewrite, an http.extraHeader with a token, a shared home's leftovers from another host).
+#
+# Done with a `git` wrapper first on PATH rather than GIT_CONFIG_GLOBAL / GIT_CONFIG_COUNT, because those need
+# git 2.32 / 2.31 and Rocky 8 ships 2.18: the wrapper gives git an empty HOME and XDG_CONFIG_HOME (so the global
+# config files do not exist) and passes `-c` overrides, which every git has. Only git sees the empty HOME; CMD
+# keeps its own. Bash 3.2-portable; sourced by provision_init_files and bashrc (refresh_vimrc).
+init_files_run_anonymous()
+{
+    local real_git dir rc=0
+
+    real_git="${init_tool_git:-}"
+    if [[ -z "$real_git" || ! -x "$real_git" ]]; then
+        real_git="$(command -v git 2>/dev/null || true)"
+    fi
+    [[ -n "$real_git" ]] || { echo "init_files_run_anonymous: git not found" >&2; return 2; }
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/init-files-anon-git.XXXXXX")" || return 2
+    mkdir -p "${dir}/empty" "${dir}/bin"
+    {
+        printf '#!/bin/sh\n'
+        printf 'unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS\n'
+        printf 'HOME=%q XDG_CONFIG_HOME=%q GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 SSH_ASKPASS=false GIT_ASKPASS=false\n' "${dir}/empty" "${dir}/empty"
+        printf 'export HOME XDG_CONFIG_HOME GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT SSH_ASKPASS GIT_ASKPASS\n'
+        printf 'exec %q -c credential.helper= -c protocol.ssh.allow=never -c protocol.git.allow=never "$@"\n' "$real_git"
+    } > "${dir}/bin/git"
+    chmod 700 "${dir}/bin/git"
+    PATH="${dir}/bin:${PATH}" "$@" || rc=$?
+    rm -rf "$dir"
+    return "$rc"
+}

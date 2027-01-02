@@ -53,7 +53,7 @@ tools_for() { # tools_for HEADLESS(0|1) TERMUX(0|1)
         # shellcheck disable=SC2034  # read by the eval'd record_linux_desktop_tools
         hint_gvim=""
         # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
-        record_tool() { recorded+="$1 "; }
+        record_tool() { recorded+="$1:${record_quiet_missing:-0} "; }
         # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
         is_headless_linux() { [[ "$h" == 1 ]]; }
         # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
@@ -62,9 +62,9 @@ tools_for() { # tools_for HEADLESS(0|1) TERMUX(0|1)
         printf '%s' "${recorded% }"
     )
 }
-assert_eq 'a desktop Linux host is offered gvim, the X11 / KDE / VNC tools and lsb_release' "$(tools_for 0 0)" 'gvim vncserver vncconfig terminator google-chrome kwin lsb_release'
-assert_eq 'a headless host is offered only lsb_release (a terminal command the version alias needs)' "$(tools_for 1 0)" 'lsb_release'
-assert_eq 'Termux keeps gvim and skips the rest, as before' "$(tools_for 0 1)" 'gvim'
+assert_eq 'a desktop Linux host records gvim, the X11 / KDE / VNC tools and lsb_release, all offered when missing' "$(tools_for 0 0)" 'gvim:0 vncserver:0 vncconfig:0 terminator:0 google-chrome:0 kwin:0 lsb_release:0'
+assert_eq 'a headless host still records them (an installed one keeps its path) but does not offer a missing one, except lsb_release' "$(tools_for 1 0)" 'gvim:1 vncserver:1 vncconfig:1 terminator:1 google-chrome:1 kwin:1 lsb_release:0'
+assert_eq 'Termux records gvim only, as before' "$(tools_for 0 1)" 'gvim:0'
 prov_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/provision_init_files" | head -n 1)"
 bash_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/bashrc" | head -n 1)"
 assert_eq 'INIT_FILES_TOOLS_REVISION is the same in provision_init_files and bashrc' "$prov_rev" "$bash_rev"
@@ -122,6 +122,13 @@ out="$(find_agent)"
 assert_eq 'with no key named, the first agent that has any key is found' "$out" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
 assert_eq 'the same agent is found with set -f and nullglob in effect in the caller' "$(find_agent_globs "${work}/key")" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
 assert_contains 'a missing key file is an error' "$(find_agent "${work}/nope")" 'no such key file'
+# An agent whose socket is outside ~/.ssh/agent/ is found through the file start_agent saved.
+mkdir -p "${work}/elsewhere"
+start_agent "${work}/elsewhere/agent.sock"
+SSH_AUTH_SOCK="${work}/elsewhere/agent.sock" ssh-add -q "${work}/key_other"
+printf 'SSH_AUTH_SOCK=%s; export SSH_AUTH_SOCK;\necho Agent pid 1;\n' "${work}/elsewhere/agent.sock" > "${home}/.ssh/environment"
+assert_eq 'a socket recorded in ~/.ssh/environment is found even outside ~/.ssh/agent/' "$(find_agent "${work}/key_other")" "export SSH_AUTH_SOCK=${work}/elsewhere/agent.sock"
+rm -f "${home}/.ssh/environment"
 # The export line is valid for eval.
 eval "$(find_agent "${work}/key")"
 assert_eq 'eval of the output sets SSH_AUTH_SOCK' "$SSH_AUTH_SOCK" "${home}/.ssh/agent/s.AAAA.agent.1"
@@ -129,26 +136,37 @@ unset SSH_AUTH_SOCK
 
 # --- print_verify_scope (bootstrap_host) --------------------------------------------------------------
 eval "$(sed -n '/^print_verify_scope()$/,/^}$/p' "${root}/bootstrap_host")"
+eval "$(sed -n '/^list_bashrc_backups()$/,/^}$/p' "${root}/bootstrap_host")"
 scope_home="${work}/scope_home"
 mkdir -p "$scope_home"
-# shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
-scope() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME; HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
+# shellcheck disable=SC2034  # read by the eval'd print_verify_scope
+cloned_now=0
+# shellcheck disable=SC2034  # public_only, no_dev and cloned_now are read by the eval'd print_verify_scope
+scope() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME XDG_DATA_HOME INIT_FILES_PRIVATE_CONFIG_DIR; HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
 
 out="$(scope 1 1)"
 assert_contains 'a public-only summary says what was skipped' "$out" 'skipped:  GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)'
 assert_contains 'a no-dev summary says the dev tools are optional' "$out" '(--no-dev)'
-assert_contains 'it says what was done' "$out" 'did:      clone, tool discovery'
+assert_contains 'it says what was done' "$out" 'did:      existing clone reused, tool discovery'
 assert_not_contains 'no backup line without a backup' "$out" 'backup:'
 
-# The backup is the greatest name (YYYYmmdd-HHMMSS), not the newest mtime: provision copies with cp -p, so the
-# newest backup can carry an old mtime.
+# Only a backup this run created is reported, and the newest of those is the greatest name (provision copies
+# with cp -p, so a backup's mtime is the original file's).
 : > "${scope_home}/.bashrc.bak.20270101-120000"
 : > "${scope_home}/.bashrc.bak.20260101-120000"
 touch -t 202001010000 "${scope_home}/.bashrc.bak.20270101-120000"
 touch -t 202701010000 "${scope_home}/.bashrc.bak.20260101-120000"
+# shellcheck disable=SC2034  # read by the eval'd print_verify_scope
+bashrc_backups_before="${scope_home}/.bashrc.bak.20270101-120000"$'\n'"${scope_home}/.bashrc.bak.20260101-120000"
+assert_not_contains 'backups from earlier runs are not reported as this run replacing ~/.bashrc' "$(scope 0 0)" 'backup:'
+: > "${scope_home}/.bashrc.bak.20260601-120000"
 out="$(scope 0 0)"
-assert_contains 'the replaced ~/.bashrc is named with its newest backup by name, not by mtime' "$out" 'kept as ~/.bashrc.bak.20270101-120000'
+assert_contains 'the backup this run created is named' "$out" 'kept as ~/.bashrc.bak.20260601-120000'
 assert_contains 'a full install skips nothing' "$out" 'skipped:  nothing'
+assert_contains 'a reused checkout is not reported as a clone' "$out" 'did:      existing clone reused'
+# shellcheck disable=SC2034  # cloned_now is read by the eval'd print_verify_scope
+out="$(cloned_now=1; scope 0 0)"
+assert_contains 'a fresh clone is reported' "$out" 'did:      clone, tool discovery'
 
 # The allowlist note follows what bashrc reads: the environment, else the file for this install mode.
 out="$(scope 1 0)"
@@ -168,6 +186,18 @@ echo 'INIT_FILES_DEFAULT_USERS=alice' > "${scope_home}/.config/init-files/defaul
 assert_not_contains 'a public-only host with its own allowlist has no note' "$(scope 1 0)" 'no alternate-user allowlist'
 rm -f "${scope_home}/.config/init-files/default-users.env" "${scope_home}/.local/share/config/init-files/default-users.env"
 # shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
+# shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
+scope_env() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME XDG_DATA_HOME INIT_FILES_PRIVATE_CONFIG_DIR; export "${1?}"; HOME="$scope_home"; public_only="$2"; no_dev=0; print_verify_scope); }
+# The overlay is where bashrc looks: INIT_FILES_PRIVATE_CONFIG_DIR, else XDG_DATA_HOME, else ~/.local/share.
+mkdir -p "${work}/xdg_data/config/init-files" "${work}/priv/init-files"
+echo 'INIT_FILES_DEFAULT_USERS=alice' > "${work}/xdg_data/config/init-files/default-users.env"
+assert_not_contains 'an allowlist under XDG_DATA_HOME counts' "$(scope_env XDG_DATA_HOME="${work}/xdg_data" 0)" 'no alternate-user allowlist'
+echo 'INIT_FILES_DEFAULT_USERS=bob' > "${work}/priv/init-files/default-users.env"
+assert_not_contains 'an allowlist under INIT_FILES_PRIVATE_CONFIG_DIR counts' "$(scope_env INIT_FILES_PRIVATE_CONFIG_DIR="${work}/priv" 0)" 'no alternate-user allowlist'
+# A file with only the legacy singular variable is an allowlist too (bashrc merges it in).
+echo 'INIT_FILES_DEFAULT_USER=carol' > "${work}/priv/init-files/default-users.env"
+assert_not_contains 'a legacy INIT_FILES_DEFAULT_USER-only file counts' "$(scope_env INIT_FILES_PRIVATE_CONFIG_DIR="${work}/priv" 0)" 'no alternate-user allowlist'
+# shellcheck disable=SC2034  # no_dev is read by the eval'd print_verify_scope
 out="$(unset INIT_FILES_DEFAULT_USER XDG_CONFIG_HOME; export INIT_FILES_DEFAULT_USERS="carol"; HOME="$scope_home"; public_only=1; no_dev=0; print_verify_scope)"
 assert_not_contains 'an allowlist exported in the environment counts, with no file at all' "$out" 'no alternate-user allowlist'
 
@@ -199,14 +229,24 @@ else
 fi
 
 # --- public-only PlugInstall runs with git isolated ------------------------------------------------------
+# A home with an https->ssh rewrite, a credential helper and an extra header: what a public-only plugin clone must
+# never see. The vim stub asks the `git` that vim would run (first on PATH) what configuration it sees.
+eval "$(sed -n '/^init_files_run_anonymous()$/,/^}$/p' "${root}/lib/anonymous_git")"
 eval "$(sed -n '/^run_vim_plug_install()$/,/^}$/p' "${root}/provision_init_files")"
-plug_out="${work}/plug.env"
-printf '#!/usr/bin/env bash\nenv | grep -E "^GIT_|^SSH_ASKPASS" | sort > "%s"\n' "$plug_out" > "${work}/vimstub"
+plug_out="${work}/plug.out"
+plughome="${work}/plughome"
+mkdir -p "$plughome"
+git config --file "${plughome}/.gitconfig" 'url.git@github.com:.insteadOf' 'https://github.com/'
+git config --file "${plughome}/.gitconfig" credential.helper 'store --file /nonexistent'
+# shellcheck disable=SC2016  # the stub's own $HOME is expanded when the stub runs
+printf '#!/usr/bin/env bash\n{ git config --global --get-regexp "^(url|credential)" ; git config --get protocol.ssh.allow ; git config --get http.extraheader ; echo "home=$HOME" ; echo "prompt=${GIT_TERMINAL_PROMPT:-unset}"; } > "%s" 2>&1\n' "$plug_out" > "${work}/vimstub"
 chmod +x "${work}/vimstub"
 plug_run() { # plug_run PUBLIC_ONLY
     (
         unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
-        HOME="${work}/plughome"; mkdir -p "$HOME"
+        HOME="$plughome"
+        # An inherited -c style setting (GIT_CONFIG_PARAMETERS) must not reach the clones either.
+        export GIT_CONFIG_PARAMETERS="'http.extraheader=Authorization: Bearer secret'"
         # shellcheck disable=SC2034  # read by the eval'd run_vim_plug_install
         public_only="$1"
         # shellcheck disable=SC2034  # read by the eval'd run_vim_plug_install
@@ -221,11 +261,14 @@ plug_run() { # plug_run PUBLIC_ONLY
     )
 }
 out="$(plug_run 1)"
-assert_contains 'public-only PlugInstall ignores the global git config (an https->ssh rewrite)' "$out" 'GIT_CONFIG_GLOBAL=/dev/null'
-assert_contains 'and the system one' "$out" 'GIT_CONFIG_SYSTEM=/dev/null'
-assert_contains 'and never prompts' "$out" 'GIT_TERMINAL_PROMPT=0'
-assert_contains 'and forbids the ssh protocol' "$out" 'GIT_CONFIG_VALUE_1=never'
+assert_not_contains 'public-only PlugInstall does not see an https->ssh rewrite' "$out" 'insteadof'
+assert_not_contains 'nor a credential helper' "$out" 'credential'
+assert_not_contains 'nor an inherited extra header' "$out" 'secret'
+assert_contains 'it forbids the ssh protocol' "$out" 'never'
+assert_contains 'vim itself keeps its own HOME (its plugin directories)' "$out" "home=${plughome}"
 out="$(plug_run 0)"
-assert_not_contains 'a credentialed install leaves git configuration alone' "$out" 'GIT_CONFIG_GLOBAL'
+assert_contains 'a credentialed install leaves git configuration alone' "$out" 'insteadof'
+assert_contains 'including the extra header it inherited' "$out" 'Bearer secret'
+assert_eq 'the wrapper directory is gone afterwards' "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'init-files-anon-git.*' 2>/dev/null | wc -l | tr -d ' ')" '0'
 
 test_summary

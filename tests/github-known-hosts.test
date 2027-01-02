@@ -129,8 +129,9 @@ else
     fail_case 'bootstrap_host carries an identical copy of init_files_seed_github_known_hosts'
 fi
 
-# --- bootstrap_host stops with the manual step when no host key can be added
-stub_curl_fail; stub_keyscan_fail ------------------------
+# --- bootstrap_host fails (returns, so a retry or the HTTPS fallback can follow) with the manual step
+
+stub_curl_fail; stub_keyscan_fail
 out="$(
     # shellcheck disable=SC2034  # read by the eval'd bootstrap_host function
     ssh_dir="${work}/ssh_boot"
@@ -138,12 +139,15 @@ out="$(
     # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
     log() { :; }
     # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
-    die() { printf 'DIE: %s\n' "$*" >&2; return 1; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 9; }
     eval "$boot_body"
     eval "$(sed -n '/^ensure_github_known_hosts()$/,/^}$/p' "${root}/bootstrap_host")"
     ensure_github_known_hosts 2>&1
+    echo "rc=$?"
 )" || true
-assert_contains 'bootstrap_host dies instead of continuing to a git error' "$out" 'DIE: could not add the github.com host key'
+assert_contains 'bootstrap_host reports the missing host key' "$out" 'could not add the github.com host key'
+assert_contains 'and returns non-zero rather than dying, so callers can retry or fall back to HTTPS' "$out" 'rc=1'
+assert_not_contains 'it does not call die itself' "$out" 'DIE:'
 assert_contains 'and prints the manual command' "$out" 'curl -fsS https://api.github.com/meta'
 assert_contains 'and the way around SSH' "$out" '--public-only'
 

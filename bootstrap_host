@@ -535,7 +535,11 @@ EOF
         "configure GitHub SSH (snippet + insteadOf + known_hosts)" \
         'ensure_ssh_config_include && write_github_ssh_snippet && set_github_ssh_insteadof && ensure_github_known_hosts' \
         "[[ -f \"\$ssh_github_snippet\" ]]" \
-        || die "GitHub SSH configuration failed"
+        || {
+            # The host key (or another step) could not be set up: HTTPS is the way out when it is available.
+            fallback_github_https_after_ssh_fail && return 0
+            die "GitHub SSH configuration failed"
+        }
 
     if [[ -f "$ssh_key" ]]; then
         bootstrap_step_run \
@@ -1023,10 +1027,16 @@ ensure_github_known_hosts()
     if init_files_seed_github_known_hosts "${ssh_dir}/known_hosts" log; then
         return 0
     fi
-    die "could not add the github.com host key to ~/.ssh/known_hosts (no route to api.github.com or github.com:22?).
+    # Return, never die: the guided runner offers a retry, and both setup paths then try the HTTPS fallback.
+    cat >&2 <<'EOF_KH'
+
+ERROR: could not add the github.com host key to ~/.ssh/known_hosts (no route to api.github.com or github.com:22?).
 Add it by hand, then re-run:
-  curl -fsS https://api.github.com/meta | grep -oE '\"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+\"' | tr -d '\"' | sed 's/^/github.com /' >> ~/.ssh/known_hosts
-Or avoid SSH for GitHub: bootstrap_host --github-https, or --public-only"
+  curl -fsS https://api.github.com/meta | grep -oE '"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+"' | tr -d '"' | sed 's/^/github.com /' >> ~/.ssh/known_hosts
+Or avoid SSH for GitHub: bootstrap_host --github-https, or --public-only
+
+EOF_KH
+    return 1
 }
 
 set_github_ssh_insteadof()
@@ -1457,7 +1467,10 @@ EOF
     ensure_ssh_config_include
     write_github_ssh_snippet
     set_github_ssh_insteadof
-    ensure_github_known_hosts
+    if ! ensure_github_known_hosts; then
+        fallback_github_https_after_ssh_fail && return 0
+        die "no github.com host key and HTTPS fallback unavailable (add the key by hand, install/login gh, or use --github-https)"
+    fi
     if [[ -f "$ssh_key" ]]; then
         cache_preferred_ssh_key
     elif [[ -f "$github_ed25519_key" ]]; then
@@ -1515,6 +1528,19 @@ setup_https_mode()
     fi
 }
 
+# This run's own record, for print_verify_scope: whether it cloned, and the backups that already existed.
+cloned_now=0
+bashrc_backups_before=""
+
+list_bashrc_backups()
+{
+    local f
+    for f in "${HOME}"/.bashrc.bak.*; do
+        [[ -e "$f" ]] && printf '%s\n' "$f"
+    done
+    return 0
+}
+
 clone_repo_if_needed()
 {
     require_cmd git
@@ -1529,6 +1555,7 @@ clone_repo_if_needed()
 
     mkdir -p "$(dirname "$clone_dir")" || die "cannot create $(dirname "$clone_dir")"
     log "Cloning  $repo_https -> $clone_dir"
+    cloned_now=1
     if [[ $public_only -eq 1 ]]; then
         # Anonymous: never prompt, never use a credential helper.
         # Ignore global/system git config: a url.*.insteadOf https->ssh rewrite would
@@ -1561,6 +1588,7 @@ run_install()
     local install_bin="${clone_dir}/provision_init_files"
     [[ -x "$install_bin" ]] || die "missing executable $install_bin"
 
+    bashrc_backups_before="$(list_bashrc_backups)"
     log "Running  $install_bin ${install_args[*]:-}"
     # shellcheck disable=SC2086
     "$install_bin" ${install_args[@]+"${install_args[@]}"}
@@ -1573,18 +1601,25 @@ print_verify_scope()
 
     # provision names a backup .bashrc.bak.YYYYmmdd-HHMMSS (copied with cp -p, so the modification time is the
     # original file's): the newest is the greatest name, not the newest mtime.
+    # Only a backup this run created counts: an earlier one says nothing about this run.
     backup=""
-    for f in "${HOME}"/.bashrc.bak.*; do
-        [[ -e "$f" ]] || continue
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        grep -qxF -- "$f" <<< "$bashrc_backups_before" && continue
         if [[ -z "$backup" || "$f" > "$backup" ]]; then backup="$f"; fi
-    done
+    done < <(list_bashrc_backups)
     if [[ -n "$backup" ]]; then
         # "~" built by hand: whether ${var/#$HOME/~} tilde-expands its replacement differs between bash versions.
         [[ "$backup" == "${HOME}"/* ]] && backup="~${backup#"${HOME}"}"
         printf 'backup:   the previous ~/.bashrc was replaced by the symlink; kept as %s\n' "$backup"
     fi
 
-    did="clone, tool discovery, ~/.bashrc symlink, vim and claude/copilot config links"
+    if [[ $cloned_now -eq 1 ]]; then
+        did="clone"
+    else
+        did="existing clone reused"
+    fi
+    did="${did}, tool discovery, ~/.bashrc symlink, vim and claude/copilot config links"
     skipped=""
     if [[ $public_only -eq 1 ]]; then
         skipped="GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)"
@@ -1601,12 +1636,14 @@ print_verify_scope()
     if [[ $public_only -eq 1 ]]; then
         users_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/default-users.env"
     else
-        users_file="${HOME}/.local/share/config/init-files/default-users.env"
+        users_file="${INIT_FILES_PRIVATE_CONFIG_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/config}/init-files/default-users.env"
     fi
     if [[ -n "${INIT_FILES_DEFAULT_USERS+x}" ]]; then
         users_val="${INIT_FILES_DEFAULT_USERS:-}"
     elif [[ -f "$users_file" ]]; then
-        users_val="$(sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?INIT_FILES_DEFAULT_USERS=//p" "$users_file" | tail -n 1 | sed -E "s/^[\"']//; s/[\"'][[:space:]]*\$//; s/[[:space:]]+\$//")"
+        # Source it in a subshell the way bashrc does; either variable counts (the legacy singular one too).
+        # shellcheck disable=SC1090
+        users_val="$( (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER; . "$users_file" > /dev/null 2>&1; printf '%s%s' "${INIT_FILES_DEFAULT_USERS:-}" "${INIT_FILES_DEFAULT_USER:-}") 2>/dev/null || true)"
     fi
     if [[ -z "$users_val" && -z "${INIT_FILES_DEFAULT_USER:-}" ]]; then
         printf 'users:    no alternate-user allowlist; the prompt shows no alternate-user badge\n'

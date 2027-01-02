@@ -542,37 +542,40 @@ is_headless_linux()
 # alias needs it), so it is recorded wherever the X11 ones are skipped except Termux, whatever the desktop.
 record_linux_desktop_tools()
 {
-    if ! is_headless_linux; then
-        record_tool gvim optional "${hint_gvim}" \
-            /usr/bin/gvim \
-            /usr/local/bin/gvim \
-            /bin/gvim
-    fi
+    # Installed desktop tools are always recorded (startvnc and friends need the path); on a headless host a missing
+    # one is just not offered. Dynamic scope: record_tool reads it.
+    local record_quiet_missing=0
+    is_headless_linux && record_quiet_missing=1
+
+    record_tool gvim optional "${hint_gvim}" \
+        /usr/bin/gvim \
+        /usr/local/bin/gvim \
+        /bin/gvim
 
     is_termux && return 0
 
-    if ! is_headless_linux; then
-        record_tool vncserver optional "sudo dnf install tigervnc-server   # or apt install tigervnc-standalone-server" \
-            /usr/bin/vncserver
+    record_tool vncserver optional "sudo dnf install tigervnc-server   # or apt install tigervnc-standalone-server" \
+        /usr/bin/vncserver
 
-        record_tool vncconfig optional "tigervnc package" \
-            /usr/bin/vncconfig
+    record_tool vncconfig optional "tigervnc package" \
+        /usr/bin/vncconfig
 
-        record_tool terminator optional "sudo dnf install terminator   # or apt install terminator" \
-            /usr/bin/terminator
+    record_tool terminator optional "sudo dnf install terminator   # or apt install terminator" \
+        /usr/bin/terminator
 
-        record_tool google-chrome optional "Google Chrome package" \
-            /usr/bin/google-chrome \
-            /usr/bin/google-chrome-stable \
-            /usr/bin/chromium-browser \
-            /usr/bin/chromium
+    record_tool google-chrome optional "Google Chrome package" \
+        /usr/bin/google-chrome \
+        /usr/bin/google-chrome-stable \
+        /usr/bin/chromium-browser \
+        /usr/bin/chromium
 
-        record_tool kwin optional "KDE Plasma (kwin)" \
-            /usr/bin/kwin \
-            /usr/bin/kwin_x11 \
-            /usr/bin/kwin_wayland
-    fi
+    record_tool kwin optional "KDE Plasma (kwin)" \
+        /usr/bin/kwin \
+        /usr/bin/kwin_x11 \
+        /usr/bin/kwin_wayland
 
+    # A terminal command (the `version` alias needs it): offered on every Linux host.
+    record_quiet_missing=0
     record_tool lsb_release optional "sudo dnf install redhat-lsb-core   # or apt install lsb-release" \
         /usr/bin/lsb_release
 }
@@ -620,6 +623,11 @@ is_modern_macos()
     || init_files_die "missing ${repo_dir}/lib/github_known_hosts (clone incomplete?)"
 # shellcheck disable=SC1091
 . "${repo_dir}/lib/github_known_hosts"
+
+[[ -f "${repo_dir}/lib/anonymous_git" ]] \
+    || init_files_die "missing ${repo_dir}/lib/anonymous_git (clone incomplete?)"
+# shellcheck disable=SC1091
+. "${repo_dir}/lib/anonymous_git"
 [[ -f "${repo_dir}/lib/tool_version_cache" ]] \
     || init_files_die "missing ${repo_dir}/lib/tool_version_cache (clone incomplete?)"
 # shellcheck disable=SC1091
@@ -766,6 +774,9 @@ record_tool()
         if [[ "$required" == "required" ]]; then
             REQUIRED_MISSING+=("$name|$hint")
             log "  MISSING  ${name} (required) — ${hint}"
+        elif [[ "${record_quiet_missing:-0}" -eq 1 ]]; then
+            # Absent and not wanted on this host (a desktop tool on a headless server): recorded empty, not offered.
+            log "  absent   ${name} (not offered on this host)"
         else
             OPTIONAL_MISSING+=("$name|$hint")
             if [[ $no_dev -eq 1 ]] && is_dev_tool "$name"; then
@@ -3205,22 +3216,15 @@ run_vim_plug_install()
         return 1
     }
     mkdir -p "${HOME}/.vim/plugged" "${HOME}/.vim/undo" 2>/dev/null || true
-    # A public-only host uses no credential and no SSH: the plugin clones (https://github.com/...) must not be
-    # rewritten to SSH by an https->ssh url.insteadOf in a global or inherited git config (a shared home can carry
-    # one from another host), never prompt, and never use the ssh protocol or a credential helper.
-    local -a plug_env=()
-    if [[ $public_only -eq 1 ]]; then
-        plug_env=(
-            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
-            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false SSH_ASKPASS=false
-            GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
-            GIT_CONFIG_KEY_1=protocol.ssh.allow GIT_CONFIG_VALUE_1=never
-        )
-    fi
+    # A public-only host uses no credential and no SSH: the plugin clones (https://github.com/...) run through
+    # init_files_run_anonymous (lib/anonymous_git), so no inherited git configuration can turn them into SSH or
+    # send a credential. Any other install runs vim as is.
+    local -a runner=()
+    [[ $public_only -eq 1 ]] && runner=(init_files_run_anonymous)
     # Headless PlugInstall; warn-only for provision_init_files.
-    if ! env ${plug_env[@]+"${plug_env[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
+    if ! ${runner[@]+"${runner[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
         --not-a-term </dev/null >/dev/null 2>&1 \
-        && ! env ${plug_env[@]+"${plug_env[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
+        && ! ${runner[@]+"${runner[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
         </dev/null >/dev/null 2>&1; then
         log "WARN     vim PlugInstall failed (network?). Retry: refresh_vimrc"
         return 1

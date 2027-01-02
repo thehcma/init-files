@@ -92,6 +92,10 @@ if [[ -f "${_init_files_clone_dir}/lib/config_paths" ]]; then
     # shellcheck disable=SC1091
     . "${_init_files_clone_dir}/lib/config_paths"
 fi
+if [[ -f "${_init_files_clone_dir}/lib/anonymous_git" ]]; then
+    # shellcheck disable=SC1091
+    . "${_init_files_clone_dir}/lib/anonymous_git"
+fi
 if [[ -f "${_init_files_clone_dir}/lib/blumkin_config" ]]; then
     # shellcheck disable=SC1091
     . "${_init_files_clone_dir}/lib/blumkin_config"
@@ -11373,10 +11377,16 @@ EOF
             printf 'refresh_vimrc: vim not found\n' >&2
             return 1
         }
+        # A public-only host clones anonymously, as provision did (no inherited rewrite to SSH, no credential).
+        local -a plug_runner=()
+        if declare -F init_files_public_only_active >/dev/null 2>&1 && init_files_public_only_active \
+            && declare -F init_files_run_anonymous >/dev/null 2>&1; then
+            plug_runner=(init_files_run_anonymous)
+        fi
         # Prefer --not-a-term when available (Vim 8.2+) to avoid TTY plugin UI.
-        if ! "$vim_bin" -n --not-a-term -u "$vimrc_dest" \
+        if ! ${plug_runner[@]+"${plug_runner[@]}"} "$vim_bin" -n --not-a-term -u "$vimrc_dest" \
             +PlugInstall +PlugUpdate +qall </dev/null >/dev/null 2>&1 \
-            && ! "$vim_bin" -n -u "$vimrc_dest" \
+            && ! ${plug_runner[@]+"${plug_runner[@]}"} "$vim_bin" -n -u "$vimrc_dest" \
             +PlugInstall +PlugUpdate +qall </dev/null >/dev/null 2>&1; then
             printf 'refresh_vimrc: PlugInstall/Update failed\n' >&2
             return 1
@@ -12533,7 +12543,7 @@ function set_agent_iterm_badge()
 
 # Find the ssh-agent that holds a key when this shell has no SSH_AUTH_SOCK (an agent's tool shell, a
 # non-login job). OpenSSH binds agent sockets as ~/.ssh/agent/s.*; the one with the key is not always the
-# newest. Prints `export SSH_AUTH_SOCK=...` for the first live agent that lists KEY (any key when no KEY is
+# newest. Also tries the socket start_agent recorded in ~/.ssh/environment. Prints `export SSH_AUTH_SOCK=...` for the first live agent that lists KEY (any key when no KEY is
 # given), so `eval "$(ssh_agent_find [KEY])"` sets it. Read-only: it never starts an agent or adds a key.
 function ssh_agent_find()
 {
@@ -12566,6 +12576,9 @@ function ssh_agent_find()
 
     # This shell's own agent first, then the sockets newest first.
     [[ -z "${SSH_AUTH_SOCK:-}" ]] || candidates+=("$SSH_AUTH_SOCK")
+    # The socket start_agent saved (older OpenSSH binds outside ~/.ssh/agent/).
+    sock="$(sed -n -E 's/^(export[[:space:]]+)?SSH_AUTH_SOCK=([^;[:space:]]+).*/\2/p' "${ssh_env:-$HOME/.ssh/environment}" 2>/dev/null | tail -n 1 | tr -d "\"'")"
+    [[ -z "$sock" ]] || candidates+=("$sock")
     while IFS= read -r sock; do
         [[ -n "$sock" ]] && candidates+=("$sock")
     done < <(

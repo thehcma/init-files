@@ -29,7 +29,7 @@ else
   done
 fi
 
-if [[ ${#failed[@]} -gt 0 ]]; then
+if [[ -n "${failed[*]:-}" ]]; then
   echo "==> scripts/check FAILED: ${#failed[@]} of ${#tests[@]} test file(s)" >&2
   printf '    %s\n' "${failed[@]}" >&2
   exit 1
