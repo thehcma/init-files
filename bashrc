@@ -12568,7 +12568,13 @@ function ssh_agent_find()
     [[ -z "${SSH_AUTH_SOCK:-}" ]] || candidates+=("$SSH_AUTH_SOCK")
     while IFS= read -r sock; do
         [[ -n "$sock" ]] && candidates+=("$sock")
-    done < <(ls -1t "$HOME"/.ssh/agent/s.* 2>/dev/null || true)
+    done < <(
+        # Glob options are the caller's; this listing needs the defaults whatever they are (set -f would hand
+        # ls the literal pattern, nullglob would list the current directory).
+        set +f
+        shopt -u nullglob failglob 2>/dev/null || true
+        ls -1t "$HOME"/.ssh/agent/s.* 2>/dev/null || true
+    )
 
     for sock in ${candidates[@]+"${candidates[@]}"}; do
         [[ -S "$sock" ]] || continue

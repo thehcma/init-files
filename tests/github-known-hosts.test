@@ -99,6 +99,27 @@ assert_eq 'with no source the call fails' "$rc" '1'
 assert_eq 'and leaves known_hosts empty' "$(wc -c < "$known" | tr -d ' ')" '0'
 assert_eq 'and logs nothing itself (the caller explains)' "$logged" ''
 
+# --- a hashed entry (HashKnownHosts) already counts --------------------------------------------------
+stub_curl_fail; stub_keyscan_fail
+known="${work}/known5"
+printf 'github.com %s\n' "$ed_key" > "$known"
+ssh-keygen -q -H -f "$known" 2> /dev/null
+rm -f "${known}.old"
+assert_not_contains 'the entry really is hashed (no cleartext github.com)' "$(cat "$known")" 'github.com'
+before="$(cat "$known")"
+rc=0; seed "$known" || rc=$?
+assert_eq 'a hashed github.com entry is recognized, so no discovery is needed' "$rc" '0'
+assert_eq 'and the file is left as it was' "$(cat "$known")" "$before"
+
+# --- a failed write is a failure, not a success ------------------------------------------------------
+stub_curl_ok; stub_keyscan_fail
+known="${work}/known_is_a_directory"
+mkdir "$known"
+rc=0; seed "$known" || rc=$?
+assert_eq 'when the keys cannot be written the call fails' "$rc" '1'
+assert_not_contains 'and does not claim to have added them' "$logged" 'Added'
+chmod 700 "$known"
+
 # --- the copy in bootstrap_host is the same function ------------------------------------------------
 lib_body="$(sed -n '/^init_files_seed_github_known_hosts()$/,/^}$/p' "${root}/lib/github_known_hosts")"
 boot_body="$(sed -n '/^init_files_seed_github_known_hosts()$/,/^}$/p' "${root}/bootstrap_host")"
@@ -108,7 +129,8 @@ else
     fail_case 'bootstrap_host carries an identical copy of init_files_seed_github_known_hosts'
 fi
 
-# --- bootstrap_host stops with the manual step when no host key can be added ------------------------
+# --- bootstrap_host stops with the manual step when no host key can be added
+stub_curl_fail; stub_keyscan_fail ------------------------
 out="$(
     # shellcheck disable=SC2034  # read by the eval'd bootstrap_host function
     ssh_dir="${work}/ssh_boot"

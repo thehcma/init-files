@@ -22,8 +22,10 @@ init_files_seed_github_known_hosts()
     touch "$known" || return 1
     chmod 600 "$known" 2>/dev/null || true
 
+    # A host key already there counts, including a hashed one (HashKnownHosts): only ssh-keygen can read those.
     if grep -qE '^(github\.com|[0-9.]+[[:space:]]+.*github)' "$known" 2>/dev/null \
-        || grep -q ' github.com ' "$known" 2>/dev/null
+        || grep -q ' github.com ' "$known" 2>/dev/null \
+        || { command -v ssh-keygen > /dev/null 2>&1 && ssh-keygen -F github.com -f "$known" > /dev/null 2>&1; }
     then
         return 0
     fi
@@ -46,9 +48,10 @@ init_files_seed_github_known_hosts()
 
     # A last line without a newline would otherwise fuse with the first added key.
     if [[ -s "$known" && -n "$(tail -c 1 "$known")" ]]; then
-        printf '\n' >> "$known"
+        printf '\n' >> "$known" || { rm -f "$tmp"; return 1; }
     fi
-    cat "$tmp" >> "$known"
+    # Both callers test this function in an `if`, where set -e does not apply: a failed write must be returned.
+    cat "$tmp" >> "$known" || { rm -f "$tmp"; return 1; }
     "$logfn" "Added    github.com host keys to ~/.ssh/known_hosts (${source})"
     if command -v ssh-keygen > /dev/null 2>&1; then
         while IFS= read -r line; do

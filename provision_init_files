@@ -537,6 +537,46 @@ is_headless_linux()
     return 0
 }
 
+# The optional tools of a Linux desktop. gvim and the X11 / KDE / VNC ones are not offered on a headless host (nobody
+# would use them there); Termux skips the X11 / KDE / VNC ones only. lsb_release is a terminal command (the `version`
+# alias needs it), so it is recorded wherever the X11 ones are skipped except Termux, whatever the desktop.
+record_linux_desktop_tools()
+{
+    if ! is_headless_linux; then
+        record_tool gvim optional "${hint_gvim}" \
+            /usr/bin/gvim \
+            /usr/local/bin/gvim \
+            /bin/gvim
+    fi
+
+    is_termux && return 0
+
+    if ! is_headless_linux; then
+        record_tool vncserver optional "sudo dnf install tigervnc-server   # or apt install tigervnc-standalone-server" \
+            /usr/bin/vncserver
+
+        record_tool vncconfig optional "tigervnc package" \
+            /usr/bin/vncconfig
+
+        record_tool terminator optional "sudo dnf install terminator   # or apt install terminator" \
+            /usr/bin/terminator
+
+        record_tool google-chrome optional "Google Chrome package" \
+            /usr/bin/google-chrome \
+            /usr/bin/google-chrome-stable \
+            /usr/bin/chromium-browser \
+            /usr/bin/chromium
+
+        record_tool kwin optional "KDE Plasma (kwin)" \
+            /usr/bin/kwin \
+            /usr/bin/kwin_x11 \
+            /usr/bin/kwin_wayland
+    fi
+
+    record_tool lsb_release optional "sudo dnf install redhat-lsb-core   # or apt install lsb-release" \
+        /usr/bin/lsb_release
+}
+
 # macOS 26+ (Darwin 25+): the only macOS tier where Homebrew is supported.
 is_modern_macos()
 {
@@ -1736,38 +1776,7 @@ if is_darwin; then
     # Meslo LG Nerd Font (iTerm / Vim glyphs) — user-local zip, not brew cask.
     record_optional_meslo_nerd_font
 else
-    # gvim and the X11/KDE/VNC desktop tools have no use on a headless server: do not nag. (Termux skips the X11/KDE/VNC ones only.)
-    if ! is_headless_linux; then
-        record_tool gvim optional "${hint_gvim}" \
-            /usr/bin/gvim \
-            /usr/local/bin/gvim \
-            /bin/gvim
-    fi
-
-    if ! is_termux && ! is_headless_linux; then
-        record_tool vncserver optional "sudo dnf install tigervnc-server   # or apt install tigervnc-standalone-server" \
-            /usr/bin/vncserver
-
-        record_tool vncconfig optional "tigervnc package" \
-            /usr/bin/vncconfig
-
-        record_tool terminator optional "sudo dnf install terminator   # or apt install terminator" \
-            /usr/bin/terminator
-
-        record_tool lsb_release optional "sudo dnf install redhat-lsb-core   # or apt install lsb-release" \
-            /usr/bin/lsb_release
-
-        record_tool google-chrome optional "Google Chrome package" \
-            /usr/bin/google-chrome \
-            /usr/bin/google-chrome-stable \
-            /usr/bin/chromium-browser \
-            /usr/bin/chromium
-
-        record_tool kwin optional "KDE Plasma (kwin)" \
-            /usr/bin/kwin \
-            /usr/bin/kwin_x11 \
-            /usr/bin/kwin_wayland
-    fi
+    record_linux_desktop_tools
 
     # Termux draws with ~/.termux/font.ttf; flag (and offer) the Meslo Nerd Font like macOS does.
     if is_termux; then
@@ -3196,10 +3205,22 @@ run_vim_plug_install()
         return 1
     }
     mkdir -p "${HOME}/.vim/plugged" "${HOME}/.vim/undo" 2>/dev/null || true
+    # A public-only host uses no credential and no SSH: the plugin clones (https://github.com/...) must not be
+    # rewritten to SSH by an https->ssh url.insteadOf in a global or inherited git config (a shared home can carry
+    # one from another host), never prompt, and never use the ssh protocol or a credential helper.
+    local -a plug_env=()
+    if [[ $public_only -eq 1 ]]; then
+        plug_env=(
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false SSH_ASKPASS=false
+            GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+            GIT_CONFIG_KEY_1=protocol.ssh.allow GIT_CONFIG_VALUE_1=never
+        )
+    fi
     # Headless PlugInstall; warn-only for provision_init_files.
-    if ! "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
+    if ! env ${plug_env[@]+"${plug_env[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
         --not-a-term </dev/null >/dev/null 2>&1 \
-        && ! "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
+        && ! env ${plug_env[@]+"${plug_env[@]}"} "$vim_bin" -n -u "$vimrc_dest" +PlugInstall +qall \
         </dev/null >/dev/null 2>&1; then
         log "WARN     vim PlugInstall failed (network?). Retry: refresh_vimrc"
         return 1

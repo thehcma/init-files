@@ -45,9 +45,26 @@ assert_eq 'a Wayland display means not headless' "$(headless '' 'wayland-0' linu
 assert_eq 'macOS is never "headless Linux"' "$(headless '' '' darwin25 "${work}/sessions_empty")" 'no'
 assert_eq 'Termux keeps its own handling' "$(headless '' '' linux-android "${work}/sessions_empty")" 'no'
 
-# The tool records are gated on it (the set of recorded tools changed, so the revision moved in both files).
-gate="$(grep -n 'is_headless_linux' "${root}/provision_init_files" | wc -l | tr -d ' ')"
-if (( gate >= 3 )); then pass_case 'gvim and the desktop tools are gated on is_headless_linux'; else fail_case 'gvim and the desktop tools are gated on is_headless_linux'; fi
+# What provision_init_files really records for each kind of host (record_tool stubbed, gates stubbed).
+eval "$(sed -n '/^record_linux_desktop_tools()$/,/^}$/p' "${root}/provision_init_files")"
+tools_for() { # tools_for HEADLESS(0|1) TERMUX(0|1)
+    (
+        h="$1"; t="$2"; recorded=""
+        # shellcheck disable=SC2034  # read by the eval'd record_linux_desktop_tools
+        hint_gvim=""
+        # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
+        record_tool() { recorded+="$1 "; }
+        # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
+        is_headless_linux() { [[ "$h" == 1 ]]; }
+        # shellcheck disable=SC2329  # called by the eval'd record_linux_desktop_tools
+        is_termux() { [[ "$t" == 1 ]]; }
+        record_linux_desktop_tools
+        printf '%s' "${recorded% }"
+    )
+}
+assert_eq 'a desktop Linux host is offered gvim, the X11 / KDE / VNC tools and lsb_release' "$(tools_for 0 0)" 'gvim vncserver vncconfig terminator google-chrome kwin lsb_release'
+assert_eq 'a headless host is offered only lsb_release (a terminal command the version alias needs)' "$(tools_for 1 0)" 'lsb_release'
+assert_eq 'Termux keeps gvim and skips the rest, as before' "$(tools_for 0 1)" 'gvim'
 prov_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/provision_init_files" | head -n 1)"
 bash_rev="$(sed -n 's/^INIT_FILES_TOOLS_REVISION=\([0-9]*\).*/\1/p' "${root}/bashrc" | head -n 1)"
 assert_eq 'INIT_FILES_TOOLS_REVISION is the same in provision_init_files and bashrc' "$prov_rev" "$bash_rev"
@@ -87,6 +104,8 @@ eval "$(sed -n '/^function ssh_agent_find()$/,/^}$/p' "${root}/bashrc")"
 home="${work}/home"
 mkdir -p "${home}/.ssh/agent"
 find_agent() { (unset SSH_AUTH_SOCK; HOME="$home"; ssh_agent_find "$@" 2>&1); }
+# The caller's glob options (set -f, nullglob) must not change what is found.
+find_agent_globs() { (unset SSH_AUTH_SOCK; HOME="$home"; set -f; shopt -s nullglob; ssh_agent_find "$@" 2>&1); }
 
 assert_contains 'with no agent socket it says nothing is loaded' "$(find_agent "${work}/key")" 'no agent under ~/.ssh/agent/'
 
@@ -101,6 +120,7 @@ out="$(find_agent "${work}/key_other")" || true
 assert_contains 'a key no agent holds is reported, with the command to load it' "$out" "ssh-add ${work}/key_other"
 out="$(find_agent)"
 assert_eq 'with no key named, the first agent that has any key is found' "$out" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
+assert_eq 'the same agent is found with set -f and nullglob in effect in the caller' "$(find_agent_globs "${work}/key")" "export SSH_AUTH_SOCK=${home}/.ssh/agent/s.AAAA.agent.1"
 assert_contains 'a missing key file is an error' "$(find_agent "${work}/nope")" 'no such key file'
 # The export line is valid for eval.
 eval "$(find_agent "${work}/key")"
@@ -112,21 +132,100 @@ eval "$(sed -n '/^print_verify_scope()$/,/^}$/p' "${root}/bootstrap_host")"
 scope_home="${work}/scope_home"
 mkdir -p "$scope_home"
 # shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
-scope() { (HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
+scope() { (unset INIT_FILES_DEFAULT_USERS INIT_FILES_DEFAULT_USER; HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
 
 out="$(scope 1 1)"
 assert_contains 'a public-only summary says what was skipped' "$out" 'skipped:  GitHub login, SSH key / agent / known_hosts, private config overlay (public-only)'
 assert_contains 'a no-dev summary says the dev tools are optional' "$out" '(--no-dev)'
 assert_contains 'it says what was done' "$out" 'did:      clone, tool discovery'
-assert_contains 'no allowlist is called out' "$out" 'no alternate-user allowlist'
 assert_not_contains 'no backup line without a backup' "$out" 'backup:'
 
-: > "${scope_home}/.bashrc.bak.20270101"
-mkdir -p "${scope_home}/.config/init-files"
-: > "${scope_home}/.config/init-files/default-users.env"
+# The backup is the greatest name (YYYYmmdd-HHMMSS), not the newest mtime: provision copies with cp -p, so the
+# newest backup can carry an old mtime.
+: > "${scope_home}/.bashrc.bak.20270101-120000"
+: > "${scope_home}/.bashrc.bak.20260101-120000"
+touch -t 202001010000 "${scope_home}/.bashrc.bak.20270101-120000"
+touch -t 202701010000 "${scope_home}/.bashrc.bak.20260101-120000"
 out="$(scope 0 0)"
-assert_contains 'the replaced ~/.bashrc is named with its backup' "$out" 'backup:   the previous ~/.bashrc was replaced by the symlink; kept as ~/.bashrc.bak.20270101'
-assert_not_contains 'with an allowlist file there is no allowlist note' "$out" 'no alternate-user allowlist'
+assert_contains 'the replaced ~/.bashrc is named with its newest backup by name, not by mtime' "$out" 'kept as ~/.bashrc.bak.20270101-120000'
 assert_contains 'a full install skips nothing' "$out" 'skipped:  nothing'
+
+# The allowlist note follows what bashrc reads: the environment, else the file for this install mode.
+out="$(scope 1 0)"
+assert_contains 'a public-only host with no file is told the host-local path' "$out" 'set INIT_FILES_DEFAULT_USERS in ~/.config/init-files/default-users.env'
+out="$(scope 0 0)"
+assert_contains 'a full install with no overlay file is told the overlay file' "$out" "set INIT_FILES_DEFAULT_USERS in the private overlay's init-files/default-users.env"
+# shellcheck disable=SC2088  # the literal text "~/.config/..." is what the message prints
+assert_not_contains 'and not the public-only path' "$out" '~/.config/init-files/default-users.env'
+
+mkdir -p "${scope_home}/.local/share/config/init-files" "${scope_home}/.config/init-files"
+echo 'INIT_FILES_DEFAULT_USERS="alice bob"' > "${scope_home}/.local/share/config/init-files/default-users.env"
+assert_not_contains 'a full install with an overlay allowlist has no note' "$(scope 0 0)" 'no alternate-user allowlist'
+assert_contains 'the overlay file is ignored on a public-only host, which still has none' "$(scope 1 0)" 'no alternate-user allowlist'
+: > "${scope_home}/.config/init-files/default-users.env"
+assert_contains 'an empty host-local file is no allowlist' "$(scope 1 0)" 'no alternate-user allowlist'
+echo 'INIT_FILES_DEFAULT_USERS=alice' > "${scope_home}/.config/init-files/default-users.env"
+assert_not_contains 'a public-only host with its own allowlist has no note' "$(scope 1 0)" 'no alternate-user allowlist'
+rm -f "${scope_home}/.config/init-files/default-users.env" "${scope_home}/.local/share/config/init-files/default-users.env"
+# shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
+out="$(unset INIT_FILES_DEFAULT_USER; export INIT_FILES_DEFAULT_USERS="carol"; HOME="$scope_home"; public_only=1; no_dev=0; print_verify_scope)"
+assert_not_contains 'an allowlist exported in the environment counts, with no file at all' "$out" 'no alternate-user allowlist'
+
+# --- require_private_key_files: both setup paths use it -------------------------------------------------
+eval "$(sed -n '/^require_private_key_files()$/,/^}$/p' "${root}/bootstrap_host")"
+check_keys() { # check_keys PREFERRED GITHUB
+    (
+        # shellcheck disable=SC2034  # read by the eval'd require_private_key_files
+        ssh_key="$1"
+        # shellcheck disable=SC2034  # read by the eval'd require_private_key_files
+        github_ed25519_key="$2"
+        # shellcheck disable=SC2329  # called by the eval'd require_private_key_files
+        die() { printf 'DIE: %s\n' "$*"; return 1; }
+        require_private_key_files && echo fine
+    ) 2>&1 || true
+}
+assert_eq 'valid or absent key files pass' "$(check_keys "${work}/key" "${work}/nope")" 'fine'
+assert_contains 'an empty preferred key stops the run, guided or not' "$(check_keys "${work}/empty" "${work}/nope")" 'is not a private key'
+assert_contains 'an empty GitHub key stops it too' "$(check_keys "${work}/nope" "${work}/empty")" 'is not a private key'
+assert_contains 'a public key in the private key slot stops it' "$(check_keys "${work}/key.pub" "${work}/nope")" 'is not a private key'
+# Both setup paths call it before anything is cached or tried.
+sm="$(sed -n '/^setup_ssh_mode()$/,/^}$/p' "${root}/bootstrap_host")"
+first_call="$(grep -n 'require_private_key_files' <<< "$sm" | head -n 1 | cut -d: -f1)"
+guided_call="$(grep -n 'guided_setup_github_ssh' <<< "$sm" | head -n 1 | cut -d: -f1)"
+if [[ -n "$first_call" && -n "$guided_call" ]] && (( first_call < guided_call )); then
+    pass_case 'the key check runs before the guided path is chosen'
+else
+    fail_case 'the key check runs before the guided path is chosen'
+fi
+
+# --- public-only PlugInstall runs with git isolated ------------------------------------------------------
+eval "$(sed -n '/^run_vim_plug_install()$/,/^}$/p' "${root}/provision_init_files")"
+plug_out="${work}/plug.env"
+printf '#!/usr/bin/env bash\nenv | grep -E "^GIT_|^SSH_ASKPASS" | sort > "%s"\n' "$plug_out" > "${work}/vimstub"
+chmod +x "${work}/vimstub"
+plug_run() { # plug_run PUBLIC_ONLY
+    (
+        unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
+        HOME="${work}/plughome"; mkdir -p "$HOME"
+        # shellcheck disable=SC2034  # read by the eval'd run_vim_plug_install
+        public_only="$1"
+        # shellcheck disable=SC2034  # read by the eval'd run_vim_plug_install
+        vimrc_dest="${work}/vimrc"
+        # shellcheck disable=SC2329  # called by the eval'd run_vim_plug_install
+        _init_files_vim_bin() { printf '%s\n' "${work}/vimstub"; }
+        # shellcheck disable=SC2329  # called by the eval'd run_vim_plug_install
+        log() { :; }
+        : > "$plug_out"
+        run_vim_plug_install
+        cat "$plug_out"
+    )
+}
+out="$(plug_run 1)"
+assert_contains 'public-only PlugInstall ignores the global git config (an https->ssh rewrite)' "$out" 'GIT_CONFIG_GLOBAL=/dev/null'
+assert_contains 'and the system one' "$out" 'GIT_CONFIG_SYSTEM=/dev/null'
+assert_contains 'and never prompts' "$out" 'GIT_TERMINAL_PROMPT=0'
+assert_contains 'and forbids the ssh protocol' "$out" 'GIT_CONFIG_VALUE_1=never'
+out="$(plug_run 0)"
+assert_not_contains 'a credentialed install leaves git configuration alone' "$out" 'GIT_CONFIG_GLOBAL'
 
 test_summary

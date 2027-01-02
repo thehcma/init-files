@@ -976,8 +976,10 @@ init_files_seed_github_known_hosts()
     touch "$known" || return 1
     chmod 600 "$known" 2>/dev/null || true
 
+    # A host key already there counts, including a hashed one (HashKnownHosts): only ssh-keygen can read those.
     if grep -qE '^(github\.com|[0-9.]+[[:space:]]+.*github)' "$known" 2>/dev/null \
-        || grep -q ' github.com ' "$known" 2>/dev/null
+        || grep -q ' github.com ' "$known" 2>/dev/null \
+        || { command -v ssh-keygen > /dev/null 2>&1 && ssh-keygen -F github.com -f "$known" > /dev/null 2>&1; }
     then
         return 0
     fi
@@ -1000,9 +1002,10 @@ init_files_seed_github_known_hosts()
 
     # A last line without a newline would otherwise fuse with the first added key.
     if [[ -s "$known" && -n "$(tail -c 1 "$known")" ]]; then
-        printf '\n' >> "$known"
+        printf '\n' >> "$known" || { rm -f "$tmp"; return 1; }
     fi
-    cat "$tmp" >> "$known"
+    # Both callers test this function in an `if`, where set -e does not apply: a failed write must be returned.
+    cat "$tmp" >> "$known" || { rm -f "$tmp"; return 1; }
     "$logfn" "Added    github.com host keys to ~/.ssh/known_hosts (${source})"
     if command -v ssh-keygen > /dev/null 2>&1; then
         while IFS= read -r line; do
@@ -1314,6 +1317,18 @@ ssh_agent_state()
     esac
 }
 
+# Every key file this run may use must be a private key, whichever way setup goes (guided or not), before any
+# caching or authentication is attempted with it.
+require_private_key_files()
+{
+    local k
+    for k in "$ssh_key" "$github_ed25519_key"; do
+        [[ -f "$k" ]] || continue
+        ssh_private_key_file_ok "$k" \
+            || die "${k/#$HOME/~} is not a private key (empty, or a public key or an error page); fix or replace it, then re-run"
+    done
+}
+
 fetch_ssh_key_from_host()
 {
     local src_host="$1"
@@ -1399,6 +1414,7 @@ setup_ssh_mode()
         fetch_ssh_key_from_host "$key_from_host"
         resolve_bootstrap_ssh_keys
     fi
+    require_private_key_files
 
     if [[ $quiet -eq 0 && -t 0 && -t 2 ]]; then
         bootstrap_source_github_lib
@@ -1410,16 +1426,12 @@ setup_ssh_mode()
     chmod 700 "$ssh_dir" || true
 
     if [[ -f "$ssh_key" ]]; then
-        ssh_private_key_file_ok "$ssh_key" \
-            || die "${ssh_key/#$HOME/~} is not a private key (empty, or a public key or an error page); fix or replace it, then re-run"
         chmod 600 "$ssh_key" || true
         if [[ -f "$ssh_pub" ]]; then
             chmod 644 "$ssh_pub" || true
         fi
         log "OK       SSH key present (${ssh_key/#$HOME/~})"
     elif [[ -f "$github_ed25519_key" ]]; then
-        ssh_private_key_file_ok "$github_ed25519_key" \
-            || die "${github_ed25519_key/#$HOME/~} is not a private key (empty, or a public key or an error page); fix or replace it, then re-run"
         chmod 600 "$github_ed25519_key" || true
         log "OK       GitHub SSH key present (${github_ed25519_key/#$HOME/~}); no preferred SSH key on this host"
     else
@@ -1557,12 +1569,14 @@ run_install()
 # What this run did and what it left out, so nobody has to read the scroll-back to find out.
 print_verify_scope()
 {
-    local backup did skipped users_env f
+    local backup did skipped f
 
+    # provision names a backup .bashrc.bak.YYYYmmdd-HHMMSS (copied with cp -p, so the modification time is the
+    # original file's): the newest is the greatest name, not the newest mtime.
     backup=""
     for f in "${HOME}"/.bashrc.bak.*; do
         [[ -e "$f" ]] || continue
-        if [[ -z "$backup" || "$f" -nt "$backup" ]]; then backup="$f"; fi
+        if [[ -z "$backup" || "$f" > "$backup" ]]; then backup="$f"; fi
     done
     if [[ -n "$backup" ]]; then
         # "~" built by hand: whether ${var/#$HOME/~} tilde-expands its replacement differs between bash versions.
@@ -1581,10 +1595,26 @@ print_verify_scope()
     printf 'did:      %s\n' "$did"
     printf 'skipped:  %s\n' "${skipped:-nothing}"
 
-    users_env="${HOME}/.config/init-files/default-users.env"
-    if [[ ! -f "$users_env" && ! -f "${HOME}/.local/share/config/init-files/default-users.env" ]]; then
+    # The allowlist bashrc will really read: the environment wins (even when empty); otherwise a public-only host
+    # reads its own ~/.config file and a full install reads the private overlay's.
+    local users_file users_val=""
+    if [[ $public_only -eq 1 ]]; then
+        users_file="${XDG_CONFIG_HOME:-$HOME/.config}/init-files/default-users.env"
+    else
+        users_file="${HOME}/.local/share/config/init-files/default-users.env"
+    fi
+    if [[ -n "${INIT_FILES_DEFAULT_USERS+x}" ]]; then
+        users_val="${INIT_FILES_DEFAULT_USERS:-}"
+    elif [[ -f "$users_file" ]]; then
+        users_val="$(sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?INIT_FILES_DEFAULT_USERS=//p" "$users_file" | tail -n 1 | sed -E "s/^[\"']//; s/[\"'][[:space:]]*\$//; s/[[:space:]]+\$//")"
+    fi
+    if [[ -z "$users_val" && -z "${INIT_FILES_DEFAULT_USER:-}" ]]; then
         printf 'users:    no alternate-user allowlist; the prompt shows no alternate-user badge\n'
-        printf '          set INIT_FILES_DEFAULT_USERS in ~/.config/init-files/default-users.env to get one\n'
+        if [[ $public_only -eq 1 ]]; then
+            printf '          set INIT_FILES_DEFAULT_USERS in ~/.config/init-files/default-users.env to get one\n'
+        else
+            printf '          set INIT_FILES_DEFAULT_USERS in the private overlay'"'"'s init-files/default-users.env to get one\n'
+        fi
     fi
 }
 
