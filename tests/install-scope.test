@@ -111,6 +111,7 @@ unset SSH_AUTH_SOCK
 eval "$(sed -n '/^print_verify_scope()$/,/^}$/p' "${root}/bootstrap_host")"
 scope_home="${work}/scope_home"
 mkdir -p "$scope_home"
+# shellcheck disable=SC2034  # public_only and no_dev are read by the eval'd print_verify_scope
 scope() { (HOME="$scope_home"; public_only="$1"; no_dev="$2"; print_verify_scope); }
 
 out="$(scope 1 1)"

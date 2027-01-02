@@ -110,9 +110,12 @@ fi
 
 # --- bootstrap_host stops with the manual step when no host key can be added ------------------------
 out="$(
+    # shellcheck disable=SC2034  # read by the eval'd bootstrap_host function
     ssh_dir="${work}/ssh_boot"
     export PATH="${work}/bin:${PATH}"
+    # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
     log() { :; }
+    # shellcheck disable=SC2329  # called by the eval'd bootstrap_host functions
     die() { printf 'DIE: %s\n' "$*" >&2; return 1; }
     eval "$boot_body"
     eval "$(sed -n '/^ensure_github_known_hosts()$/,/^}$/p' "${root}/bootstrap_host")"
