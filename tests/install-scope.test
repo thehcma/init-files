@@ -286,13 +286,18 @@ plugrepo="${work}/plugrepo"
 git init -q "$plugrepo"
 git -C "$plugrepo" config http.extraHeader 'Authorization: Bearer localsecret'
 git -C "$plugrepo" config 'http.https://github.com/.extraHeader' 'Authorization: Bearer urlsecret'
+# ... and one in a file the repository's config includes (absolute path).
+git config --file "${work}/included.conf" 'http.https://example.org/.extraHeader' 'Authorization: Bearer includedsecret'
+git -C "$plugrepo" config include.path "${work}/included.conf"
 repo_probe="${work}/repo_probe"
-printf '#!/usr/bin/env bash\n{ git -C "%s" config --get-urlmatch http.extraHeader https://github.com/x/y ; cd "%s" && git config --get-urlmatch http.extraHeader https://github.com/x/y ; } > "%s" 2>&1\n' "$plugrepo" "$plugrepo" "$repo_probe" > "${work}/vimstub"
+# shellcheck disable=SC2016  # the stub's own variables expand when it runs
+printf '#!/usr/bin/env bash\n{ git -C "%s" config --get-urlmatch http.extraHeader https://github.com/x/y ; git -C "%s" config --get-urlmatch http.extraHeader https://example.org/y ; cd "%s" && git config --get-urlmatch http.extraHeader https://github.com/x/y ; } > "%s" 2>&1\n' "$plugrepo" "$plugrepo" "$plugrepo" "$repo_probe" > "${work}/vimstub"
 : > "$repo_probe"
 (unset GIT_CONFIG_PARAMETERS; HOME="$plughome"; init_files_run_anonymous "${work}/vimstub")
 assert_not_contains 'a plugin repository'"'"'s own extra header is not sent by an anonymous clone or update (-C form)' "$(cat "$repo_probe")" 'secret'
 unset_probe="$(cd "$plugrepo" && HOME="$plughome" git config --get-urlmatch http.extraHeader https://github.com/x/y)"
 assert_contains 'the same header is visible to an ordinary git, so the test proves something' "$unset_probe" 'urlsecret'
+assert_contains 'an included header file is visible to an ordinary git too' "$(git -C "$plugrepo" config --get-urlmatch http.extraHeader https://example.org/y)" 'includedsecret'
 # Wrapper setup failure: the command is not run.
 ran="${work}/ran"; rm -f "$ran"
 rc=0; (TMPDIR="${work}/no/such/dir" init_files_run_anonymous touch "$ran") 2>/dev/null || rc=$?
